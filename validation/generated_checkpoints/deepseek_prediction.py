@@ -249,10 +249,19 @@ def reference(p, path, source, request):
     # Force each published Markov transition to start with the actual predecessor.
     forced = iter(tokens[1:])
     choose = lib.sample
-    lib.sample = lambda scores, temperature: (
-        torch.tensor([v]) if (v := next(forced, None)) is not None else choose(scores, temperature)
-    )
-    _, scores, confidence = lib.Transformer.forward_spec(owner, anchor, hidden[:, -1:], len(prompt) - 1)
+
+    def replay(scores, temperature):
+        token = next(forced, None)
+        return torch.tensor([token]) if token is not None else choose(scores, temperature)
+
+    with patch.object(lib, "sample", replay):
+        sampled, scores, confidence = lib.Transformer.forward_spec(owner, anchor, hidden[:, -1:], len(prompt) - 1)
+    if sampled[0, :len(tokens)].tolist() != tokens:
+        raise ValueError("DSpark replay did not use the requested predecessors")
     if not torch.isfinite(confidence).all():
         raise ValueError("nonfinite publisher confidence")
+    if request["input"] == "confidence-live":
+        if "hidden" in request or "markov" in request or len(tokens) != capacity + 1:
+            raise ValueError("live confidence requires the complete raw DSpark replay")
+        return confidence.tolist()
     return scores[0, : len(tokens) - 1].tolist()

@@ -22,6 +22,25 @@ pub(super) fn compare_embedded(path: &Path, max_draft_tokens: usize) -> Result<(
     )
 }
 
+pub(super) fn compare_dspark(
+    path: &Path,
+    proposal: &mut super::deepseek_draft::Proposal,
+) -> Result<()> {
+    compare_execution(
+        path,
+        DraftingPlan::Embedded {
+            max_draft_tokens: 4,
+            lookahead: false,
+            adaptive_lookahead: false,
+        },
+        None,
+        None,
+        None,
+        None,
+        Some(proposal),
+    )
+}
+
 pub(super) fn compare_standalone_mtp(path: &Path, draft: &Path) -> Result<()> {
     use oi_kit_inference_core::{artifact::CompanionSelection, ArtifactCompanionRole};
 
@@ -52,6 +71,7 @@ pub(super) fn compare_standalone_mtp(path: &Path, draft: &Path) -> Result<()> {
         None,
         None,
         Some((path, draft)),
+        None,
     )
 }
 
@@ -85,6 +105,7 @@ pub(super) fn compare_selector_request(
         None,
         media,
         Some(probe),
+        None,
         None,
     )
 }
@@ -121,6 +142,7 @@ fn compare_with_prediction_source(
         None,
         None,
         source.map(|draft| (path, draft)),
+        None,
     )
 }
 
@@ -139,6 +161,7 @@ pub(super) fn compare_embedded_view(view: &Path, original: &Path) -> Result<()> 
         None,
         None,
         Some((original, original)),
+        None,
     )
 }
 
@@ -164,6 +187,7 @@ fn compare_execution(
     media: Option<&ChatPart>,
     probe: Option<&str>,
     artifacts: Option<(&Path, &Path)>,
+    mut proposal: Option<&mut super::deepseek_draft::Proposal>,
 ) -> Result<()> {
     let check_uninterrupted = probe.is_some();
     let draft_input = probe.unwrap_or("draft");
@@ -339,6 +363,7 @@ fn compare_execution(
             let mut positions = Vec::new();
             let mut proposals = Vec::new();
             let mut verified_positions = Vec::new();
+            let mut proposal_activations = Vec::new();
             // Single-token MTP consumes each verified prefix and reuses a
             // prediction cache. Block drafters see one whole tentative block.
             let cached_mtp = capacity == 1;
@@ -384,10 +409,19 @@ fn compare_execution(
             } else {
                 (prefix(), None)
             };
+            let activations = proposal
+                .as_ref()
+                .map(|_| {
+                    session
+                        .model()
+                        .prepare_speculative_activations(super::deepseek_draft::Proposal::plan())
+                })
+                .transpose()?;
             let output = session.with_controlled(
                 request(settings, capture_input),
                 GenerationControlOptions {
                     speculative_capture: Some(capture),
+                    speculative_activations: activations,
                     trace_limits: TraceLimits {
                         per_record_bytes: 32 << 20,
                         total_bytes: 128 << 20,
@@ -400,6 +434,7 @@ fn compare_execution(
                         if !cached_mtp && !proposals.is_empty() {
                             continue;
                         }
+                        proposal_activations.extend(step.activations);
                         for prediction in step.captures {
                             if prediction.role == SpeculativeCaptureRole::Draft {
                                 for record in prediction.capture.records {
@@ -476,6 +511,12 @@ fn compare_execution(
                 "capacity": capacity, "positions": positions,
                 "selector_top_k": probe.map(|_| super::flash_next_gguf::SELECTOR_TOP_K),
             });
+            if let Some(evidence) = proposal.as_deref_mut() {
+                for activation in proposal_activations {
+                    evidence.record(activation)?;
+                }
+                evidence.request = Some(request.clone());
+            }
             match observation {
                 Some(observation) => super::reference::publisher_media(
                     reference_target,

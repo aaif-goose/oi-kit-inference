@@ -197,8 +197,11 @@ outside the supported real factorizations use RustFFT's host planner.
   compression indexers use their deterministic top-k option so tied keys
   keep their source order across prefill and incremental execution.
   The DSpark Markov head consumes the anchor followed by the sampled
-  predecessors. The separate `confidence` input drives DeepSeek's auxiliary
-  projection with eight pairs of hidden states and Markov embeddings.
+  predecessors. DeepSeek's `confidence-live` probe captures the unnormalized
+  proposal residual and each predecessor embedding from the same controlled
+  draft block. The publisher reconstructs both from the prompt and proposal
+  IDs. The separate `confidence` input isolates the auxiliary projection
+  with eight pairs of hidden states and Markov embeddings.
   Inkling 2 uses the SGLang draft implementation co-authored by Thinking
   Machines and evaluates the published kernel bodies with eager CPU tensor
   operations. Its Markov sampler uses SGLang's PyTorch implementation.

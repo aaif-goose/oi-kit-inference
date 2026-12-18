@@ -2983,6 +2983,27 @@ impl<B: HyperNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Dspa
         &mut self.confidence_head
     }
 
+    /// Scores proposal rows using the collapsed residual before normalization
+    /// and the Markov embedding of each actual predecessor. Both tensors have
+    /// axes [batch, rows, features]. The score has one feature per row.
+    pub fn confidence(
+        &mut self,
+        residual: &B::Tensor,
+        markov: &B::Tensor,
+        context: &<B::Tensor as Tensor>::Context,
+    ) -> Result<B::Tensor, Error> {
+        if residual.shape().len() != 3
+            || markov.shape().len() != 3
+            || residual.shape()[..2] != markov.shape()[..2]
+        {
+            return Err(Error::backend(
+                "DSpark confidence requires aligned proposal rows",
+            ));
+        }
+        let input = B::Tensor::concatenate(&[residual.clone(), markov.clone()], 2, context)?;
+        self.confidence_head.forward(&input, context)
+    }
+
     fn new(args: &V4Args, context: &<B::Tensor as Tensor>::Context) -> Result<Self, Error> {
         let spec = super::v4_specs::dspark_spec(args)?;
         Ok(Self {

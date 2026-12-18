@@ -166,6 +166,7 @@ CAUSAL = {
 }
 ACTIVATIONS = {
     "confidence",
+    "confidence-live",
     "speech",
     "speech-prepared",
     "codec",
@@ -187,6 +188,7 @@ FIXED_ROWS = {
     **dict.fromkeys(("diffusion", "diffusion-image", "diffusion-video"), 8),
     "masked": 4,
     "confidence": 1,
+    "confidence-live": 1,
     "speech": 2,
     "speech-prepared": 2,
     "vision-image": 2,
@@ -242,12 +244,16 @@ def verify_calls(role: str, modules: dict[str, int]) -> None:
             "VisionAdapter",
             "InklingVisionModel",
         )
-    if role.startswith("draft"):
+    if role.startswith("draft") or role == "confidence-live":
         # A separate target probe cannot supply the context for this pass.
         target = ("ForCausalLM", "ForConditionalGeneration", "TextModel")
         if not any(name.endswith(target) and not name.endswith("AssistantForCausalLM") for name in modules):
             raise ValueError(f"{role}: no publisher target context")
-    if role == "draft-cache":
+    if role == "confidence-live":
+        require("DSparkBlock")
+        require("DSparkMarkovHead")
+        require("DSparkConfidenceHead")
+    elif role == "draft-cache":
         require("MtpModel", "MTPBlock")
     elif role.startswith("draft"):
         require(
@@ -409,6 +415,14 @@ def measurement(data: dict, row: dict, family: str) -> dict:
             raise ValueError(f"{role}: invalid replay {field}")
     if role in CAUSAL and (not replay.get("prompt") or len(replay.get("continuation", [])) != 4):
         raise ValueError(f"{role}: missing prefill or cached decode IDs")
+    if role == "confidence-live" and (
+        family != "deepseek_v4"
+        or not replay.get("prompt")
+        or replay.get("capacity") != 4
+        or replay.get("positions") != [1, 2, 3, 4]
+        or len(replay.get("continuation", [])) != 5
+    ):
+        raise ValueError("incomplete DSpark confidence replay")
     if role.startswith("draft") and (
         not replay.get("prompt")
         or not replay.get("continuation")
@@ -434,6 +448,8 @@ def measurement(data: dict, row: dict, family: str) -> dict:
         raise ValueError("prefill and cached vocabulary widths differ")
     for index, score in enumerate(scores):
         width = validate_metrics(score)
+        if role == "confidence-live" and width != replay["capacity"]:
+            raise ValueError("incomplete DSpark confidence scores")
         if role in ACTIVATIONS:
             validate_tensor(score, width, index == EXACT_ROWS.get(role))
         elif (
@@ -524,6 +540,17 @@ def assess(log: Path, case: dict, error: str | None) -> dict:
                 problems.append(f"invalid report: {exc}")
 
     publishers = [row for row in checks if row["name"] == "publisher_fp32"]
+    if "confidence-live" in required:
+        replays = {
+            row["input"]: row["execution"]["replay"]
+            for row in publishers if row["measured"]
+        }
+        if "draft" in replays and "confidence-live" in replays and any(
+            replays["draft"].get(key) != replays["confidence-live"].get(key)
+            for key in ("prompt", "continuation", "positions", "capacity")
+        ):
+            malformed = True
+            problems.append("DSpark confidence does not follow the observed proposal")
     missing = sorted(set(required) - observed)
     if not complete:
         problems.append("native execution did not complete")

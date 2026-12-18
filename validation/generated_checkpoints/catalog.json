@@ -2673,7 +2673,7 @@
       "format": "safetensors",
       "quantization": "MXFP4-FP8-UE8M0",
       "recipe": "deepseek-v4-flash-0731",
-      "reference_inputs": ["text", "pool-transition", "target", "draft", "confidence"],
+      "reference_inputs": ["text", "pool-transition", "target", "draft", "confidence", "confidence-live"],
       "tags": [
         "deepseek-v4-checkpoint",
         "embedded-prediction"
@@ -2740,7 +2740,7 @@
       "format": "safetensors",
       "quantization": "MXFP4-FP8-UE8M0",
       "recipe": "deepseek-v4-pro-0813",
-      "reference_inputs": ["text", "pool-transition", "target", "draft", "confidence"],
+      "reference_inputs": ["text", "pool-transition", "target", "draft", "confidence", "confidence-live"],
       "tags": [
         "deepseek-v4-checkpoint",
         "embedded-prediction"
@@ -2907,7 +2907,7 @@
       "format": "gguf",
       "quantization": "BF16",
       "recipe": "deepseek-v4-gguf-dspark-bf16",
-      "reference_inputs": ["target", "draft", "confidence"],
+      "reference_inputs": ["target", "draft", "confidence", "confidence-live"],
       "tags": [
         "deepseek-v4-checkpoint",
         "deepseek-v4-gguf-draft",
@@ -2939,7 +2939,7 @@
       "format": "gguf",
       "quantization": "BF16",
       "recipe": "deepseek-v4-gguf-dspark-bf16-matrices",
-      "reference_inputs": ["target", "draft", "confidence"],
+      "reference_inputs": ["target", "draft", "confidence", "confidence-live"],
       "tags": [
         "deepseek-v4-checkpoint",
         "deepseek-v4-gguf-draft",
@@ -2963,7 +2963,7 @@
       "format": "gguf",
       "quantization": "MXFP4",
       "recipe": "deepseek-v4-gguf-dspark-mxfp4",
-      "reference_inputs": ["target", "draft", "confidence"],
+      "reference_inputs": ["target", "draft", "confidence", "confidence-live"],
       "tags": [
         "deepseek-v4-checkpoint",
         "deepseek-v4-gguf-draft",
@@ -24643,7 +24643,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE2-G128-MIXED",
       "recipe": "deepseek-v4-mlx-mixed-2bit",
-      "reference_inputs": ["text", "pool-transition", "target", "draft", "confidence"],
+      "reference_inputs": ["text", "pool-transition", "target", "draft", "confidence", "confidence-live"],
       "tags": [
         "deepseek-v4-checkpoint",
         "embedded-prediction"
@@ -24667,7 +24667,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE2-G128-OPTIQ",
       "recipe": "deepseek-v4-mlx-optiq-2bit",
-      "reference_inputs": ["text", "pool-transition", "target", "draft", "confidence"],
+      "reference_inputs": ["text", "pool-transition", "target", "draft", "confidence", "confidence-live"],
       "tags": [
         "deepseek-v4-checkpoint",
         "embedded-prediction"

@@ -1016,9 +1016,11 @@ def reference(request):
         import liquid_reference
 
         return liquid_reference.reference(path, request, read_gguf)
-    if family == "deepseek_v4" and modality == "confidence":
+    if family == "deepseek_v4" and modality in {"confidence", "confidence-live"}:
         import deepseek_prediction
 
+        if modality == "confidence-live":
+            return deepseek_prediction.reference(sys.modules[__name__], path, Path(companion), request)
         return deepseek_prediction.confidence(sys.modules[__name__], path, request)
     if modality in {"target", "target-accept"}:
         modality = "text"
