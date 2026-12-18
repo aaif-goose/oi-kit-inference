@@ -5,6 +5,9 @@ use rayon::prelude::*;
 
 use crate::matmul::scalar_projections;
 
+mod bf16_projection;
+pub(crate) use bf16_projection::project_bf16_weights;
+
 /// Match the ARM kernels compiled into the reference CPU target.
 pub(crate) const ARM_I8MM: bool = cfg!(all(target_arch = "aarch64", target_feature = "i8mm"));
 
@@ -404,6 +407,10 @@ pub(crate) fn attention_product(lhs: &Tensor, rhs: &Tensor, rhs_rows: bool) -> R
     Tensor::from_vec(result, (batch, heads, rows, columns), lhs.device())
 }
 
+fn four_lane_projection(rows: usize) -> bool {
+    !ARM_I8MM && rows >= 4 && !scalar_projections()
+}
+
 pub(crate) fn dense_projection(input: &Tensor, weight: &Tensor) -> Result<Tensor> {
     let (rows, width) = input.dims2()?;
     let (columns, weight_width) = weight.dims2()?;
@@ -416,7 +423,7 @@ pub(crate) fn dense_projection(input: &Tensor, weight: &Tensor) -> Result<Tensor
         .checked_mul(columns)
         .ok_or_else(|| candle_core::Error::Msg("projection output geometry overflows".into()))?;
     let mut output = vec![0.; length];
-    let four_lanes = !ARM_I8MM && rows >= 4 && !scalar_projections();
+    let four_lanes = four_lane_projection(rows);
     output
         .par_iter_mut()
         .with_min_len(64)
