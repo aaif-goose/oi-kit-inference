@@ -34,6 +34,24 @@ pub(super) fn transform(
     scratch: &mut [Complex32],
     roots: &[Complex32],
 ) {
+    // Generic x86-64 binaries otherwise call libm for each fused rotation.
+    // Dispatch a whole stage so its explicit mul_add operations can use
+    // hardware FMA without changing the order of the butterflies.
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "fma")))]
+    if let Some(simd) = pulp::x86::V3::try_new() {
+        return simd.vectorize(|| stage(input, stride, output, scratch, roots));
+    }
+    stage(input, stride, output, scratch, roots)
+}
+
+#[inline(always)]
+fn stage(
+    input: &[f32],
+    stride: usize,
+    output: &mut [Complex32],
+    scratch: &mut [Complex32],
+    roots: &[Complex32],
+) {
     match output.len() {
         1..=3 | 5 => return real_base(input, stride, output, roots),
         8 => return real_eight(input, stride, output),
@@ -142,6 +160,7 @@ fn real_base(input: &[f32], stride: usize, output: &mut [Complex32], roots: &[Co
 
 // Two radix-five stages. Combine the two conjugate pairs with the
 // roots at 2π/5 and 4π/5. Each pair supplies both k and -k.
+#[cfg_attr(target_arch = "x86_64", inline(always))]
 fn real_twenty_five(
     input: &[f32],
     stride: usize,

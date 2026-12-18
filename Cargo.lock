@@ -2798,6 +2798,7 @@ dependencies = [
  "oi-kit-inference-failure",
  "oi-kit-inference-gguf",
  "oi-kit-inference-nn-macros",
+ "pulp",
  "rayon",
  "rustfft",
  "thiserror 2.0.21",
