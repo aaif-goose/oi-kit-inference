@@ -17,10 +17,10 @@ use super::{
 
 /// Current reusable prompt-cache schema version.
 ///
-/// Version 11 requires state computed under the explicit activation and
-/// weight-only projection policies. Identical tensor shapes and checkpoint
-/// digests cannot establish that a cached prefix used those policies.
-pub const PROMPT_CACHE_SCHEMA_VERSION: u32 = 11;
+/// Version 12 requires state computed with the current preprocessing,
+/// recurrent normalization and projection arithmetic. Shapes and checkpoint
+/// digests alone do not identify the values inserted into a prefix.
+pub const PROMPT_CACHE_SCHEMA_VERSION: u32 = 12;
 
 /// One named contiguous state range in a portable prompt-cache identity.
 #[derive(Debug, Clone, Eq, Hash, PartialEq, Serialize, Deserialize)]

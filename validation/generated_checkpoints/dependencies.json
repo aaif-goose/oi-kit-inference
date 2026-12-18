@@ -1063,13 +1063,11 @@
       ]
     },
     {
-      "path": "oi-kit-inference-architectures/src/kimi_linear/checkpoint.rs",
-      "tags": [
-        "kimi-linear-checkpoint"
-      ]
+      "path": "oi-kit-inference-architectures/src/operator_requirements.rs",
+      "all": true
     },
     {
-      "path": "oi-kit-inference-architectures/src/kimi_linear/config.rs",
+      "prefix": "oi-kit-inference-architectures/src/kimi_linear/",
       "tags": [
         "kimi-linear-checkpoint"
       ]

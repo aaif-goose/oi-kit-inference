@@ -140,18 +140,11 @@ impl<B: NeuralBackend> KimiDeltaAttention<B> {
             convolved.push(output.output);
         }
         let head_shape = [batch, sequence, self.num_heads, self.head_dim];
-        let q = B::rms_norm_without_weight(
-            &convolved[0].reshape(&head_shape, context)?,
-            1e-6,
-            context,
-        )?
-        .multiply_scalar(1.0 / self.head_dim as f32, context)?;
-        let k = B::rms_norm_without_weight(
-            &convolved[1].reshape(&head_shape, context)?,
-            1e-6,
-            context,
-        )?
-        .multiply_scalar((self.head_dim as f32).sqrt().recip(), context)?;
+        // KDA adds epsilon to the sum of squares. An RMS reduction
+        // would multiply that epsilon by the head width.
+        let q = B::l2_normalize(&convolved[0].reshape(&head_shape, context)?, 1e-6, context)?
+            .multiply_scalar((self.head_dim as f32).sqrt().recip(), context)?;
+        let k = B::l2_normalize(&convolved[1].reshape(&head_shape, context)?, 1e-6, context)?;
         let value = convolved[2].reshape(&head_shape, context)?;
         let decay_logits = {
             let decay_input = self.f_a_proj.forward(input, context)?;

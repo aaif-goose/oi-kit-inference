@@ -6,7 +6,7 @@ use oi_kit_inference_nn::{Error, NeuralBackend, NeuralOperatorCapabilities as C}
 pub const KIMI_LINEAR: C = C::SIGMOID
     .union(C::SOFTPLUS)
     .union(C::EXP)
-    .union(C::RMS_NORM_WITHOUT_WEIGHT)
+    .union(C::L2_NORMALIZE)
     .union(C::GATED_DELTA_SCAN);
 
 /// Qwen hybrid execution requirements for log-transition arithmetic.
