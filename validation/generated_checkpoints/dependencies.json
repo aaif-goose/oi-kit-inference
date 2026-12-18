@@ -600,6 +600,10 @@
       "all": true
     },
     {
+      "path": "safemlx-sys/src/mlx-c/patches/mlx-cpu-openblas-projection.patch",
+      "all": true
+    },
+    {
       "path": "safemlx-sys/src/mlx-c/patches/mlx-metal-aligned-projection.patch",
       "all": true
     },

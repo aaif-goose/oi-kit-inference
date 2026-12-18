@@ -1,0 +1,31 @@
+diff --git a/mlx/backend/cpu/gemms/cblas.cpp b/mlx/backend/cpu/gemms/cblas.cpp
+--- a/mlx/backend/cpu/gemms/cblas.cpp
++++ b/mlx/backend/cpu/gemms/cblas.cpp
+@@ -29,6 +29,27 @@ void matmul<float>(
+   size_t K = a_shape[ndim - 1];
+ 
+   for (int i = 0; i < batch_size; ++i) {
++#if defined(OPENBLAS_ARCH_X86_64)
++    // In the OpenBLAS Haswell and Zen 16x12 SGEMM kernel, the two halves
++    // of a 16-column tile can accumulate identical dots in different orders.
++    // Use the eight-row path for complete SIMD groups in a single packed
++    // panel. Limit repacking to weights that fit in 256 KiB of L2 cache.
++    constexpr size_t panel_elements = 256 * 1024 / sizeof(float);
++    if (!a_transposed && b_transposed && M >= 12 && N >= 16 && N <= 256 &&
++        N % 8 == 0 && K <= panel_elements / N) {
++      auto x = a + elem_to_loc(M * K * i, a_shape, a_strides);
++      auto w = b + elem_to_loc(K * N * i, b_shape, b_strides);
++      auto y = out + M * N * i;
++      for (size_t row = 0; row < M;) {
++        const size_t count = M - row >= 12 ? 8 : M - row;
++        cblas_sgemm(
++            CblasRowMajor, CblasNoTrans, CblasTrans, count, N, K, alpha,
++            x + row * lda, lda, w, ldb, beta, y + row * ldc, ldc);
++        row += count;
++      }
++      continue;
++    }
++#endif
+     cblas_sgemm(
+         CblasRowMajor,
+         a_transposed ? CblasTrans : CblasNoTrans, // transA
