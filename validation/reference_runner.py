@@ -187,9 +187,12 @@ def run_sequence(
     prefill_mode: str = "full",
     prefill_kwargs: Optional[dict] = None,
     require_cache_length: bool = False,
+    capture_all_prefill: bool = False,
 ) -> ReferenceRun:
     import transformers
 
+    if capture_all_prefill and (not capture or prefill_mode != "full"):
+        raise ValueError("all prefill rows require a captured full-prompt run")
     tokens = torch.tensor([input_ids], dtype=torch.long, device=device)
     attention_mask = torch.ones_like(tokens)
     # A bounded hybrid cache cannot infer absolute positions from its retained
@@ -270,9 +273,14 @@ def run_sequence(
     else:
         raise ValueError("unsupported prefill mode {!r}".format(prefill_mode))
     prefill_timing = timer.finish()
-    current = outputs.logits[:, -1, :]
+    if capture_all_prefill:
+        if outputs.logits.ndim != 3 or outputs.logits.shape[:2] != (1, len(input_ids)):
+            raise ValueError("publisher did not return every prompt position")
+        current = outputs.logits[0]
+    else:
+        current = outputs.logits[:, -1, :]
     vocabulary_size = current.shape[-1]
-    greedy_ids = [int(current.argmax(dim=-1).item())] if capture else []
+    greedy_ids = current.argmax(dim=-1).tolist() if capture else []
     prefill_logits = current.float().cpu().contiguous() if capture else None
     decode_rows = []
     decode_timings = []

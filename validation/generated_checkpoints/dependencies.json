@@ -566,6 +566,10 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/prefill.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/liquid.rs",
       "tags": ["lfm3-audio", "lfm3-omni", "liquidcodec"]
     },

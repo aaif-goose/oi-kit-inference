@@ -1006,6 +1006,9 @@ def reference(request):
     if modality == "audio-tail":
         modality = "audio"
     prompt, continuation = request.get("prompt", []), request.get("continuation", [])
+    all_prefill = "prefill_positions" in request
+    if all_prefill and request["prefill_positions"] != list(range(len(prompt))):
+        raise ValueError("full prefill requires consecutive prompt positions")
     companion, media = request.get("companion"), request.get("media")
     kwargs = {}
     if family == "nemotron_voicechat":
@@ -1113,7 +1116,8 @@ def reference(request):
             consumed += len(ids)
             if cache is None or cache.get_seq_length() != consumed:
                 raise ValueError("publisher encoder lost its causal prefix")
-            rows.append(model.diffusion_head(encoded.last_hidden_state[:, -1]).squeeze(0))
+            hidden = encoded.last_hidden_state
+            rows.extend(model.diffusion_head(hidden if all_prefill else hidden[:, -1:])[0])
         if modality == "masked":
             if len(continuation) != model.config.block_size or model.config.mask_token_id not in continuation:
                 raise ValueError("expected a full masked block")
@@ -1139,6 +1143,7 @@ def reference(request):
         capture=True,
         prefill_kwargs=kwargs,
         require_cache_length=True,
+        capture_all_prefill=all_prefill,
     )
     return torch.cat((run.prefill_logits, run.decode_logits)).tolist()
 
@@ -1147,7 +1152,7 @@ def replay_inputs(request):
     """Retain the actual forced IDs and identify the remaining inputs without storing payloads."""
     fields = {k: v for k, v in request.items() if k not in ("checkpoint", "companion") and v is not None}
     encoded = json.dumps(fields, allow_nan=False, sort_keys=True, separators=(",", ":")).encode()
-    keys = ("prompt", "continuation", "positions", "capacity", "selector_top_k")
+    keys = ("prompt", "continuation", "prefill_positions", "positions", "capacity", "selector_top_k")
     return {"sha256": hashlib.sha256(encoded).hexdigest(), **{k: fields[k] for k in keys if k in fields}}
 
 

@@ -261,6 +261,7 @@ fn compare_execution(
             let continuation = [21, 12, 31, 4];
             let scores = super::prefill(&mut runtime, &prompt)?;
             let rows = super::cached_rows(&mut runtime, scores, &continuation)?;
+            let rows = super::prefill::with_earlier_rows(&mut runtime, &prompt, rows)?;
             super::publisher(path, &family, &prompt, &continuation, &rows, target_input)
         });
     }

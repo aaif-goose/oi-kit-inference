@@ -58,6 +58,7 @@ REFERENCE_INPUTS = {
     "omni-video",
 }
 PUBLISHERS = {"official", "ggml-org", "unsloth", "mlx-community"}
+FULL_PREFILL_INPUTS = {"text", "pool-transition", "target", "target-accept"}
 
 
 def git(*args: str) -> bytes:
@@ -155,6 +156,9 @@ def read_catalog(data: dict) -> dict:
     ids = catalog_ids(data)
     if data.get("numerical_reference") != "publisher-fp32-same-artifact":
         raise ValueError("generated catalog requires independent publisher FP32 acceptance")
+    full_prefill = data.get("full_prefill_inputs")
+    if not valid_tags(full_prefill) or set(full_prefill) != FULL_PREFILL_INPUTS:
+        raise ValueError("generated catalog must declare all full-prompt comparisons")
     recipes = set()
     if (
         type(data.get("inventory_complete")) is not bool
