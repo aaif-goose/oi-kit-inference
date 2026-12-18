@@ -1081,12 +1081,8 @@ def reference(request):
     if modality in {"diffusion", "diffusion-image", "diffusion-video"}:
         import diffusion_reference
 
-        if modality != "diffusion" and not media:
-            raise ValueError("missing frame features for diffusion")
-        # DiffusionGemma represents a video as timestamped, separately
-        # framed images. Each frame uses the same published image tower.
-        if modality == "diffusion-video" and sum(item["value"]["shape"][0] for item in media) != 2:
-            raise ValueError("expected two sampled frames for diffusion")
+        if modality != "diffusion" and (not media or media.is_video != (modality == "diffusion-video")):
+            raise ValueError("missing or incorrect raw diffusion input")
         return diffusion_reference.reference(
             path, prompt, continuation, safetensors, read_gguf, unpack_mlx, media
         )

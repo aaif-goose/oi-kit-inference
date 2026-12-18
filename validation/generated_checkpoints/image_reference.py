@@ -9,10 +9,11 @@ from transformers import AutoConfig, AutoModelForImageTextToText
 
 
 def build(publisher, path, family, prompt, modality, media, companion):
+    projector = None
     if path.is_file():
         import gguf_image
 
-        config, raw = gguf_image.translate(path, family, publisher.read_gguf)
+        (config, raw), projector = gguf_image.translate(path, family, publisher.read_gguf)
     else:
         config, raw = publisher.safetensors(path)
         if "optiq_vision" in config:
@@ -68,7 +69,7 @@ def build(publisher, path, family, prompt, modality, media, companion):
     if family == "inkling2_loop" and "model.llm.embed.weight" in raw:
         cls = AutoModelForImageTextToText._model_mapping[type(cfg)]
         model = bindings.converted(cls, cfg, raw)
-        return model, inputs(model, family, prompt, modality, media)
+        return model, inputs(model, family, prompt, modality, media, path, projector)
     model = AutoModelForImageTextToText.from_config(
         cfg, attn_implementation="eager", experts_implementation="eager", dtype=torch.float32
     )
@@ -184,20 +185,12 @@ def build(publisher, path, family, prompt, modality, media, companion):
     model.float().eval()
     if family.startswith("muse_"):
         publisher.muse_residual_inputs(model.model.language_model, residuals)
-    return model, inputs(model, family, prompt, modality, media)
+    return model, inputs(model, family, prompt, modality, media, path, projector)
 
 
-def host_tensor(value, dtype=torch.float32):
-    data = torch.tensor(value["values"], dtype=torch.float32).reshape(value["shape"])
-    converted = data.to(dtype)
-    if not torch.equal(data, converted.float()):
-        raise ValueError("lossy host tensor conversion")
-    return converted
-
-
-def inputs(model, family, prompt, modality, media):
+def inputs(model, family, prompt, modality, media, path, projector=None):
     if not media:
-        raise ValueError(f"missing prepared {modality} inputs")
+        raise ValueError(f"missing raw {modality} inputs")
     token = getattr(model.config, modality + "_token_id")
     ids = torch.tensor([prompt])
     slots = ids == token
@@ -206,19 +199,26 @@ def inputs(model, family, prompt, modality, media):
 
     if modality == "audio":
         audio = media.audio(family, model.config)
+        media.check_prompt(family, model.config, modality, prompt)
         if family == "gemma4":
             return {**audio, "mm_token_type_ids": slots.long() * 3}
         if family == "muse_spark":
             return audio
     else:
-        values = torch.cat([host_tensor(item["value"]) for item in media])
-        metadata = media[0]["metadata"]
+        visual = media.visual(family, model.config, path, projector)
+        media.check_prompt(family, model.config, modality, prompt)
+        if model.config.model_type == "diffusion_gemma" and media.is_video:
+            # DiffusionGemma encodes each video frame as a separate image.
+            visual = {
+                "pixel_values": visual["pixel_values_videos"],
+                "image_position_ids": visual["video_position_ids"],
+            }
 
     if family == "inkling":
         # The opening marker and payload share an ID. Keep the opening
         # embedding, then insert exactly one publisher feature per content slot.
         if modality == "image":
-            features = model.model.get_image_features(pixel_values=values).pooler_output
+            features = model.model.get_image_features(**visual).pooler_output
         else:
             features = model.model.get_audio_features(**audio).last_hidden_state
         slots[0, slots[0].nonzero()[0]] = False
@@ -229,21 +229,6 @@ def inputs(model, family, prompt, modality, media):
         embedded[slots] = features
         return {"inputs_embeds": embedded}
 
-    video = modality == "video"
-    kwargs = {"pixel_values_videos" if video else "pixel_values": values}
-    if family == "gemma4":
-        kwargs[modality + "_position_ids"] = torch.cat(
-            [host_tensor(item["metadata"]["PatchPositions"], torch.long) for item in media]
-        )
-        if video:
-            kwargs["num_frames_per_video"] = torch.tensor([values.shape[0]])
-    else:
-        if family == "inkling2_loop":
-            grid = media[0]["extents"][0]["patch_grid"]
-            shape = torch.tensor([[grid["time"], grid["height"], grid["width"]]])
-        else:
-            shape = host_tensor(metadata["PatchGrid"], torch.long)
-        kwargs[modality + "_grid_thw"] = shape
     if family.startswith("qwen") or family == "gemma4":
-        kwargs["mm_token_type_ids"] = slots.long() * (2 if video else 1)
-    return kwargs
+        visual["mm_token_type_ids"] = slots.long() * (2 if modality == "video" else 1)
+    return visual

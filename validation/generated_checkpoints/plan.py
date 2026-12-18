@@ -50,6 +50,8 @@ REFERENCE_INPUTS = {
     "codec-encode",
     "vision-image",
     "vision-video",
+    "omni-image",
+    "omni-video",
 }
 PUBLISHERS = {"official", "ggml-org", "unsloth", "mlx-community"}
 
@@ -195,6 +197,8 @@ def read_catalog(data: dict) -> dict:
         tags = set(case["tags"])
         if ("audio-processor" in tags) != ("audio" in inputs or case["family"] == "lfm3_audio"):
             raise ValueError(f"{case_id} needs consistent raw audio processor coverage")
+        if ("visual-processor" in tags) != any("image" in role or "video" in role for role in inputs):
+            raise ValueError(f"{case_id} needs consistent raw visual processor coverage")
         required = tags & {"image", "video", "audio"}
         if "audio" in required and case["family"] in {"gemma4", "inkling"}:
             required.add("audio-tail")
@@ -230,7 +234,7 @@ def read_catalog(data: dict) -> dict:
             if case["format"] == "safetensors":
                 required.add("codec-encode")
             if "lfm3-omni" in tags:
-                required.update({"vision-image", "vision-video"})
+                required.update({"vision-image", "vision-video", "omni-image", "omni-video"})
         if case["family"] == "moshi":
             required.add("categorical")
         if case["family"] == "diffusion_gemma":

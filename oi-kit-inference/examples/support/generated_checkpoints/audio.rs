@@ -727,26 +727,27 @@ fn execute_omni_gguf(
     let (device, factory) = backend::selection()?;
     let projector = root.join(&headers[1].member);
     observations::speech(&projector, artifact.speech());
-    observations::vision(&projector, &artifact);
+    let image = |salt: usize| {
+        RgbImage::new(
+            (0..32 * 32 * 3)
+                .map(|i| ((i * 13 + salt * 31) % 256) as u8)
+                .collect(),
+            32,
+            32,
+        )
+    };
+    let video = Video::new(
+        vec![image(1)?, image(2)?],
+        Some(2.0),
+        VideoSampling::FrameCount(2),
+    )?;
+    let image = image(0)?;
+    observations::vision(&projector, &artifact, &image, &video);
     super::conformance("realtime_conformance", "omni", || {
-        let image = |salt: usize| {
-            RgbImage::new(
-                (0..32 * 32 * 3)
-                    .map(|i| ((i * 13 + salt * 31) % 256) as u8)
-                    .collect(),
-                32,
-                32,
-            )
-        };
-        let video = Video::new(
-            vec![image(1)?, image(2)?],
-            Some(2.0),
-            VideoSampling::FrameCount(2),
-        )?;
         let audio = Audio::new((0..3600).map(super::audio_sample).collect(), 16_000)?;
         let input = MultimodalRequest::new(vec![
             MultimodalSegment::Text("A".into()),
-            MultimodalSegment::Media(Media::Image(image(0)?)),
+            MultimodalSegment::Media(Media::Image(image)),
             MultimodalSegment::Media(Media::Video(video)),
             MultimodalSegment::Media(Media::Audio(audio)),
         ])?;

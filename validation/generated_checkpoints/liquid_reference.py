@@ -183,7 +183,7 @@ def run_codec(lib, config, path, request, weights):
     return outputs(model.decode(torch.tensor([request["codes"]])).audio_values)
 
 
-def vision(config, tensors, request):
+def vision(config, tensors, request, path):
     from gguf_image import lfm3_vision
     from transformers.models.lfm3_vl import modeling_lfm3_vl as vl
 
@@ -207,8 +207,15 @@ def vision(config, tensors, request):
 
     tower = loaded(vl.Lfm3VlVisionModel(cfg.vision_config), component("model.vision_tower."))
     projector = loaded(vl.Lfm3VlMultiModalProjector(cfg), component("model.multi_modal_projector."))
-    pixels = torch.tensor(request["pixels"]).reshape(-1, 1536)
-    hidden = tower(pixels, torch.tensor(request["grid"])).last_hidden_state
+    if request["input"].startswith("omni-"):
+        modality = request["input"].split("-")[1]
+        data = request["media"].visual("lfm3_audio", cfg, path)
+        pixels = data["pixel_values_videos" if modality == "video" else "pixel_values"]
+        grid = data[modality + "_grid_thw"]
+    else:
+        pixels = torch.tensor(request["pixels"]).reshape(-1, 1536)
+        grid = torch.tensor(request["grid"])
+    hidden = tower(pixels, grid).last_hidden_state
     return outputs(hidden, projector(hidden))
 
 
@@ -216,9 +223,9 @@ def reference(path, request, read_gguf):
     kind = request["input"]
     directory = path.parent if path.is_file() else path
     config = json.loads((directory / "config.json").read_text())
-    if kind.startswith("vision-"):
+    if kind.startswith(("vision-", "omni-")):
         _, tensors = read_gguf(path, lambda k: k.startswith(("v.", "mm.")) and not k.startswith("mm.a."))
-        return vision(config, tensors, request)
+        return vision(config, tensors, request, path)
     package = publisher_sources.package("liquid", publisher_sources.LIQUID)
     if kind.startswith("codec"):
         weights = read_gguf(path, lambda k: k.startswith("a.gen.wav."))[1] if path.is_file() else None

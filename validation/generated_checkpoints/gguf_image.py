@@ -122,6 +122,10 @@ def translate(path, family, read):
         for k, v in reader.fields.items()
         if k.startswith("clip.audio.")
     }
+    return model(path, family, read, meta, vision, audio), meta
+
+
+def model(path, family, read, meta, vision, audio):
     if family in {"muse_glimmer", "muse_spark"}:
         return muse(*read(path), meta, vision, family, audio)
     if family == "inkling":
@@ -330,7 +334,14 @@ def gemma(reader, tensors, meta, vision, audio):
             ("patch_norm.3", "pos_norm"),
         ):
             for suffix in (".bias", ".weight"):
-                out[base + target + suffix] = vision.pop("v." + key + suffix)
+                value = vision.pop("v." + key + suffix)
+                # The converter packs each patch in CHW order. Reverse the
+                # permutation of both affine vectors and the input columns
+                # before calling the publisher on its interleaved RGB patches.
+                if key == "patch_norm.1" or (key == "patch_embd" and suffix == ".weight"):
+                    side = cfg["vision_config"]["model_patch_size"]
+                    value = value.unflatten(-1, (3, side, side)).movedim(-3, -1).flatten(-3)
+                out[base + target + suffix] = value
         if vision:
             raise ValueError(f"unmapped Gemma unified weights: {list(vision)}")
         return cfg, out

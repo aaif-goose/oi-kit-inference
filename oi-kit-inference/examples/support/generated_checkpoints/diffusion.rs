@@ -471,12 +471,14 @@ pub(super) fn publisher_scores(fixture: &Fixture, input: &str) -> Result<()> {
                 Media, ModelCapabilitySession, MultimodalPreparationSession, MultimodalRequest,
                 MultimodalSegment as Segment,
             };
-            let media =
-                match super::multimodal::vision_inputs(12, input == "diffusion-video")?.pop() {
-                    Some(ChatPart::Image(image)) => Media::Image(image),
-                    Some(ChatPart::Video(video)) => Media::Video(video),
-                    _ => anyhow::bail!("missing diffusion media"),
-                };
+            let source = super::multimodal::vision_inputs(12, input == "diffusion-video")?
+                .pop()
+                .context("missing diffusion media")?;
+            let media = match &source {
+                ChatPart::Image(image) => Media::Image(image.clone()),
+                ChatPart::Video(video) => Media::Video(video.clone()),
+                _ => anyhow::bail!("missing diffusion media"),
+            };
             let request = MultimodalRequest::new(vec![
                 Segment::TokenIds(vec![1, 17, 7]),
                 Segment::Media(media),
@@ -500,8 +502,9 @@ pub(super) fn publisher_scores(fixture: &Fixture, input: &str) -> Result<()> {
             )
             .map_err(|error| anyhow::anyhow!("{error:?}"))?;
             let ids = super::TextDriver::prepared_input_token_ids(&runtime, &prompt)?;
-            let parts = super::multimodal::prepared_features(&runtime, &prompt)?;
-            (prompt, ids, serde_json::json!(parts))
+            let observation =
+                super::multimodal::observe_media(&runtime, &prompt, &source, fixture.family)?;
+            (prompt, ids, Some(observation))
         }
     } else {
         let prefix = vec![1, 17, 7, 4, 17];
@@ -509,7 +512,7 @@ pub(super) fn publisher_scores(fixture: &Fixture, input: &str) -> Result<()> {
             runtime.backend(),
             prefix.clone(),
         )?;
-        (prompt, prefix, serde_json::Value::Null)
+        (prompt, prefix, None)
     };
     let mut driver = TextGenerationDriver::new(&mut runtime);
     let mut state = driver.start(prompt, config, Unconstrained)?;
@@ -543,11 +546,18 @@ pub(super) fn publisher_scores(fixture: &Fixture, input: &str) -> Result<()> {
                 .map(|row| row.into_iter().map(|s| s.score).collect::<Vec<f32>>()),
         );
     }
-    super::publisher_request(
-        &fixture.checkpoint,
-        fixture.family,
-        input,
-        &rows,
-        serde_json::json!({"prompt":prefix,"continuation":canvas,"media":media}),
-    )
+    let request = serde_json::json!({"prompt":prefix,"continuation":canvas});
+    match media {
+        Some(observation) => super::reference::publisher_media(
+            &fixture.checkpoint,
+            fixture.family,
+            input,
+            &rows,
+            request,
+            observation,
+        ),
+        None => {
+            super::publisher_request(&fixture.checkpoint, fixture.family, input, &rows, request)
+        }
+    }
 }

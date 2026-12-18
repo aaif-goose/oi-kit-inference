@@ -3,7 +3,10 @@
 
 use super::super::{
     backend::{self, Cache, Context, NativeTensor, Neural},
-    reference::{bind_parameters, check, component_parameter, publisher_media, publisher_request},
+    reference::{
+        bind_parameters, check, component_parameter, publisher_media, publisher_request,
+        MediaObservation,
+    },
 };
 use anyhow::{ensure, Result};
 use oi_kit_inference_architectures::lfm3::audio::{
@@ -56,13 +59,19 @@ pub(super) fn speech(path: &Path, model: &PreparedAudio) {
         let mut state = HybridState::<Cache>::device(model.encoder.state_layout().clone(), &[])?;
         let hidden = encoder.forward(&input, &mut state, ctx)?;
         let projected = projector.forward(&hidden, ctx)?;
+        let mut observation = MediaObservation::new(json!({"samples":pcm,"sampling_rate":16000}));
+        observation.append(
+            "features",
+            vec![1, features.frames, features.mel_bins],
+            features.values,
+        )?;
         publisher_media(
             path,
             "lfm3_audio",
             "speech",
             &[hidden.to_f32_vec(ctx)?, projected.to_f32_vec(ctx)?],
-            json!({"measurement":"tensor", "raw_media":{"samples":pcm,"sampling_rate":16000}}),
-            json!({"features":{"shape":[1,features.frames,features.mel_bins],"values":features.values}}),
+            json!({"measurement":"tensor"}),
+            observation,
         )
     });
     let codes = (0..12).map(|i| (i * 13 + 5) % 31).collect::<Vec<i32>>();
@@ -180,26 +189,31 @@ pub(super) fn speech(path: &Path, model: &PreparedAudio) {
 }
 
 #[cfg(feature = "image")]
-pub(super) fn vision(path: &Path, artifact: &oi_kit_inference::api::audio::PreparedOmni) {
+pub(super) fn vision(
+    path: &Path,
+    artifact: &oi_kit_inference::api::audio::PreparedOmni,
+    image: &oi_kit_inference_core::RgbImage,
+    video: &oi_kit_inference_core::Video,
+) {
+    use super::super::multimodal::raw_vision;
+    use oi_kit_inference::api::ChatPart;
     use oi_kit_inference_architectures::lfm3::vision::{
         VisionBlock, VisionInput, VisionPatchifier, VisionProjector,
     };
+    use oi_kit_inference_core::{
+        decision::{DecisionBinding, DecisionBindingFactory},
+        InputMetadataKey, Media, PreparedInputPayload, TokenizedMultimodalRequest,
+    };
+    use oi_kit_inference_text::tokenizer::Tokenizer;
     let (declaration, weights) = artifact.vision_components();
-    for (name, time) in [("vision-image", 1), ("vision-video", 2)] {
-        check("publisher_fp32", name, || {
-            let ctx = &backend::open_context()?;
-            let grid = [(time, 4, 4)];
-            let count = time * 16;
-            let pixels = (0..count * 1536)
-                .map(|i| ((i * 31 + i / 67) % 257 - 128) as f32 / 128.0)
-                .collect::<Vec<_>>();
-            let input = NativeTensor::from_f32_slice(&pixels, &[count, 1536], ctx)?;
+    let forward =
+        |input: &NativeTensor, grid: &[(i32, i32, i32)], ctx: &Context| -> Result<[Vec<f32>; 2]> {
             let mut patchifier = VisionPatchifier::<Neural>::new(declaration, ctx)?;
             bind(&mut patchifier, weights, ctx)?;
             let (mut h, state) = patchifier.forward(
                 VisionInput {
-                    pixels: &input,
-                    grid: &grid,
+                    pixels: input,
+                    grid,
                 },
                 ctx,
             )?;
@@ -211,12 +225,92 @@ pub(super) fn vision(path: &Path, artifact: &oi_kit_inference::api::audio::Prepa
             let mut projector = VisionProjector::<Neural>::new(declaration, ctx)?;
             bind(&mut projector, weights, ctx)?;
             let projected = projector.forward(&h, &state, ctx)?;
+            Ok([h.to_f32_vec(ctx)?, projected.to_f32_vec(ctx)?])
+        };
+    // Retain the larger, two-time-step synthetic probes independently.
+    for (name, time) in [("vision-image", 1), ("vision-video", 2)] {
+        check("publisher_fp32", name, || {
+            let ctx = &backend::open_context()?;
+            let grid = [(time, 4, 4)];
+            let count = time * 16;
+            let pixels = (0..count * 1536)
+                .map(|i| ((i * 31 + i / 67) % 257 - 128) as f32 / 128.0)
+                .collect::<Vec<_>>();
+            let input = NativeTensor::from_f32_slice(&pixels, &[count, 1536], ctx)?;
             publisher_request(
                 path,
                 "lfm3_audio",
                 name,
-                &[h.to_f32_vec(ctx)?, projected.to_f32_vec(ctx)?],
+                &forward(&input, &grid, ctx)?,
                 json!({"measurement":"tensor","pixels":pixels,"grid":grid}),
+            )
+        });
+    }
+    for (name, source, media) in [
+        (
+            "omni-image",
+            ChatPart::Image(image.clone()),
+            Media::Image(image.clone()),
+        ),
+        (
+            "omni-video",
+            ChatPart::Video(video.clone()),
+            Media::Video(video.clone()),
+        ),
+    ] {
+        check("publisher_fp32", name, || {
+            let (device, factory) = backend::selection()?;
+            let binding = factory.decision_binding(&device)?;
+            let ctx = binding.context();
+            let tokenizer = Tokenizer::from_bytes(&artifact.speech().text_assets.tokenizer)
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            let (input, _) = oi_kit_inference_runtime::processor_binding::prepare_graph_input::<
+                NativeTensor,
+                _,
+                _,
+            >(
+                &binding.input_lowering(),
+                &artifact.vision_processor(),
+                &TokenizedMultimodalRequest::from_media(media),
+                &mut |text| {
+                    tokenizer
+                        .encode(text, false)
+                        .map(|encoding| encoding.get_ids().to_vec())
+                        .map_err(|error| std::io::Error::other(error.to_string()))
+                },
+            )?;
+            let mut observations = MediaObservation::new(raw_vision(&source)?);
+            let mut visuals = input
+                .parts()
+                .iter()
+                .filter_map(|part| match part.payload() {
+                    PreparedInputPayload::Tensor(t) => {
+                        Some((t, part.metadata_value(InputMetadataKey::PatchGrid)))
+                    }
+                    _ => None,
+                });
+            let Some((pixels, Some(grid))) = visuals.next() else {
+                anyhow::bail!("missing Omni visual input")
+            };
+            ensure!(
+                visuals.next().is_none() && grid.shape() == [1, 3],
+                "expected one Omni visual grid"
+            );
+            let dims = grid.to_i32_vec(ctx)?;
+            let grid = [(dims[0], dims[1], dims[2])];
+            observations.append(
+                "pixels",
+                pixels.shape().iter().map(|&v| v as usize).collect(),
+                pixels.to_f32_vec(ctx)?,
+            )?;
+            observations.append("grid", vec![1, 3], dims.iter().map(|&v| v as f32).collect())?;
+            publisher_media(
+                path,
+                "lfm3_audio",
+                name,
+                &forward(pixels, &grid, ctx)?,
+                json!({"measurement":"tensor"}),
+                observations,
             )
         });
     }

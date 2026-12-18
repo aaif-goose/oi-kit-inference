@@ -146,17 +146,48 @@ pub(super) fn publisher_media(
     family: &str,
     input: &str,
     observed: &[Vec<f32>],
-    request: Value,
-    prepared: Value,
+    mut request: Value,
+    prepared: MediaObservation,
 ) -> Result<()> {
-    let tensors: BTreeMap<String, ProcessorTensor> = serde_json::from_value(prepared)?;
+    let MediaObservation { raw, tensors } = prepared;
     ensure!(
-        request["raw_media"].is_object()
-            && !tensors.is_empty()
-            && tensors.values().all(ProcessorTensor::valid),
+        raw.is_object() && !tensors.is_empty() && tensors.values().all(ProcessorTensor::valid),
         "invalid native processor observations"
     );
+    request["raw_media"] = raw;
     compare(checkpoint, family, input, observed, request, tensors)
+}
+
+pub(super) struct MediaObservation {
+    raw: Value,
+    tensors: BTreeMap<String, ProcessorTensor>,
+}
+
+impl MediaObservation {
+    pub(super) fn new(raw: Value) -> Self {
+        Self {
+            raw,
+            tensors: BTreeMap::new(),
+        }
+    }
+
+    /// Consecutive frame parts share the leading frame dimension in the
+    /// publisher batch. Preserve padding, grid rows and coordinates verbatim.
+    pub(super) fn append(&mut self, name: &str, shape: Vec<usize>, values: Vec<f32>) -> Result<()> {
+        let tensor = ProcessorTensor { shape, values };
+        ensure!(tensor.valid(), "invalid native {name} observation");
+        if let Some(previous) = self.tensors.get_mut(name) {
+            ensure!(
+                previous.shape[1..] == tensor.shape[1..],
+                "inconsistent {name} frame shapes"
+            );
+            previous.shape[0] += tensor.shape[0];
+            previous.values.extend(tensor.values);
+        } else {
+            self.tensors.insert(name.to_owned(), tensor);
+        }
+        Ok(())
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -228,7 +259,7 @@ fn compare(
     let mut processor_scores = BTreeMap::new();
     for (name, tensor) in preprocessing {
         let native = &prepared[&name];
-        let exact = !matches!(name.as_str(), "features" | "pixels")
+        let exact = name != "features"
             || execution.processor.as_deref() == Some("Gemma4UnifiedAudioFeatureExtractor");
         let mut score = compare_tensor(input, &native.values, tensor.values, exact)?;
         score["shape"] = json!(native.shape);

@@ -1093,6 +1093,8 @@ where
 {
     let width = image.width() as usize;
     let height = image.height() as usize;
+    let mean = plan.mean.map(|x| x * InklingImagePlan::BYTE_SCALE);
+    let std = plan.std.map(|x| x * InklingImagePlan::BYTE_SCALE);
     let patch = plan.patch_size;
     let patch_count = plan
         .patch_rows
@@ -1121,10 +1123,7 @@ where
                             } else {
                                 plan.padding_value
                             };
-                            output.push(
-                                (raw * plan.rescale_factor - plan.mean[channel])
-                                    / plan.std[channel],
-                            );
+                            output.push((raw - mean[channel]) / std[channel]);
                         }
                     }
                 }
