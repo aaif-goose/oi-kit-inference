@@ -89,6 +89,8 @@ executing the verified source bytes. Strict loading checks named parameters
 against the supplied tensors, including aliases. When Transformers handles
 layout conversion, its loading report must be clean. Each probe tracks
 verified parameters through module calls and streamed layer replacement.
+Transformers conversion explicitly disables Hub kernel substitution and
+rejects a converted model with kernels enabled.
 Forward hooks reject unverified parameters and check for dense CPU FP32 tensors,
 evaluation mode and eager attention. For each input the runner checks the
 observed publisher modules. Drafts require target context and prediction
