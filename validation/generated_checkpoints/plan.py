@@ -165,6 +165,9 @@ def read_catalog(data: dict) -> dict:
     full_prefill = data.get("full_prefill_inputs")
     if not valid_tags(full_prefill) or set(full_prefill) != FULL_PREFILL_INPUTS:
         raise ValueError("generated catalog must declare all full-prompt comparisons")
+    video_inputs = data.get("video_context_inputs")
+    if not valid_tags(video_inputs) or set(video_inputs) != {"video", "video-sampled"}:
+        raise ValueError("generated video contexts require consecutive and sampled clips")
     recipes = set()
     if (
         type(data.get("inventory_complete")) is not bool
@@ -218,8 +221,8 @@ def read_catalog(data: dict) -> dict:
         if ("visual-processor" in tags) != any("image" in role or "video" in role for role in inputs):
             raise ValueError(f"{case_id} needs consistent raw visual processor coverage")
         required = tags & {"image", "video", "audio"}
-        if ("video" in inputs) != ("video-sampled" in inputs):
-            raise ValueError(f"{case_id} must check both consecutive and sampled video frames")
+        if set(inputs).intersection(video_inputs):
+            required.update(video_inputs)
         required.update(storage_inputs(case))
         if "audio" in required and case["family"] in {"gemma4", "inkling"}:
             required.add("audio-tail")

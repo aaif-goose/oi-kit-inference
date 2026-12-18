@@ -13,6 +13,10 @@
       "all": true
     },
     {
+      "path": "validation/generated_checkpoints/publisher.py",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-evaluation/fixtures/voicechat/sources.json",
       "all": true
     },

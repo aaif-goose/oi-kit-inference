@@ -1,6 +1,7 @@
 {
   "schema": 1,
   "numerical_reference": "publisher-fp32-same-artifact",
+  "video_context_inputs": ["video", "video-sampled"],
   "full_prefill_inputs": [
     "text", "pool-transition", "target", "target-accept", "voicechat",
     "image", "video", "video-sampled", "audio", "audio-tail", "audio-prepared"
