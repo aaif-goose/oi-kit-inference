@@ -379,7 +379,8 @@ pub struct QwenFp8QuantizationConfig {
     pub quant_method: String,
     /// FP8 scalar format; must be `e4m3`.
     pub fmt: String,
-    /// Activation policy; must be `dynamic`.
+    /// Publisher activation metadata must be `dynamic` (no stored input scales).
+    /// The model declares F32 activation arithmetic independently of weight storage.
     pub activation_scheme: String,
     /// Weight block geometry; must be `[128, 128]`.
     #[serde(default)]
