@@ -266,6 +266,8 @@ def read_catalog(data: dict) -> dict:
             required.update({"text", "masked"})
         if "image-video" in tags and not set(inputs) & {"image", "vision-image", "diffusion-image"}:
             raise ValueError(f"{case_id} requires independent vision coverage")
+        if ("codec-encode" in inputs) != ("codec-roundtrip" in tags):
+            raise ValueError(f"{case_id} must declare the encoder and codec round trip together")
         if missing := required - set(inputs):
             raise ValueError(f"{case_id} lacks required publisher inputs {sorted(missing)}")
         validate_sources(case_id, case["sources"])

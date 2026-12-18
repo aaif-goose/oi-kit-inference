@@ -27,12 +27,12 @@ def codec(weights, config, request):
     state = group(weights, "waveform." if request["compact"] else "tts_model.audio_codec.")
     model = nemo.ear().RVQVAEModel(OmegaConf.create(config))
     if request["input"] == "codec-encode":
-        model.register_module("decoder", None)
         nemo.bind(model, state)
         pcm = torch.tensor(request["pcm"])[None, None]
         latents = model.ae_encode(pcm)
         codes, _ = model.encode(pcm, torch.tensor([pcm.shape[-1]]))
-        return rows(latents, codes)
+        decoded, _ = model.decode(codes)
+        return rows(latents, codes, decoded)
     model.register_module("encoder", None)
     if request["compact"]:
         # The compact synthesis artifact contains only the codebook centroids.

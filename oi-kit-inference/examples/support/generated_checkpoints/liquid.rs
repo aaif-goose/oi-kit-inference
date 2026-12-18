@@ -133,13 +133,16 @@ pub(super) fn speech(path: &Path, model: &PreparedAudio) {
             let latents = codec
                 .encode_latents(&input, &mut fresh()?, ctx)?
                 .to_f32_vec(ctx)?;
-            let ids = codec.encode(&input, &mut fresh()?, ctx)?.to_i32_vec(ctx)?;
-            let codes = ids.into_iter().map(|i| i as f32).collect();
+            let ids = codec.encode(&input, &mut fresh()?, ctx)?;
+            let mut state =
+                HybridState::<Cache>::device(model.codec.decoder_state_layout().clone(), &[])?;
+            let decoded = codec.decode(&ids, &mut state, ctx)?.to_f32_vec(ctx)?;
+            let codes = ids.to_i32_vec(ctx)?.into_iter().map(|i| i as f32).collect();
             publisher_request(
                 path,
                 "lfm3_audio",
                 "codec-encode",
-                &[latents, codes],
+                &[latents, codes, decoded],
                 json!({"measurement":"tensor", "exact_row":1, "pcm":pcm}),
             )
         });

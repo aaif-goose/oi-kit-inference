@@ -155,7 +155,7 @@ class Store:
             "rnnt": ("stt_model.rnnt_joint.", "stt_model.rnnt_decoder."),
             "function": ("stt_model.function_head.",),
             "tts": ("tts_model.tts_model.", "tts_model.audio_prompt_latents."),
-            "codec-encode": ("tts_model.audio_codec.encoder.", "tts_model.audio_codec.prvq."),
+            "codec-encode": ("tts_model.audio_codec.",),
             "codec": ("tts_model.audio_codec.decoder.", "tts_model.audio_codec.prvq."),
         }[kind]
         return self.read(key for key in self.shapes if key.startswith(prefixes))

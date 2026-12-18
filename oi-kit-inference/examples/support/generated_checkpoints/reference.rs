@@ -276,7 +276,7 @@ fn compare(
         let native = &prepared[&name];
         let exact = name != "features"
             || execution.processor.as_deref() == Some("Gemma4UnifiedAudioFeatureExtractor");
-        let mut score = compare_tensor(input, &native.values, tensor.values, exact)?;
+        let mut score = compare_tensor(&native.values, tensor.values, exact, false)?;
         score["shape"] = json!(native.shape);
         score["native_sha256"] = json!(native.digest());
         if score["passed"] != true {
@@ -290,7 +290,11 @@ fn compare(
     for (index, (actual, reference)) in observed.iter().zip(expected).enumerate() {
         if request["measurement"] == "tensor" {
             let exact = request["exact_row"].as_u64() == Some(index as u64);
-            let result = compare_tensor(input, actual, reference, exact)?;
+            let waveform = matches!(
+                (input, index),
+                ("codec", 0) | ("codec-control", 1) | ("codec-encode", 2)
+            );
+            let result = compare_tensor(actual, reference, exact, waveform)?;
             if result["passed"] != true {
                 failures += 1;
                 eprintln!("publisher {input} tensor {index}: {result}");
@@ -364,7 +368,12 @@ fn compare(
 
 /// Ordinary activations share the checkpoint relative and cosine bounds.
 /// Codec waveform samples also retain the released absolute error bound.
-fn compare_tensor(input: &str, actual: &[f32], reference: Vec<f32>, exact: bool) -> Result<Value> {
+fn compare_tensor(
+    actual: &[f32],
+    reference: Vec<f32>,
+    exact: bool,
+    waveform: bool,
+) -> Result<Value> {
     use oi_kit_inference_core::{
         ObservationSet, ObservationValue, TensorObservation, TensorObservationData,
     };
@@ -386,11 +395,7 @@ fn compare_tensor(input: &str, actual: &[f32], reference: Vec<f32>, exact: bool)
     };
     let limits = CheckpointParityOptions::default().logits;
     let tolerance = NumericTolerance {
-        absolute_max: if matches!(input, "codec" | "codec-control") {
-            0.05
-        } else {
-            f64::MAX
-        },
+        absolute_max: if waveform { 0.05 } else { f64::MAX },
         relative_l2_max: limits.relative_l2_max,
         cosine_similarity_min: limits.cosine_similarity_min,
     };

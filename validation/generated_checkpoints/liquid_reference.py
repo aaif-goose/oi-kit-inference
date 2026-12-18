@@ -171,6 +171,8 @@ def run_codec(lib, config, path, request, weights):
     if weights is None:
         loaded(model, load_file(path / "model.safetensors"))
     else:
+        if request["input"] == "codec-encode":
+            raise ValueError("the LiquidCodec GGUF companion contains only the decoder")
         codebook = weights.pop("a.gen.wav.quant.first.codebook.weight")
         loaded(model, decoder_weights(model, weights))
         verify_codebook(model, codebook)
@@ -179,7 +181,7 @@ def run_codec(lib, config, path, request, weights):
         hook = model.to_quantizer.register_forward_hook(lambda module, args, output: values.append(output.mT))
         codes = model.encode(torch.tensor([request["pcm"]])).audio_codes
         hook.remove()
-        return outputs(values[0], codes)
+        return outputs(values[0], codes, model.decode(codes).audio_values)
     return outputs(model.decode(torch.tensor([request["codes"]])).audio_values)
 
 
