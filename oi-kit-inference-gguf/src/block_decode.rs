@@ -191,18 +191,19 @@ impl BlockDecoder {
                     0
                 };
                 let bias = if asymmetric { self.half(&b[2..]) } else { 0. };
-                for j in 0..32 {
-                    let code = if j < 16 {
-                        b[offset + j] & 15
-                    } else {
-                        b[offset + j - 16] >> 4
-                    };
-                    let code = i32::from(code) | if q5 { ((high >> j) & 1) as i32 * 16 } else { 0 };
-                    y[j] = encode(if asymmetric {
+                let codes = &b[offset..][..16];
+                let y = &mut y[..32];
+                let decode = |index: usize, nibble: u8| {
+                    let code = i32::from(nibble) | (((high >> index) & 1) as i32 * 16);
+                    encode(if asymmetric {
                         d * code as f32 + bias
                     } else {
                         d * (code - if q5 { 16 } else { 8 }) as f32
-                    });
+                    })
+                };
+                for (i, &byte) in codes.iter().enumerate() {
+                    y[i] = decode(i, byte & 15);
+                    y[i + 16] = decode(i + 16, byte >> 4);
                 }
             }
             GgmlType::Q4K | GgmlType::Q5K => {
@@ -210,23 +211,28 @@ impl BlockDecoder {
                 let d = self.half(b);
                 let dm = self.half(&b[2..]);
                 let scales = unpack_k_scale_min(b[4..16].try_into().expect("K-block scale table"));
+                // Q5_K stores one high bit per group in each of these 32 bytes.
+                let high = &b[16..48];
                 let qs = &b[if q5 { 48 } else { 16 }..];
                 for (g, (sc, min)) in scales.into_iter().enumerate() {
                     let scale = d * sc as f32;
                     let minimum = dm * min as f32;
+                    let group = &qs[(g / 2) * 32..][..32];
+                    let values = &mut y[g * 32..][..32];
                     for i in 0..32 {
-                        let byte = qs[(g / 2) * 32 + i];
-                        let code = (if g % 2 == 0 { byte & 15 } else { byte >> 4 })
-                            | if q5 && b[16 + i] & (1 << g) != 0 {
-                                16
-                            } else {
-                                0
-                            };
-                        y[g * 32 + i] = encode(scale * code as f32 - minimum);
+                        let low = (group[i] >> (g % 2 * 4)) & 15;
+                        let code = if q5 {
+                            low | (((high[i] >> g) & 1) << 4)
+                        } else {
+                            low
+                        };
+                        values[i] = encode(scale * code as f32 - minimum);
                     }
                 }
             }
             GgmlType::Q6K => {
+                let b = &b[..210];
+                let y = &mut y[..256];
                 let d = self.half(&b[208..]);
                 for section in 0..2 {
                     for part in 0..4 {
