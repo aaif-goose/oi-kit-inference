@@ -546,7 +546,7 @@
       "all": true
     },
     {
-      "path": "oi-kit-inference-backend-candle/src/checkpoint.rs",
+      "prefix": "oi-kit-inference-backend-candle/",
       "all": true
     },
     {
@@ -1137,10 +1137,6 @@
         "gguf",
         "safetensors"
       ]
-    },
-    {
-      "prefix": "oi-kit-inference-backend-candle/",
-      "all": true
     },
     {
       "path": "validation/VALIDATION.md",

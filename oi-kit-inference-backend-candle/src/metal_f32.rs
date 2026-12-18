@@ -179,6 +179,55 @@ pub(crate) fn project(input: &Tensor, weight: &Tensor) -> Result<Tensor> {
     product(input, weight, true, input.dim(0)? >= 4)
 }
 
+fn dot_lanes(rows: usize, value_product: bool) -> usize {
+    if value_product && rows >= 4 && !crate::matmul::scalar_projections() {
+        4
+    } else {
+        16
+    }
+}
+
+// Match f32_dot with weight widening in registers. A complete four-row
+// batch shares each coefficient without changing any score's accumulation.
+pub(crate) fn project_bf16_weights(input: &Tensor, weight: &Tensor) -> Result<Tensor> {
+    let (rows, width) = input.dims2()?;
+    let (columns, weight_width) = weight.dims2()?;
+    if width == 0 || width != weight_width {
+        candle_core::bail!("projection input and weight widths differ");
+    }
+    if rows == 0 || columns == 0 {
+        return Tensor::zeros((rows, columns), DType::F32, input.device());
+    }
+    let lanes = dot_lanes(rows, true);
+    let (kernel, batch) = if lanes == 4 && rows.is_multiple_of(4) && width.is_multiple_of(4) {
+        ("f32_bf16_projection_batched", 4)
+    } else {
+        ("f32_bf16_projection", 1)
+    };
+    Launch {
+        kernel,
+        shape: &(rows, columns).into(),
+        dtype: DType::F32,
+        grid: MTLSize {
+            width: columns
+                .checked_mul(lanes)
+                .ok_or_else(|| candle_core::Error::Msg("Metal projection grid overflows".into()))?,
+            height: rows / batch,
+            depth: 1,
+        },
+        group: 64,
+    }
+    .binary(
+        input,
+        weight,
+        [
+            u32::try_from(width)?,
+            u32::try_from(columns)?,
+            u32::try_from(lanes)?,
+        ],
+    )
+}
+
 fn product(lhs: &Tensor, rhs: &Tensor, transpose_rhs: bool, value_product: bool) -> Result<Tensor> {
     let [batch @ .., rows, width] = lhs.dims() else {
         candle_core::bail!("ordered Metal product requires matrix inputs");
@@ -214,11 +263,7 @@ fn product(lhs: &Tensor, rhs: &Tensor, transpose_rhs: bool, value_product: bool)
         *width,
         columns,
         usize::from(!transpose_rhs),
-        if value_product && *rows >= 4 && !crate::matmul::scalar_projections() {
-            4
-        } else {
-            16
-        },
+        dot_lanes(*rows, value_product),
         usize::from(!transpose_rhs),
         heads,
         lb,
