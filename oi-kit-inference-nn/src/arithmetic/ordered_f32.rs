@@ -375,6 +375,7 @@ pub const fn attention_value_lanes(query_rows: u64) -> usize {
 
 /// Fused dot with a fixed lane count and a fixed pairwise merge.
 /// The caller selects whether the tail occupies its original lanes.
+#[inline]
 pub fn dot<const N: usize>(a: &[f32], b: &[f32], pad: bool) -> f32 {
     let mut lanes = [0.; N];
     let aligned = a.len() / N * N;
@@ -392,6 +393,7 @@ pub fn dot<const N: usize>(a: &[f32], b: &[f32], pad: bool) -> f32 {
 }
 
 /// Merges four, sixteen or thirty-two FP32 lanes.
+#[inline]
 pub fn reduce_dot_lanes(lanes: &mut [f32]) -> f32 {
     for step in [16, 8, 4] {
         if lanes.len() >= 2 * step {
@@ -404,6 +406,7 @@ pub fn reduce_dot_lanes(lanes: &mut [f32]) -> f32 {
 }
 
 /// A sixteen-lane dot with scalar accumulation after the last complete group.
+#[inline]
 pub fn unpacked_dot(a: &[f32], b: &[f32]) -> f32 {
     dot::<16>(a, b, false)
 }

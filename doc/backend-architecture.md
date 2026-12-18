@@ -143,9 +143,15 @@ single `PreparedExecutionError` across ordinary, routed, partitioned, and
 prediction construction. The facade exposes the core result through
 `LoadedModelLoadError::Load` and adds tokenizer and text metadata failures.
 
-MLX and Candle scalar packed projections reuse one stack buffer per contraction
-to decode successive GGML blocks. The GGUF decoder defines the maximum block
-width of 256 F32 values. Direct Metal kernels operate on the packed weights.
+MLX and Candle CPU weight-only projections decode packed GGML weights into
+worker-local stack buffers. Each buffer holds up to 256 FP32 values. Q8_0
+conversion can fill it with eight blocks while preserving each block's
+reduction boundary. Candle keeps its sixteen-lane dot. MLX accumulates in
+column order, grouping four output rows during decode or up to 64 tokens
+during prefill. Each worker uses at most four buffers. MLX stages at most
+4 MiB of transposed activations and results per projection and uses direct
+row contractions when a tile would exceed that limit. The weights remain
+packed. Direct Metal kernels operate on the packed weights.
 
 ## Follow one operator from a loaded model to Metal
 

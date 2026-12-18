@@ -145,6 +145,7 @@ mod decode;
 mod dispatch;
 mod packed_gated_decode;
 mod scalar_window;
+mod weight_only;
 pub(crate) use packed_gated_decode::try_packed_gated_decode;
 mod kernels;
 mod packed_metal;

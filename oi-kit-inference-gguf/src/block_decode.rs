@@ -315,7 +315,8 @@ pub struct PackedRows<'a> {
 
 impl PackedRows<'_> {
     /// Contracts one original weight row with an FP32 activation row in column order.
-    /// Only one decoded block is live. Each product accumulates with fused multiply-add.
+    /// Products accumulate with fused multiply-add. The only decoded
+    /// storage is the caller's workspace.
     pub fn dot_row(&self, row: usize, input: &[f32], workspace: &mut [f32]) -> Result<f32> {
         let columns = self.row_bytes / self.decoder.bytes * self.decoder.values;
         if input.len() != columns {
@@ -341,29 +342,55 @@ impl PackedRows<'_> {
         workspace: &mut [f32],
         mut consume: impl FnMut(usize, &[f32]),
     ) -> Result<()> {
-        if row >= self.physical_rows {
+        self.visit_row_group(row, [workspace], |column, [block]| consume(column, block))
+    }
+
+    /// Visits the same block of several adjacent rows together, in column order.
+    /// The caller supplies one workspace per row, each holding at least one
+    /// block. A larger workspace permits batching Q8_0 conversions within
+    /// [`BlockDecoder::MAX_BLOCK_VALUES`]. The consumer still sees exactly
+    /// one original block per row, preserving block reduction boundaries.
+    pub fn visit_row_group<const ROWS: usize>(
+        &self,
+        first: usize,
+        mut workspaces: [&mut [f32]; ROWS],
+        mut consume: impl FnMut(usize, [&[f32]; ROWS]),
+    ) -> Result<()> {
+        if ROWS == 0 || first > self.physical_rows || ROWS > self.physical_rows - first {
             return Err(Error::tensor(
                 "<blocks>",
-                "packed row index exceeds storage",
+                "packed row group is empty or exceeds storage",
             ));
         }
-        let available = workspace.len();
-        let decoded = workspace.get_mut(..self.decoder.values).ok_or_else(|| {
-            Error::tensor(
+        let available = workspaces.iter().map(|w| w.len()).min().unwrap_or_default();
+        let block = self.decoder.values;
+        if available < block {
+            return Err(Error::tensor(
                 "<blocks>",
                 format!(
                     "one {:?} block requires {} F32 values, workspace has {available}",
-                    self.decoder.encoding, self.decoder.values
+                    self.decoder.encoding, block
                 ),
-            )
-        })?;
-        let start = row * self.row_bytes;
-        for (index, encoded) in self.encoded[start..start + self.row_bytes]
-            .chunks_exact(self.decoder.bytes)
-            .enumerate()
-        {
-            self.decoder.decode_into(encoded, decoded)?;
-            consume(index * decoded.len(), decoded);
+            ));
+        }
+        let batch = if self.decoder.encoding == GgmlType::Q8_0 {
+            available.min(BlockDecoder::MAX_BLOCK_VALUES) / block
+        } else {
+            1
+        };
+        let rows = &self.encoded[first * self.row_bytes..(first + ROWS) * self.row_bytes];
+        let mut column = 0;
+        for start in (0..self.row_bytes).step_by(self.decoder.bytes * batch) {
+            let bytes = (self.row_bytes - start).min(self.decoder.bytes * batch);
+            let values = bytes / self.decoder.bytes * block;
+            for (row, scratch) in rows.chunks_exact(self.row_bytes).zip(&mut workspaces) {
+                self.decoder
+                    .decode_into(&row[start..start + bytes], &mut scratch[..values])?;
+            }
+            for at in (0..values).step_by(block) {
+                consume(column, workspaces.each_ref().map(|w| &w[at..at + block]));
+                column += block;
+            }
         }
         Ok(())
     }
