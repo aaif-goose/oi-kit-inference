@@ -20,7 +20,7 @@ from pathlib import Path
 
 import reference_worker
 from outputs import check_outputs
-from plan import ROOT, parse_document, select
+from plan import ROOT, parse_document, select, storage_inputs
 from supervision import Supervisor
 
 TERMINAL_FAILURE = b"\nGENERATED_CHECKPOINT_FAILED\n"
@@ -131,7 +131,7 @@ def run_case(
     }
     if ring:
         return {**result, "passed": error is None, "checks": [], "error": error}
-    return {**result, **assess(log, case["reference_inputs"], error, case["family"])}
+    return {**result, **assess(log, case, error)}
 
 
 def compact_batch(cases, executable, placement, directory, timeout, supervisor, fresh):
@@ -470,8 +470,9 @@ def measurement(data: dict, row: dict, family: str) -> dict:
     }
 
 
-def assess(log: Path, required: list[str], error: str | None, family: str) -> dict:
+def assess(log: Path, case: dict, error: str | None) -> dict:
     """Keep observation, publisher and native conformance outcomes independent."""
+    required = case["reference_inputs"]
     checks, problems = [], []
     complete, active, measured = False, None, None
     malformed = False
@@ -512,7 +513,7 @@ def assess(log: Path, required: list[str], error: str | None, family: str) -> di
                         active, measured = None, None
                         row["measured"] = payload is not None
                         if payload is not None:
-                            row.update(measurement(payload, row, family))
+                            row.update(measurement(payload, row, case["family"]))
                         elif status not in {"native_error", "reference_error", "missing_reference"}:
                             raise ValueError("missing publisher measurement")
                     elif active is not None or status not in {"passed", "conformance_failure"}:
@@ -526,6 +527,15 @@ def assess(log: Path, required: list[str], error: str | None, family: str) -> di
     missing = sorted(set(required) - observed)
     if not complete:
         problems.append("native execution did not complete")
+    else:
+        storage = Counter(row["input"] for row in checks if row["name"] == "storage_equivalence")
+        for role in storage_inputs(case):
+            if storage[role] != 1:
+                problems.append(f"expected one storage comparison for {role}, found {storage[role]}")
+                checks.append({
+                    "name": "storage_equivalence", "input": role,
+                    "status": "conformance_failure", "passed": False,
+                })
     if active is not None:
         problems.append(f"publisher interrupted during {active}")
     if missing:

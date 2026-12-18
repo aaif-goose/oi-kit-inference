@@ -4236,6 +4236,8 @@
       "recipe": "flash-next-mlx-4bit",
       "reference_inputs": ["image", "video", "text"],
       "tags": [
+        "storage-image",
+        "storage-text",
         "visual-processor",
         "draft-media",
         "draft-attachment-replacement",
@@ -4287,6 +4289,8 @@
       "recipe": "flash-next-mlx-4bit-mtp",
       "reference_inputs": ["text", "image", "video", "target", "draft", "draft-cache"],
       "tags": [
+        "storage-image",
+        "storage-text",
         "visual-processor",
         "cached-mtp",
         "draft-media",
@@ -4343,6 +4347,8 @@
       "recipe": "flash-next-mlx-optiq-2bit",
       "reference_inputs": ["image", "video", "text"],
       "tags": [
+        "storage-image",
+        "storage-text",
         "visual-processor",
         "draft-media",
         "draft-attachment-replacement",
@@ -4394,6 +4400,8 @@
       "recipe": "flash-next-mlx-oq4-mtp",
       "reference_inputs": ["text", "image", "video", "target", "draft", "draft-cache"],
       "tags": [
+        "storage-image",
+        "storage-text",
         "visual-processor",
         "cached-mtp",
         "draft-media",
@@ -4447,6 +4455,8 @@
       "recipe": "flash-next-mlx-oq6e-mtp",
       "reference_inputs": ["text", "image", "video", "target", "draft", "draft-cache"],
       "tags": [
+        "storage-image",
+        "storage-text",
         "visual-processor",
         "cached-mtp",
         "draft-media",
@@ -4507,6 +4517,8 @@
       "recipe": "flash-next-mlx-oq8e-mtp",
       "reference_inputs": ["text", "image", "video", "target", "draft", "draft-cache"],
       "tags": [
+        "storage-image",
+        "storage-text",
         "visual-processor",
         "cached-mtp",
         "draft-media",
@@ -4575,6 +4587,8 @@
       "recipe": "flash-next-mlx-lexical-table-4bit",
       "reference_inputs": ["text", "image", "video", "target", "draft", "draft-cache"],
       "tags": [
+        "storage-image",
+        "storage-text",
         "visual-processor",
         "cached-mtp",
         "draft-media",
@@ -4645,6 +4659,8 @@
       "recipe": "flash-next-mlx-lexical-table-optiq",
       "reference_inputs": ["text", "image", "video", "target", "draft", "draft-cache"],
       "tags": [
+        "storage-image",
+        "storage-text",
         "visual-processor",
         "cached-mtp",
         "draft-media",
@@ -4685,6 +4701,8 @@
       "recipe": "flash-next-mlx-lexical-table-6bit",
       "reference_inputs": ["text", "image", "video", "target", "draft", "draft-cache"],
       "tags": [
+        "storage-image",
+        "storage-text",
         "visual-processor",
         "cached-mtp",
         "draft-media",
@@ -4725,6 +4743,8 @@
       "recipe": "flash-next-mlx-lexical-table-8bit",
       "reference_inputs": ["text", "image", "video", "target", "draft", "draft-cache"],
       "tags": [
+        "storage-image",
+        "storage-text",
         "visual-processor",
         "cached-mtp",
         "draft-media",
@@ -5562,6 +5582,7 @@
       "recipe": "gemma2-bf16",
       "reference_inputs": ["text"],
       "tags": [
+        "storage-text",
         "llama-checkpoint"
       ],
       "sources": [
@@ -13057,6 +13078,7 @@
       "recipe": "inkling2-mini-gguf-nvfp4",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "storage-text",
         "visual-processor",
         "inkling2-checkpoint",
         "image-video"
@@ -13082,6 +13104,7 @@
       "recipe": "inkling2-mini-unsloth-gguf-ud-iq1-m",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "storage-text",
         "visual-processor",
         "inkling2-checkpoint",
         "image-video"
@@ -13107,6 +13130,7 @@
       "recipe": "inkling2-mini-unsloth-gguf-ud-iq1-s",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "storage-text",
         "visual-processor",
         "inkling2-checkpoint",
         "image-video"
@@ -13132,6 +13156,7 @@
       "recipe": "inkling2-mini-unsloth-gguf-ud-iq2-xxs",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "storage-text",
         "visual-processor",
         "inkling2-checkpoint",
         "image-video"
@@ -13157,6 +13182,7 @@
       "recipe": "inkling2-mini-unsloth-gguf-ud-iq3-xxs",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "storage-text",
         "visual-processor",
         "inkling2-checkpoint",
         "image-video"
@@ -13182,6 +13208,7 @@
       "recipe": "inkling2-mini-unsloth-gguf-ud-iq4-xs",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "storage-text",
         "visual-processor",
         "inkling2-checkpoint",
         "image-video"
@@ -13207,6 +13234,7 @@
       "recipe": "inkling2-mini-unsloth-gguf-ud-q2-k-xl",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "storage-text",
         "visual-processor",
         "inkling2-checkpoint",
         "image-video"
@@ -13232,6 +13260,7 @@
       "recipe": "inkling2-mini-unsloth-gguf-ud-q3-k-xl",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "storage-text",
         "visual-processor",
         "inkling2-checkpoint",
         "image-video"
@@ -13257,6 +13286,7 @@
       "recipe": "inkling2-mini-unsloth-gguf-ud-q4-k-m",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "storage-text",
         "visual-processor",
         "inkling2-checkpoint",
         "image-video"
@@ -13282,6 +13312,7 @@
       "recipe": "inkling2-mini-unsloth-gguf-ud-q4-k-xl",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "storage-text",
         "visual-processor",
         "inkling2-checkpoint",
         "image-video"
@@ -13307,6 +13338,7 @@
       "recipe": "inkling2-mini-unsloth-gguf-ud-q8-k-xl",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "storage-text",
         "visual-processor",
         "inkling2-checkpoint",
         "image-video"
@@ -13332,6 +13364,7 @@
       "recipe": "inkling2-mini-legacy-unsloth-gguf-ud-iq1-m",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "storage-text",
         "visual-processor",
         "inkling2-checkpoint",
         "image-video"
@@ -13357,6 +13390,7 @@
       "recipe": "inkling2-mini-legacy-unsloth-gguf-ud-iq1-s",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "storage-text",
         "visual-processor",
         "inkling2-checkpoint",
         "image-video"
@@ -13382,6 +13416,7 @@
       "recipe": "inkling2-mini-legacy-unsloth-gguf-ud-iq2-xxs",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "storage-text",
         "visual-processor",
         "inkling2-checkpoint",
         "image-video"
@@ -13407,6 +13442,7 @@
       "recipe": "inkling2-mini-legacy-unsloth-gguf-ud-iq3-xxs",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "storage-text",
         "visual-processor",
         "inkling2-checkpoint",
         "image-video"
@@ -13432,6 +13468,7 @@
       "recipe": "inkling2-mini-legacy-unsloth-gguf-ud-iq4-xs",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "storage-text",
         "visual-processor",
         "inkling2-checkpoint",
         "image-video"
@@ -13457,6 +13494,7 @@
       "recipe": "inkling2-mini-legacy-unsloth-gguf-ud-q2-k-xl",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "storage-text",
         "visual-processor",
         "inkling2-checkpoint",
         "image-video"
@@ -13482,6 +13520,7 @@
       "recipe": "inkling2-mini-legacy-unsloth-gguf-ud-q3-k-xl",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "storage-text",
         "visual-processor",
         "inkling2-checkpoint",
         "image-video"
@@ -13507,6 +13546,7 @@
       "recipe": "inkling2-mini-legacy-unsloth-gguf-ud-q4-k-m",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "storage-text",
         "visual-processor",
         "inkling2-checkpoint",
         "image-video"
@@ -13532,6 +13572,7 @@
       "recipe": "inkling2-mini-legacy-unsloth-gguf-ud-q4-k-xl",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "storage-text",
         "visual-processor",
         "inkling2-checkpoint",
         "image-video"
@@ -13557,6 +13598,7 @@
       "recipe": "inkling2-mini-legacy-unsloth-gguf-ud-q8-k-xl",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "storage-text",
         "visual-processor",
         "inkling2-checkpoint",
         "image-video"
@@ -14485,6 +14527,7 @@
       "recipe": "lfm2-bf16",
       "reference_inputs": ["text"],
       "tags": [
+        "storage-text",
         "lfm2-checkpoint"
       ],
       "sources": [
@@ -15314,6 +15357,7 @@
       "recipe": "llama-f16",
       "reference_inputs": ["text"],
       "tags": [
+        "storage-text",
         "llama-checkpoint"
       ],
       "sources": [
@@ -15336,6 +15380,7 @@
       "recipe": "llama-q2-k",
       "reference_inputs": ["text"],
       "tags": [
+        "storage-text",
         "llama-checkpoint"
       ],
       "sources": [
@@ -15358,6 +15403,7 @@
       "recipe": "llama-q3-k-m",
       "reference_inputs": ["text"],
       "tags": [
+        "storage-text",
         "llama-checkpoint"
       ],
       "sources": [
@@ -15379,6 +15425,7 @@
       "recipe": "llama-q4-k-m",
       "reference_inputs": ["text"],
       "tags": [
+        "storage-text",
         "llama-checkpoint"
       ],
       "sources": [
@@ -15402,6 +15449,7 @@
       "recipe": "llama-q5-k-m",
       "reference_inputs": ["text"],
       "tags": [
+        "storage-text",
         "llama-checkpoint"
       ],
       "sources": [
@@ -15424,6 +15472,7 @@
       "recipe": "llama-q6-k",
       "reference_inputs": ["text"],
       "tags": [
+        "storage-text",
         "llama-checkpoint"
       ],
       "sources": [
@@ -15445,6 +15494,7 @@
       "recipe": "llama-q8-0",
       "reference_inputs": ["text"],
       "tags": [
+        "storage-text",
         "llama-checkpoint"
       ],
       "sources": [
@@ -15468,6 +15518,7 @@
       "recipe": "llama-affine4",
       "reference_inputs": ["text"],
       "tags": [
+        "storage-text",
         "llama-checkpoint"
       ],
       "sources": [
@@ -15491,6 +15542,7 @@
       "recipe": "llama-affine8",
       "reference_inputs": ["text"],
       "tags": [
+        "storage-text",
         "llama-checkpoint"
       ],
       "sources": [
@@ -15514,6 +15566,7 @@
       "recipe": "llama32-bf16",
       "reference_inputs": ["text"],
       "tags": [
+        "storage-text",
         "llama-checkpoint"
       ],
       "sources": [
@@ -15544,6 +15597,7 @@
       "recipe": "llama-bf16",
       "reference_inputs": ["text"],
       "tags": [
+        "storage-text",
         "llama-checkpoint"
       ],
       "sources": [
@@ -15567,6 +15621,7 @@
       "recipe": "mistral-bf16",
       "reference_inputs": ["text"],
       "tags": [
+        "storage-text",
         "llama-checkpoint"
       ],
       "sources": [
@@ -15589,6 +15644,7 @@
       "recipe": "moshi-bf16",
       "reference_inputs": ["categorical"],
       "tags": [
+        "storage-categorical",
         "moshi-checkpoint"
       ],
       "sources": [
@@ -17085,6 +17141,7 @@
       "recipe": "nanbeige-bf16",
       "reference_inputs": ["text"],
       "tags": [
+        "storage-text",
         "llama-checkpoint"
       ],
       "sources": [
@@ -17131,6 +17188,7 @@
       "recipe": "nemotron-h-bf16",
       "reference_inputs": ["text"],
       "tags": [
+        "storage-text",
         "nemotron-h-checkpoint"
       ],
       "sources": [
@@ -18446,6 +18504,7 @@
       "recipe": "phi4-bf16",
       "reference_inputs": ["text"],
       "tags": [
+        "storage-text",
         "llama-checkpoint"
       ],
       "sources": [
@@ -18468,6 +18527,7 @@
       "recipe": "qwen2-bf16",
       "reference_inputs": ["text"],
       "tags": [
+        "storage-text",
         "qwen-checkpoint"
       ],
       "sources": [
@@ -18490,6 +18550,7 @@
       "recipe": "qwen3-q4-k-m",
       "reference_inputs": ["text"],
       "tags": [
+        "storage-text",
         "qwen-checkpoint"
       ],
       "sources": [
@@ -18512,6 +18573,7 @@
       "recipe": "qwen3-q5-0",
       "reference_inputs": ["text"],
       "tags": [
+        "storage-text",
         "qwen-checkpoint"
       ],
       "sources": [
@@ -18534,6 +18596,7 @@
       "recipe": "qwen3-q5-k-m",
       "reference_inputs": ["text"],
       "tags": [
+        "storage-text",
         "qwen-checkpoint"
       ],
       "sources": [
@@ -18556,6 +18619,7 @@
       "recipe": "qwen3-q6-k",
       "reference_inputs": ["text"],
       "tags": [
+        "storage-text",
         "qwen-checkpoint"
       ],
       "sources": [
@@ -18578,6 +18642,7 @@
       "recipe": "qwen3-q8-0",
       "reference_inputs": ["text"],
       "tags": [
+        "storage-text",
         "qwen-checkpoint"
       ],
       "sources": [
@@ -18600,6 +18665,7 @@
       "recipe": "qwen3-moe-bf16",
       "reference_inputs": ["text"],
       "tags": [
+        "storage-text",
         "qwen-checkpoint"
       ],
       "sources": [
@@ -18748,6 +18814,7 @@
       "recipe": "qwen3-bf16",
       "reference_inputs": ["text"],
       "tags": [
+        "storage-text",
         "qwen-checkpoint"
       ],
       "sources": [
@@ -25147,6 +25214,7 @@
       "recipe": "qwen3-ggml-gguf-bf16",
       "reference_inputs": ["text"],
       "tags": [
+        "storage-text",
         "qwen-checkpoint"
       ],
       "sources": [
@@ -25169,6 +25237,7 @@
       "recipe": "qwen3-ggml-gguf-f16",
       "reference_inputs": ["text"],
       "tags": [
+        "storage-text",
         "qwen-checkpoint"
       ],
       "sources": [
@@ -25191,6 +25260,7 @@
       "recipe": "qwen3-ggml-gguf-q4-0",
       "reference_inputs": ["text"],
       "tags": [
+        "storage-text",
         "qwen-checkpoint"
       ],
       "sources": [
@@ -25213,6 +25283,7 @@
       "recipe": "qwen3-ggml-gguf-q8-0",
       "reference_inputs": ["text"],
       "tags": [
+        "storage-text",
         "qwen-checkpoint"
       ],
       "sources": [
@@ -28168,6 +28239,7 @@
       "recipe": "deepseek-v4-mlx-flash-2bit-dq",
       "reference_inputs": ["text", "pool-transition"],
       "tags": [
+        "storage-text",
         "deepseek-v4-checkpoint"
       ],
       "sources": [

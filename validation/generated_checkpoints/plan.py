@@ -100,6 +100,10 @@ def valid_tags(tags: list[str]) -> bool:
     )
 
 
+def storage_inputs(case: dict) -> list[str]:
+    return [tag.removeprefix("storage-") for tag in case["tags"] if tag.startswith("storage-")]
+
+
 def validate_sources(case_id: str, sources: list[dict]) -> None:
     if not isinstance(sources, list):
         raise ValueError(f"{case_id} needs a list of publication sources")
@@ -203,6 +207,7 @@ def read_catalog(data: dict) -> dict:
         if ("visual-processor" in tags) != any("image" in role or "video" in role for role in inputs):
             raise ValueError(f"{case_id} needs consistent raw visual processor coverage")
         required = tags & {"image", "video", "audio"}
+        required.update(storage_inputs(case))
         if "audio" in required and case["family"] in {"gemma4", "inkling"}:
             required.add("audio-tail")
         if case["family"] == "gemma4" and "audio" in required:
