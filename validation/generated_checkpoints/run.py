@@ -24,7 +24,6 @@ from plan import FULL_PREFILL_INPUTS, ROOT, parse_document, select, storage_inpu
 from supervision import Supervisor
 
 TERMINAL_FAILURE = b"\nGENERATED_CHECKPOINT_FAILED\n"
-RING_TOPOLOGY = "2x1x1"
 
 
 def await_case(
@@ -81,7 +80,8 @@ def run_case(
     started = time.monotonic()
     log = directory / (case["id"] + (".ring.log" if ring else ".log"))
     if ring:
-        placement = [*placement, "--ring", RING_TOPOLOGY]
+        topology = "1x2x1" if "ring-pipeline" in case["tags"] else "2x1x1"
+        placement = [*placement, "--ring", topology]
     env = reference_environment()
     if reference_fd is not None:
         env["OI_REFERENCE_FD"] = str(reference_fd)
@@ -125,7 +125,7 @@ def run_case(
         "quantization": case["quantization"],
         "recipe": case["recipe"],
         "profile": case["profile"],
-        **({"ring": RING_TOPOLOGY} if ring else {}),
+        **({"ring": topology} if ring else {}),
         "seconds": round(time.monotonic() - started, 3),
         "log": log.name,
     }

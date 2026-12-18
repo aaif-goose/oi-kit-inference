@@ -1268,6 +1268,7 @@
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/qwen35_gguf.rs",
       "tags": [
+        "ring-pipeline",
         "attached-gguf-mtp",
         "qwen35-dense-gguf-media",
         "qwen35-moe-gguf-media"
