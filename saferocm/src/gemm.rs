@@ -16,7 +16,7 @@ use crate::completion::Completion;
 
 use saferocm_sys as sys;
 
-use crate::device::Device;
+use crate::device::{Device, MatrixOrder};
 use crate::dtype::DType;
 use crate::error::{blas_check, mul, Error, Result};
 use crate::kernel::MAX_GRID_YZ;
@@ -43,6 +43,11 @@ pub enum GemmPath {
     MatrixVector {
         lanes: u32,
     },
+    /// The matrix instruction kernels of an F16 or BF16 product, in the
+    /// device's matrix instruction order.
+    MatrixInstruction {
+        order: MatrixOrder,
+    },
 }
 
 /// Which implementations [`Gemm`] may use.
@@ -68,6 +73,13 @@ pub enum GemmPolicy {
     /// folded as that kernel folds it alone, so a row of the result has
     /// the same bits however many rows share the product.
     MatrixVectorOrder,
+    /// F16 and BF16 products in the device's matrix instruction order
+    /// ([`Device::matrix_order`]) for any number of rows, so a row of the
+    /// result has the same bits however many rows share the product; other
+    /// dtypes as [`GemmPolicy::MatrixVectorOrder`]. A 16-bit product on a
+    /// device without a matrix instruction order fails with
+    /// `InvalidArgument`.
+    MatrixInstructionOrder,
 }
 
 impl GemmPolicy {
@@ -79,14 +91,46 @@ impl GemmPolicy {
         match self {
             Self::Auto => Ok(class),
             Self::MatrixVectorOnly if class => Ok(true),
-            Self::MatrixVectorOrder => Ok(true),
+            Self::MatrixVectorOrder | Self::MatrixInstructionOrder => Ok(true),
             Self::MatrixVectorOnly => Err(Error::InvalidArgument(format!(
                 "the matrix-vector kernel needs m == 1 or n == 1, got m = {m}, n = {n}"
             ))),
             Self::General | Self::HipBlasLtOnly | Self::FallbackOnly => Ok(false),
         }
     }
+
+    /// The policy under which a row of every product has the same bits
+    /// however many rows share it, on `device`:
+    /// [`GemmPolicy::MatrixInstructionOrder`] where the device has a
+    /// matrix instruction order, [`GemmPolicy::MatrixVectorOrder`]
+    /// elsewhere. The F32 result of 16-bit operands (the accumulator form)
+    /// exists only under the first, so it fails on devices without a
+    /// matrix instruction order.
+    pub fn row_invariant(device: &Device) -> Self {
+        if device.matrix_order().is_some() {
+            Self::MatrixInstructionOrder
+        } else {
+            Self::MatrixVectorOrder
+        }
+    }
+
+    /// Whether this policy runs `dtype` products on the matrix instruction
+    /// kernels.
+    pub(crate) fn matrix_instruction(self, dtype: DType) -> bool {
+        self == Self::MatrixInstructionOrder && MATRIX_INSTRUCTION_DTYPES.contains(&dtype)
+    }
 }
+
+/// The refusal of an F32 result for `dtype` operands outside
+/// [`GemmPolicy::MatrixInstructionOrder`].
+pub(crate) fn accumulator_form_refused(dtype: DType, out: DType) -> Error {
+    Error::InvalidArgument(format!(
+        "a {dtype} product with a {out} result needs GemmPolicy::MatrixInstructionOrder"
+    ))
+}
+
+/// The operand dtypes of the matrix instruction kernels.
+pub(crate) const MATRIX_INSTRUCTION_DTYPES: [DType; 2] = [DType::F16, DType::BF16];
 
 /// One operand of a [`Problem`]: element `(i, j)` of batch `z` lies at
 /// `offset + z * batch + i * row + j * col` elements into `buffer`.
@@ -105,14 +149,17 @@ pub(crate) struct Operand<'a> {
 /// Callers guarantee that every addressed element lies in its buffer, that
 /// `m`, `n`, `k` and `batch` are positive, that `C` addresses each element
 /// once and overlaps neither `A`, `B` nor the bias, and that the batch
-/// strides are non-negative unless the problem runs the matrix-vector
-/// kernel. hipBLASLt runs the problem only when `A` and `B` each have a
-/// [`stored`] form and `C` has unit column stride and a row stride of at
-/// least `n`; the fallback and matrix-vector kernels accept any strides.
-/// `bias` holds `n` contiguous elements added to every row.
+/// strides are non-negative unless the problem runs the matrix-vector or
+/// matrix instruction kernels. hipBLASLt runs the problem only when `A` and
+/// `B` each have a [`stored`] form and `C` has unit column stride and a row
+/// stride of at least `n`; the other kernels accept any strides.
+/// `bias` holds `n` contiguous elements added to every row. `C` has
+/// `out`, which is `dtype` except for the accumulator form of a matrix
+/// instruction product (F16 or BF16 operands, F32 `C`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Problem<'a> {
     pub dtype: DType,
+    pub out: DType,
     pub m: usize,
     pub n: usize,
     pub k: usize,
@@ -595,10 +642,12 @@ impl Gemm {
         &self.device
     }
 
-    /// Runs `problem` under the policy: the matrix-vector kernel for its
-    /// class (`Auto`, `MatrixVectorOnly`, and one-row products under
-    /// `MatrixVectorOrder`), the row-tiled kernel in its order for other
-    /// products under `MatrixVectorOrder`, otherwise hipBLASLt for F32, F16
+    /// Runs `problem` under the policy: the matrix instruction kernels for
+    /// F16 and BF16 under `MatrixInstructionOrder`, the matrix-vector
+    /// kernel for its class (`Auto`, `MatrixVectorOnly`, and one-row
+    /// products under `MatrixVectorOrder`), the row-tiled kernel in its
+    /// order for other products under `MatrixVectorOrder` (and
+    /// `MatrixInstructionOrder` for other dtypes), otherwise hipBLASLt for F32, F16
     /// and BF16 (with `Auto` and `General`, the fallback kernel when
     /// hipBLASLt has no algorithm) and the fallback kernel for F64.
     pub(crate) fn run(
@@ -606,7 +655,18 @@ impl Gemm {
         stream: &Stream,
         problem: &Problem<'_>,
     ) -> Result<(Completion, GemmPath)> {
-        if self.policy == GemmPolicy::MatrixVectorOrder && problem.m > 1 {
+        if self.policy.matrix_instruction(problem.dtype) {
+            let (completion, order) = crate::wmma::launch(&self.device, stream, problem)?;
+            return Ok((completion, GemmPath::MatrixInstruction { order }));
+        }
+        if problem.out != problem.dtype {
+            return Err(accumulator_form_refused(problem.dtype, problem.out));
+        }
+        let row_order = matches!(
+            self.policy,
+            GemmPolicy::MatrixVectorOrder | GemmPolicy::MatrixInstructionOrder
+        );
+        if row_order && problem.m > 1 {
             let (completion, lanes) = crate::gemv::launch_rows(&self.device, stream, problem)?;
             return Ok((completion, GemmPath::MatrixVector { lanes }));
         }

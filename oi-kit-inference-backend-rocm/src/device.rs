@@ -87,6 +87,20 @@ impl RocmPlacement {
     }
 }
 
+/// Summation order of a context's F16 and BF16 projections (see the
+/// crate README's reproducibility section).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RocmSummationOrder {
+    /// The host-reproducible matrix-vector order on every device.
+    #[default]
+    MatrixVector,
+    /// The device's matrix instruction order where `saferocm` lists one
+    /// for its processor ([`saferocm::Device::matrix_order`]), whose bits
+    /// are fixed per processor; the matrix-vector order on every other
+    /// device.
+    MatrixInstruction,
+}
+
 /// One execution timeline on a ROCm device: the device, a stream every
 /// operation of this context enqueues on, the GEMM engine and the index
 /// status word that indexed operations report invalid indices to (see
@@ -109,7 +123,8 @@ struct ContextInner {
     device: saferocm::Device,
     stream: saferocm::Stream,
     gemm: saferocm::Gemm,
-    row_order_gemm: saferocm::Gemm,
+    summation_order: RocmSummationOrder,
+    projection_gemm: saferocm::Gemm,
     validation: Mutex<Validation>,
     fenced: AtomicBool,
     /// Device tables shared by this timeline's operators, by key.
@@ -123,6 +138,7 @@ struct ContextInner {
     /// Submission leases of this context's sessions, each released once its
     /// completion is releasable (see [`RocmContext::retain_lease`]).
     leases: Mutex<Vec<(saferocm::Completion, SubmissionLease)>>,
+    greedy: Mutex<crate::sampling::GreedyPrefetch>,
 }
 
 impl Drop for ContextInner {
@@ -193,28 +209,41 @@ impl RocmContext {
 
     /// [`Self::open`] for an already validated placement.
     pub fn open_placement(placement: RocmPlacement) -> Result<Self, BackendFailure> {
+        Self::open_placement_ordered(placement, RocmSummationOrder::default())
+    }
+
+    /// [`Self::open_placement`] with F16 and BF16 projections in `order`.
+    pub(crate) fn open_placement_ordered(
+        placement: RocmPlacement,
+        order: RocmSummationOrder,
+    ) -> Result<Self, BackendFailure> {
         let operation = "open ROCm device";
         let device = placement.native_device(operation)?;
-        Self::on_device(placement, device)
+        Self::on_device(placement, device, order)
     }
 
     fn on_device(
         placement: RocmPlacement,
         device: saferocm::Device,
+        summation_order: RocmSummationOrder,
     ) -> Result<Self, BackendFailure> {
         let operation = "open ROCm execution stream";
         let stream = saferocm::Stream::new(&device).map_err(|error| failure(error, operation))?;
         let status = IndexStatus::new(&stream).map_err(|error| failure(error, operation))?;
         let gemm = saferocm::Gemm::new(&device);
-        let row_order_gemm =
-            saferocm::Gemm::new(&device).with_policy(saferocm::GemmPolicy::MatrixVectorOrder);
+        let row_policy = match summation_order {
+            RocmSummationOrder::MatrixInstruction => saferocm::GemmPolicy::row_invariant(&device),
+            RocmSummationOrder::MatrixVector => saferocm::GemmPolicy::MatrixVectorOrder,
+        };
+        let projection_gemm = saferocm::Gemm::new(&device).with_policy(row_policy);
         Ok(Self {
             inner: Arc::new(ContextInner {
                 placement,
                 device,
                 stream,
                 gemm,
-                row_order_gemm,
+                summation_order,
+                projection_gemm,
                 validation: Mutex::new(Validation::new(status)),
                 fenced: AtomicBool::new(false),
                 tables: Mutex::new(HashMap::new()),
@@ -225,6 +254,7 @@ impl RocmContext {
                 prefix_copies: AtomicU64::new(0),
                 prefix_copied_bytes: AtomicU64::new(0),
                 leases: Mutex::new(Vec::new()),
+                greedy: Mutex::default(),
             }),
         })
     }
@@ -237,7 +267,11 @@ impl RocmContext {
         let tail = self.inner.stream.completion();
         (0..count)
             .map(|_| {
-                let fork = Self::on_device(self.inner.placement, self.inner.device.clone())?;
+                let fork = Self::on_device(
+                    self.inner.placement,
+                    self.inner.device.clone(),
+                    self.inner.summation_order,
+                )?;
                 fork.inner
                     .stream
                     .wait(&tail)
@@ -299,15 +333,37 @@ impl RocmContext {
         &self.inner.gemm
     }
 
+    /// The order requested for this context's F16 and BF16 projections;
+    /// [`Self::matrix_order`] tells which one runs.
+    pub fn summation_order(&self) -> RocmSummationOrder {
+        self.inner.summation_order
+    }
+
+    /// The matrix instruction order this context's F16 and BF16 projections
+    /// run in: the device's under [`RocmSummationOrder::MatrixInstruction`]
+    /// where it has one, `None` where they run in the matrix-vector order.
+    pub fn matrix_order(&self) -> Option<saferocm::MatrixOrder> {
+        match self.inner.projection_gemm.policy() {
+            saferocm::GemmPolicy::MatrixInstructionOrder => self.inner.device.matrix_order(),
+            _ => None,
+        }
+    }
+
     /// The GEMM of affine projections of `dtype`: for F16 and BF16 every
-    /// row in the matrix-vector kernel's order, so a projected row has the
+    /// row in the matrix-vector kernel's order or, under
+    /// [`RocmSummationOrder::MatrixInstruction`], in the order of
+    /// [`saferocm::GemmPolicy::row_invariant`], so a projected row has the
     /// bits of the same row projected alone (as in a one-token step)
     /// however many rows share the call; the default policy otherwise.
     pub(crate) fn projection_gemm(&self, dtype: saferocm::DType) -> &saferocm::Gemm {
         match dtype {
-            saferocm::DType::F16 | saferocm::DType::BF16 => &self.inner.row_order_gemm,
+            saferocm::DType::F16 | saferocm::DType::BF16 => &self.inner.projection_gemm,
             _ => &self.inner.gemm,
         }
+    }
+
+    pub(crate) fn greedy_prefetch(&self) -> MutexGuard<'_, crate::sampling::GreedyPrefetch> {
+        lock(&self.inner.greedy)
     }
 
     pub(crate) fn validation(&self) -> MutexGuard<'_, Validation> {

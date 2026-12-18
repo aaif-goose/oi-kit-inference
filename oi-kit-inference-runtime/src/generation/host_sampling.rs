@@ -22,6 +22,14 @@ pub(crate) struct HostSample {
 }
 
 impl HostSample {
+    /// A token selected greedily from the unprocessed row.
+    pub(crate) fn greedy(token: u32) -> Self {
+        Self {
+            token,
+            probability: None,
+        }
+    }
+
     pub(crate) fn select(
         sampler: &TextSampler,
         scores: HostScores,

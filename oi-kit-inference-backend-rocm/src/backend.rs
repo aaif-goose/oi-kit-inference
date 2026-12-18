@@ -5,19 +5,19 @@ use std::convert::Infallible;
 use oi_kit_inference_core::SubmissionBackend;
 use oi_kit_inference_nn::{
     AttentionMask, AttentionRequest, EmbeddingSpec, Error, GatedProductActivation,
-    GatedProductPolicy, LinearSpec, NeuralBackend, NeuralOperatorCapabilities,
+    GatedProductPolicy, LinearOperator, LinearSpec, NeuralBackend, NeuralOperatorCapabilities,
     NormalizationConstructionSpec, PreparedRotarySpec, ProjectionInputObserver,
     RowParallelProjection, Tensor,
 };
 use saferocm::{
-    array::{GateActivation, GatedParams, ReduceOp, ReduceOrder},
+    array::{GateActivation, GatedParams, ReduceOp, ReduceOrder, RowEpilogue, MAX_ROW_PROJECTIONS},
     BinaryOp, DType, Scalar, UnaryOp,
 };
 
 use crate::{
     attention::{self, ScoreAdjustments},
     error::invalid,
-    operators::{native_projection, rms, Gain},
+    operators::{native_projection, projected_rows, rms, Gain},
     tensor::{compute_dtype, native, require_float, wrap},
     RocmCompletion, RocmContext, RocmEmbedding, RocmLinear, RocmNormalization, RocmRotary,
     RocmTensor,
@@ -161,6 +161,16 @@ fn gated_product(
     if gate.dtype() != up.dtype() {
         return promoted_gated_product(gate, up, policy, context);
     }
+    wrap(
+        gate.array()
+            .gated_product(context.stream(), up.array(), &gated_params(policy)?),
+        context,
+        "gated_product",
+    )
+}
+
+/// The kernel parameters of a validated policy without softcaps.
+fn gated_params(policy: GatedProductPolicy) -> Result<GatedParams, Error> {
     let activation = match policy.activation() {
         GatedProductActivation::Silu
             if policy.sigmoid_multiplier() == 1. && !policy.multiply_before_sigmoid() =>
@@ -179,20 +189,12 @@ fn gated_product(
             ))
         }
     };
-    wrap(
-        gate.array().gated_product(
-            context.stream(),
-            up.array(),
-            &GatedParams {
-                activation,
-                gate_upper_bound: policy.gate_upper_bound(),
-                up_absolute_bound: policy.up_absolute_bound(),
-                up_offset: policy.up_offset(),
-            },
-        ),
-        context,
-        "gated_product",
-    )
+    Ok(GatedParams {
+        activation,
+        gate_upper_bound: policy.gate_upper_bound(),
+        up_absolute_bound: policy.up_absolute_bound(),
+        up_offset: policy.up_offset(),
+    })
 }
 
 /// The gated product of a gate and `up` of different float dtypes: each
@@ -453,6 +455,89 @@ impl NeuralBackend for RocmNeuralBackend {
         context: &RocmContext,
     ) -> Result<RocmTensor, Error> {
         gated_product(&gate, &up, policy, context)
+    }
+
+    /// One launch for one input row of dense projections in the input's
+    /// dtype (see [`projected_rows`]); otherwise the separate projections.
+    fn project_shared_input(
+        projections: &mut [&mut RocmLinear],
+        input: &RocmTensor,
+        context: &RocmContext,
+    ) -> Result<Vec<RocmTensor>, Error> {
+        if projections.len() <= MAX_ROW_PROJECTIONS {
+            let shared: Vec<&RocmLinear> = projections.iter().map(|p| &**p).collect();
+            if let Some(outputs) = projected_rows(&shared, input, RowEpilogue::Plain, context)? {
+                return Ok(outputs);
+            }
+        }
+        projections
+            .iter_mut()
+            .map(|projection| projection.forward(input, context))
+            .collect()
+    }
+
+    /// The addition runs in the projection's store when the projection is
+    /// in [`projected_rows`]'s class and the residual has its dtype and
+    /// shape: the rounded projection plus the residual, rounded once, as
+    /// the separate addition computes it.
+    fn project_residual(
+        projection: &mut RocmLinear,
+        input: &RocmTensor,
+        residual: &RocmTensor,
+        context: &RocmContext,
+    ) -> Result<RocmTensor, Error> {
+        let fusable = residual.dtype() == input.dtype()
+            && residual.shape().last() == Some(&projection.output_width())
+            && residual.shape()[..residual.rank().saturating_sub(1)]
+                == input.shape()[..input.rank().saturating_sub(1)];
+        if fusable {
+            if let Some(mut outputs) = projected_rows(
+                &[&*projection],
+                input,
+                RowEpilogue::Residual(residual.array()),
+                context,
+            )? {
+                return Ok(outputs.remove(0));
+            }
+        }
+        residual.add(&projection.forward(input, context)?, context)
+    }
+
+    /// The gate and up projections and the gated product in one launch
+    /// when both projections are in [`projected_rows`]'s class and the
+    /// policy has no softcaps; each projection is rounded before the
+    /// gated product, as in the separate operations.
+    fn project_gated_product(
+        gate: &mut RocmLinear,
+        up: &mut RocmLinear,
+        input: &RocmTensor,
+        policy: GatedProductPolicy,
+        context: &RocmContext,
+    ) -> Result<RocmTensor, Error> {
+        policy.validate()?;
+        if policy.softcaps().is_none() && gate.output_width() == up.output_width() {
+            let params = gated_params(policy)?;
+            if let Some(mut outputs) =
+                projected_rows(&[&*gate, &*up], input, RowEpilogue::Gated(params), context)?
+            {
+                return Ok(outputs.remove(0));
+            }
+        }
+        let gate = gate.forward(input, context)?;
+        let up = up.forward(input, context)?;
+        gated_product(&gate, &up, policy, context)
+    }
+
+    /// The same fused launch as [`Self::project_gated_product`], whose
+    /// fallback is this method's default composition.
+    fn project_split_gated_product(
+        gate: &mut RocmLinear,
+        up: &mut RocmLinear,
+        input: &RocmTensor,
+        policy: GatedProductPolicy,
+        context: &RocmContext,
+    ) -> Result<RocmTensor, Error> {
+        Self::project_gated_product(gate, up, input, policy, context)
     }
 
     fn attention(

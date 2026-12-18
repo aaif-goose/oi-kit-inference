@@ -427,8 +427,11 @@ input dtype; `InputProducts` also rounds each product to it before the
 sum. Recurrent angles combine the two products with one fused
 multiply-add, as the host recurrence does. Leading axes that do not merge
 into two strided dimensions are copied to a contiguous array first.
-`RotaryKernel` has one instantiation per dtype, angle source and rounding
-mode: 24 in total.
+`rotary_pair(other, angles, params)` rotates two arrays of one dtype
+(each with its own shape and strides) with the same angles and
+parameters in one launch; each output is bit-identical to its own
+`rotary`. `RotaryKernel` has one instantiation per dtype, angle source,
+rounding mode and single or paired input: 48 in total.
 
 ### Normalization
 
@@ -447,9 +450,9 @@ has at most 16 elements per lane, otherwise by all threads of the block
 over the block's rows.
 `ReduceOrder::Lanes(l)` uses `l` lanes; `Auto` uses the lanes of an
 unsegmented `Auto` reduction of that row length (`ceil(n / 4)` rounded up
-to a power of two, at most 256), on every device. So the mean of
-squares, mean and variance equal those of `reduce_ordered` (`MeanSquare`)
-and `moments_into` in the same order, except for rows of more than 4,096
+to a power of two, at most 256). So the mean of squares, mean and
+variance equal those of `reduce_ordered` (`MeanSquare`) and
+`moments_into` in the same order, except for rows of more than 4,096
 elements, which an `Auto` reduction cuts into segments. `rms_norm` forms `v = x * (1 / sqrt(mean + epsilon))` and
 `RmsNormScale` gives the output: `Unit` rounds `v` once; `Rounded` rounds
 `v`, multiplies by the weight converted to the input dtype and rounds
@@ -473,12 +476,19 @@ squares follows a fixed cascade of four chains of eight lanes with
 multi-level partial sums, the order of the neutral reference's
 eight-lane cascade (`cascaded_sum_squares::<8>` of
 `oi-kit-inference-nn`; the module documentation of `array::rms_cascade`
-states it), so a row's sum equals the reference bit for bit. One group of
-32 threads handles one row. The input is converted to `float` (also F64),
-`v = x * (1 / sqrt(sum / n + epsilon))`, and the output is `v` rounded
-once, or with a weight `v` rounded, multiplied by the weight converted to
-the input dtype and rounded again. `CascadedRmsKernel` has one
-instantiation per input dtype, weight dtype and scaling (17).
+states it), so a row's sum equals the reference bit for bit. One group
+of threads handles one row: the level-0 sums of an accumulator's blocks
+of steps start from `+0`, so several of them per accumulator run on
+separate threads of one block, as many as keep the launch's threads
+within what the device holds at once
+(`DeviceInfo::max_threads_per_multiprocessor` on each multiprocessor),
+and one thread per accumulator carries them into the levels in the
+cascade's order; the bits do not depend on that count. The input is
+converted to `float` (also F64), `v = x * (1 / sqrt(sum / n +
+epsilon))`, and the output is `v` rounded once, or with a weight `v`
+rounded, multiplied by the weight converted to the input dtype and
+rounded again. `CascadedRmsKernel` has one instantiation per input
+dtype, weight dtype and scaling (17).
 
 `RmsNormKernel` has one instantiation per input dtype, weight dtype and
 scale mode (30), `LayerNormKernel` per input dtype, affine dtype, form
@@ -534,7 +544,7 @@ axis is accepted only with sinks (the output is then `-0.0`).
   from the reduction kernel's online max/sum.
 - *Order.* The summation tree of a query row depends only on the number
   of keys, the key and value widths and the input dtype, never on the
-  device (wavefront size, multiprocessor count) or on the number of rows.
+  device (wavefront size, multiprocessor count) or on the launch form.
   Keys are cut into chunks of 128 keys (for more than 4,096 keys, `128 *
   ceil(keys / 4096)` keys, at most 512); the last chunk also holds the
   sink. A score's `L` lanes (one per 16-byte chunk of a key row, rounded
@@ -547,18 +557,30 @@ axis is accepted only with sinks (the output is then `-0.0`).
   value row rounded up to a power of two, at most 256), ascending from
   `-0`, merged pairwise. Chunk normalizers and chunk value products are
   then added in ascending chunk order.
-- *Launches.* Blocks have 256 threads on every device. A row of one chunk
-  runs in one launch, one block per query row (at most 32 blocks per
-  multiprocessor, looping over further rows), with its scores in shared
-  memory. A row of more chunks runs in four launches over (row, chunk)
-  blocks: scores and chunk maxima, chunk normalizers under the row
-  maximum, probabilities and chunk value products, and the sum of the
-  chunk products; its scores live in an F32 scratch array of `rows *
-  keys` elements, with chunk statistics and products, allocated on the
-  stream. The device decides only the number of blocks.
+- *Forms.* `decode_attention_in` takes an `AttentionForm` (or selects one)
+  and reports the form that ran; every form gives the same bits. `Rows`:
+  one launch, one block of 256 threads per query row (at most 32 blocks
+  per multiprocessor, looping over further rows), scores in shared memory
+  up to 4,096 keys where they fit. `Split`: three launches that read each key/value head
+  once for all of its query heads (up to eight per block): scores and tile
+  maxima per (key/value head, tile of keys), each row's maximum and
+  normalizer, then probabilities and chunk value products per (key/value
+  head, chunk); the last block of a key/value head (an atomic counter)
+  adds the chunk products. `select_form` runs `Rows` while a row's keys
+  and values take at most `ROWS_FORM_BYTES` (256 KiB), otherwise `Split`;
+  this crossover only decides speed. The split form keeps the queries of
+  a pass and a tile of scores in shared memory, so for wide heads it can
+  need more than the device's queried limit per block; the selection then
+  runs `Rows` (which takes any width), and a forced `Split` fails with
+  `LaunchLimit`. This is a feasibility choice and changes no bits. Scratch (`rows * keys` scores, chunk
+  statistics, `rows * chunks * value_width` chunk products, counters) is
+  allocated on the stream when a form needs it. Keys and values are read
+  16 bytes at a time when both have unit feature strides, 16-byte aligned
+  rows and widths of whole 16-byte chunks, otherwise element by element in
+  the same order.
 - `AttentionKernel` has one instantiation per input dtype, work dtype (the
-  input dtype, and F32 for F16 and BF16) and phase (the one-launch form
-  and the four launches): 25.
+  input dtype, and F32 for F16 and BF16), phase (rows form, three split
+  launches) and load width: 40.
 
 ### Prompt attention
 
@@ -613,7 +635,12 @@ of at most `DEQUANTIZED_TILE_BYTES` into a transient F32 workspace and
 run the dense GEMM on each, in the dense product's order. The boundary
 is a function of the row count alone, and the two sides sum in different
 orders: a row's bits are the same for any count of 1 to 8 rows, but not
-between a launch of 8 rows and one of 9.
+between a launch of 8 rows and one of 9. `Gemm::packed_linear_rows` runs one F32
+input row through up to three matrices of one format in one launch,
+each with the direct kernel's fold, with the residual and gated
+epilogues of `linear_rows`; values are bit-identical to `packed_linear`
+followed by the separate operation for finite values; NaN results stay
+NaN.
 
 ### Matrix products and convolutions
 
@@ -706,6 +733,33 @@ blocks per multiprocessor and a grid-stride loop with 64-bit indices.
 Launches go through `Function::launch`, so every buffer use is recorded
 on the stream's timeline.
 
+Summation orders of the crate's kernels (decode attention,
+`ReduceOrder::Auto` and `Lanes` reductions, normalization, the direct
+packed product, the matrix-vector kernel and the tiled GEMM kernel) are
+fixed by shapes, dtypes, formats and the documented constants above,
+not by the device: its multiprocessor count and wavefront size decide
+only how many blocks and launches run a fixed order (attention form,
+parallel or one-pass segments, grids) and never the order itself. On a
+device with wave-64 wavefronts decode attention runs blocks of 256
+threads (four wavefronts), while reductions, normalization, packed and
+matrix-vector launches run blocks of eight of the device's wavefronts
+(512 threads); every lane group is at most 32 threads wide or merges
+through shared memory in the same pairs, so the lane counts and the bits
+are those of a wave-32 device. A device with more or fewer
+multiprocessors runs the same chunks, segments, units and lanes with
+another grid. Choices that only affect speed (the attention form's
+`ROWS_FORM_BYTES`, the one-pass segment threshold of four groups per
+multiprocessor, batch and unroll factors) may be retuned per device
+without changing any result; `DIRECT_ROWS` is not one of them, since it
+is the boundary of two row classes. Not covered: products that run in
+hipBLASLt (its order is opaque and changes with the device architecture,
+the library version and the problem shape, including the number of
+rows; see the GEMM numerics), the row classes (one-row products against
+products of more rows, one-query attention against the composed
+attention, packed inputs of up to `DIRECT_ROWS` rows against more: the
+same row sums differently on the two sides of a boundary), and `exp`,
+`tanh`, `log` and `erf`, which come from the SDK's device math library.
+
 `ElementwiseKernel::catalogue` lists every instantiation and
 `ElementwiseKernel::source` gives its source, so `KernelCompiler::compile`
 can build all of them for any target without a device. The indexing
@@ -794,8 +848,11 @@ parallelizes across processes sharing the disk cache.
   segments), each reduced as `Lanes(256)` from its first element, and the
   segment results reduce as `Lanes(m)` in segment order, `m =
   ceil(segments / 4)` rounded up to a power of two, at most 256. The
-  device decides only the blocks. `ReduceOrder` is non-exhaustive so that
-  further documented orders can be added.
+  device decides only whether a row's segments run in parallel blocks
+  (two launches, when the rows alone give fewer than four groups per
+  multiprocessor) or one after another in one group (one launch, the
+  same order). `ReduceOrder` is non-exhaustive so that further documented
+  orders can be added.
 - **Kernel.** One template (`ReduceKernel`) separates kept axes, whose
   index is decomposed once per row over up to eight dimensions, from the
   reduced elements, which are addressed through one merged reduced
@@ -805,10 +862,10 @@ parallelizes across processes sharing the disk cache.
   reduces one row and merges its lanes pairwise, in shared memory with
   block barriers across wavefronts and by shuffles within one; the
   pairing is the same either way, so results do not depend on the
-  wavefront size. Segmented rows run in
-  two launches: contiguous segments into partial states, then a merge of
-  each row's partials. Softmax adds a final launch writing the elements
-  from each row's state. Instantiations are keyed by kind, input dtype,
+  wavefront size. Segmented rows run in two launches (segments into
+  partial states, then a merge of each row's partials) or in one launch
+  that does both for a row in one group. Softmax adds a final launch
+  writing the elements from each row's state. Instantiations are keyed by kind, input dtype,
   output dtype and reduced bucket (1 or 8): 256 in total.
 - **Ranking.** Along the last axis, `topk(k, largest, index)` returns the
   `k` first-ranked values and their indices, `sort(descending, index)`
@@ -870,7 +927,12 @@ count exceeds hipBLASLt's `i32` batch; `HipBlasLtOnly`
 returns those cases as errors; `FallbackOnly` always uses the tiled kernel;
 `MatrixVectorOnly` uses the matrix-vector kernel and rejects other products
 with `InvalidArgument`; `MatrixVectorOrder` runs every product in the
-matrix-vector kernel's order (below). The
+matrix-vector kernel's order (below); `MatrixInstructionOrder` runs F16 and
+BF16 products in the device's matrix instruction order (below) and other
+products as `MatrixVectorOrder`, and fails with `InvalidArgument` on a
+16-bit product where the device has no such order.
+`GemmPolicy::row_invariant(&device)` is `MatrixInstructionOrder` where the
+device has a matrix instruction order and `MatrixVectorOrder` elsewhere. The
 kernel accepts arbitrary signed row, column and batch strides for every
 operand, accumulates F32, F16 and BF16 in `float` and F64 in `double`
 (hipBLASLt has no F64 GEMM, so F64 always uses it), folding each
@@ -931,7 +993,21 @@ or `A`'s row `j`), F32, F16, BF16 or F64, with optional bias, `alpha` and
   is not, neighbouring threads take neighbouring outputs and the lanes
   merge in shared memory. Each lane loads up to eight chunks (two with
   element loads) of each operand before folding them in, so several loads
-  are in flight per lane without relying on occupancy.
+  are in flight per lane without relying on occupancy; the gated row
+  epilogue loads the gate and up chunks of an output together.
+- *Row projections.* `Gemm::linear_rows` runs up to three projections
+  `input @ Wᵀ + bias` of one input row (every dimension but the last of
+  extent 1) in one launch of the grouped matrix-vector kernel: each
+  projection gets its own blocks, lanes and fold, exactly those of its
+  own matrix-vector launch, so every value is bit-identical to
+  `Gemm::linear`. Epilogues: `Residual(r)` stores `r + v` with `v`
+  rounded to the dtype first and the sum rounded once (a separate
+  projection then elementwise addition); `Gated(params)` computes a gate
+  and an up projection of equal geometry, rounds both, and stores their
+  gated product (`gated_product`'s rule). The epilogues give the
+  separate operations' bits for finite values; NaN results stay NaN.
+  Decode layers use it to cut their launches; prefill-sized inputs use
+  `linear`.
 
 **Row-tiled kernel.** Under `MatrixVectorOrder` a product with one row on
 the left runs the matrix-vector kernel and every other product runs the
@@ -951,6 +1027,93 @@ products into one two-element dot product instruction, which rounds once
 instead of twice. Every product is a fused multiply-add in `float`
 (`double` for F64), without matrix cores, so it is several times slower
 than hipBLASLt on many rows.
+
+**Matrix instruction order.** `Device::matrix_order()` names the order of
+F16 and BF16 products on the device's matrix instruction, from an exact
+table of processors (`MatrixOrder::for_target`), not a family prefix:
+`gfx1201` with 32-lane wavefronts has `MatrixOrder::Gfx12Wmma16`; every
+other processor has none. Under `GemmPolicy::row_invariant` such a device
+keeps the matrix-vector order, so no model needs the instruction; an
+explicit `MatrixInstructionOrder` fails there. `gfx1200` has the same
+instruction but no recorded hashes, and `gfx1250`, `gfx1251` and `gfx1100`
+cannot compile it with ROCm 7.14 or 10.2. A processor joins a variant only
+when it reproduces that variant's recorded hashes (otherwise it needs a
+variant of its own) and when its kernels' launch shapes have been timed on
+it. A device with less shared memory per block than the kernels use
+(`MatrixOrder::SHARED_MEMORY_PER_BLOCK`, 40 KiB) has no matrix order either,
+so a model on it keeps the matrix-vector order rather than failing at a
+launch.
+
+For `C = alpha * A B + beta * C (+ bias)` with F16 or BF16 `A` (the
+activation rows, `m x k`) and `B` (the weight, `k x n`, stored as `[n, k]`
+by `linear`), every output `(r, j)` is:
+
+```text
+c = +0.0f                                       # one F32 accumulator
+for s in 0 .. ceil(k / 16):                     # ascending, in every kernel
+    a[t] = A[r][16s + t] if 16s + t < k else 0  # t = 0..15, in the dtype
+    b[t] = B[16s + t][j] if 16s + t < k else 0
+    c = v_wmma_f32_16x16x16_{bf16,f16}(a, b, c) # the instruction's own
+                                                # internal order and rounding
+v = alpha * c; if beta != 0: v = v + beta * C[r][j]; if bias: v = v + bias[j]
+C[r][j] = v rounded once to the dtype           # each step above in float
+```
+
+`A` is always the instruction's operand A and `B` operand B; there is no
+split of `k` and no merge of partial sums, and rows and columns past `m`
+and `n` are zero and never stored, so a single column is padded rather
+than transposed. `C[r][j]` depends on row `r` of `A` and column `j` of
+`B` only, so a row has the same bits however many rows, chunks or batch
+items share the product. On `gfx1201` a step whose operands are all zero
+leaves every accumulator the order produces unchanged (the accumulator
+starts at `+0`, the instruction returns no `-0`, and NaN results have one
+fixed pattern), so trailing all-zero steps are equivalent to the
+`ceil(k / 16)` steps above and no check can tell them apart. AMD does not
+specify the instruction's internal summation in a form a host can
+reproduce, so the bits are fixed per processor rather than
+host-reproducible. A reference kernel that executes the order step by
+step (one wavefront per 16x16 tile, element loads, one instruction per
+step) defines them; `examples/rocm_smoke.rs` runs it on zero-padded
+contiguous copies, compares the product's F32 accumulators with it bit
+for bit and records its hashes below. Compared with the matrix-vector
+order, the accumulator starts at `+0` instead of `-0`; with `k == 0` the
+result is `alpha * (+0)` and the epilogue.
+
+The kernels choose only which wavefront computes an output and how the
+operands reach its registers; none changes the steps or their order.
+Products of up to 16 rows run a rows kernel that puts the rows on operand
+A's lanes and keeps several steps of weight loads in flight; a single row
+comes by uniform loads, which run as scalar loads beside the weight loads.
+Products of more rows run a tiled kernel that stages `k` through shared
+memory. Operands are read through their own signed row, column and batch
+strides. Under `MatrixInstructionOrder` an F16 or BF16 product may also
+write an F32 result (`array_matmul_into`, `Gemm::linear_into`), the
+accumulator form: `v` above stored without the rounding to the dtype. It
+exists on processors with a matrix instruction order only; other policies
+refuse an F32 result for 16-bit operands.
+
+Under `MatrixInstructionOrder`, `Gemm::linear_rows` runs F16 and BF16
+rows in a grouped matrix instruction kernel: each projection starts on
+its own 16-output tile, so a value has the bits of `Gemm::linear` of the
+same operands, and the epilogues are those of the matrix-vector kernel's
+row projections (each value rounded to the dtype before the residual
+addition or the gated product). The gated epilogue runs the gate and up
+chains of a tile in two wavefronts of one block, which stage strips of
+their weight rows through shared memory in operand order; the up
+wavefront hands its accumulators to the gate wavefront through shared
+memory. With the `row-accumulators` feature,
+`Gemm::linear_rows_accumulators` returns the F32 accumulators of the same
+launch, gate and up separately, for checks of the order.
+
+The smoke example's recorded FNV-1a (64 bit) hashes of the F32
+accumulators (seeded operands; 1, 17 and 2,048 rows of two shapes, and 17
+rows with NaN, infinities, `-0`, values that overflow F32 and subnormal
+operands) are equal for the reference kernel and the product on these
+devices and SDKs:
+
+| order | processor | devices | ROCm |
+|---|---|---|---|
+| `Gfx12Wmma16` | `gfx1201` | 2 x Radeon AI PRO R9700 | 7.14, 10.2 |
 
 **Numerics.** Inputs are read in their dtype and accumulated in F32 (F64
 for the kernels' F64); the result `alpha * acc + beta * C + bias` is
@@ -1015,9 +1178,18 @@ recorded events, retention until an aggregated completion, argument
 packing with a by-value struct and f16/bf16 scalars, and GEMM on arrays
 (plain and transposed views) for every GEMM dtype under `Auto`
 (hipBLASLt, and the matrix-vector kernel for the single-row shapes) and
-the fallback kernel against a host reference. With
+the fallback kernel against a host reference. On a device with a matrix
+instruction order it compares 16-bit products under
+`MatrixInstructionOrder` with the order's reference kernel (F32
+accumulators bit for bit at row counts that select different kernels and
+tiles and a strided input, the 16-bit results against the reference
+rounded by a cast, grouped row projections with each epilogue, both
+chains of the gated one, NaN and infinity confined to their rows) and
+with the recorded hashes. With
 `--compile-only <arch>...` it compiles every shipped kernel and the smoke
-kernels without a device. It exits with 3 when no device is present.
+kernels without a device, and the matrix instruction kernels and the
+reference kernel for the processors of a matrix instruction order only.
+It exits with 3 when no device is present.
 `scripts/rocm-gpu-check.sh <rocm-prefix>` builds and runs it against one
 ROCm installation and prints a summary with the kernel version and device
 count. Each step is killed after `SAFEROCM_STEP_TIMEOUT` whole seconds

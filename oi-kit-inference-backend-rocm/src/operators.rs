@@ -23,14 +23,17 @@ use oi_kit_inference_nn::{
     ProjectionInputObserver, Tensor, TensorElementType,
 };
 use saferocm::{
-    array::{ReduceOrder, RmsNormParams, RmsNormScale},
+    array::{
+        BlockFormat, PackedRowProjection, ReduceOrder, RmsNormParams, RmsNormScale, RowEpilogue,
+        RowProjection,
+    },
     DType,
 };
 
 use crate::{
     error::{invalid, unsupported},
-    quantized::{dequantized, packed_projection, packed_rows, weight_blocks},
-    tensor::{compute_dtype, element, promotion, require_float, wrap},
+    quantized::{dequantized, packed_format, packed_projection, packed_rows, weight_blocks},
+    tensor::{compute_dtype, element, native, promotion, require_float, wrap},
     RocmContext, RocmTensor,
 };
 
@@ -140,6 +143,11 @@ impl RocmLinear {
         })
     }
 
+    /// The number of outputs.
+    pub(crate) fn output_width(&self) -> i32 {
+        self.weight.as_ref().dim(0)
+    }
+
     /// The F32 or explicit element the input is converted to, or `None` for
     /// native arithmetic.
     fn compute_element(&self) -> Option<TensorElementType> {
@@ -206,6 +214,116 @@ impl LinearOperator<RocmTensor> for RocmLinear {
             Ok(output)
         }
     }
+}
+
+/// `projections` of one input row in one launch through
+/// [`saferocm::Gemm::linear_rows`], followed by `epilogue`, or `None` when
+/// a projection is outside that kernel's class. Inside it (one input row,
+/// dense weights and biases of the input's float dtype, native
+/// arithmetic) the native projection is exactly `Gemm::linear` on the
+/// stored operands, whose values `linear_rows` reproduces bit for bit, so
+/// each result equals the separate projection (and its epilogue) for
+/// finite values; NaN results stay NaN. Packed weights take
+/// [`packed_rows_projected`] instead.
+pub(crate) fn projected_rows(
+    projections: &[&RocmLinear],
+    input: &RocmTensor,
+    epilogue: RowEpilogue<'_>,
+    context: &RocmContext,
+) -> Result<Option<Vec<RocmTensor>>, Error> {
+    let dtype = input.dtype();
+    let gemm = context.projection_gemm(dtype);
+    if !gemm.takes_row(input.array()) {
+        return Ok(None);
+    }
+    let in_class = |projection: &&RocmLinear| {
+        let weight = projection.weight.as_ref();
+        projection.compute_element().is_none()
+            && !weight.is_packed()
+            && weight.dtype() == dtype
+            && projection
+                .bias
+                .as_ref()
+                .is_none_or(|bias| bias.as_ref().dtype() == dtype)
+    };
+    if !projections.iter().all(in_class) {
+        return packed_rows_projected(projections, input, epilogue, context);
+    }
+    let rows: Vec<RowProjection<'_>> = projections
+        .iter()
+        .map(|projection| RowProjection {
+            weight: projection.weight.as_ref().array(),
+            bias: projection.bias.as_ref().map(|bias| bias.as_ref().array()),
+        })
+        .collect();
+    let outputs = gemm
+        .linear_rows(context.stream(), input.array(), &rows, epilogue)
+        .map_err(native(context, "linear_rows"))?;
+    outputs
+        .into_iter()
+        .map(|output| wrap(Ok(output), context, "linear_rows"))
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+}
+
+/// [`projected_rows`] for packed weights through
+/// [`saferocm::Gemm::packed_linear_rows`]: an F32 input row, packed
+/// weights under native arithmetic and F32 biases, the product's values
+/// being exactly those of [`packed_projection`]. Plain projections of
+/// several formats run one launch per format; an epilogue needs one
+/// format. `None` outside that class.
+fn packed_rows_projected(
+    projections: &[&RocmLinear],
+    input: &RocmTensor,
+    epilogue: RowEpilogue<'_>,
+    context: &RocmContext,
+) -> Result<Option<Vec<RocmTensor>>, Error> {
+    let in_class = |projection: &&RocmLinear| {
+        projection.compute_element().is_none()
+            && projection.weight.as_ref().is_packed()
+            && projection
+                .bias
+                .as_ref()
+                .is_none_or(|bias| bias.as_ref().dtype() == DType::F32)
+    };
+    if input.dtype() != DType::F32 || !projections.iter().all(in_class) {
+        return Ok(None);
+    }
+    let formats = projections
+        .iter()
+        .map(|projection| packed_format(projection.weight.as_ref()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut groups: Vec<(BlockFormat, Vec<usize>)> = Vec::new();
+    for (index, &format) in formats.iter().enumerate() {
+        match groups.iter_mut().find(|(group, _)| *group == format) {
+            Some((_, members)) => members.push(index),
+            None => groups.push((format, vec![index])),
+        }
+    }
+    if groups.len() > 1 && !matches!(epilogue, RowEpilogue::Plain) {
+        return Ok(None);
+    }
+    let mut outputs: Vec<Option<RocmTensor>> = vec![None; projections.len()];
+    for (format, members) in groups {
+        let matrices: Vec<PackedRowProjection<'_>> = members
+            .iter()
+            .map(|&index| PackedRowProjection {
+                blocks: projections[index].weight.as_ref().array(),
+                bias: projections[index]
+                    .bias
+                    .as_ref()
+                    .map(|bias| bias.as_ref().array()),
+            })
+            .collect();
+        let results = context
+            .gemm()
+            .packed_linear_rows(context.stream(), input.array(), format, &matrices, epilogue)
+            .map_err(native(context, "packed_linear_rows"))?;
+        for (&index, result) in members.iter().zip(results) {
+            outputs[index] = Some(wrap(Ok(result), context, "packed_linear_rows")?);
+        }
+    }
+    Ok(Some(outputs.into_iter().flatten().collect()))
 }
 
 /// Vocabulary embedding and tied readout with a dense weight or a weight

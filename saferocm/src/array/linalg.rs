@@ -12,11 +12,15 @@
 use crate::completion::Completion;
 use crate::dtype::DType;
 use crate::error::{Error, Result};
-use crate::gemm::{stored, Gemm, GemmPath, Operand, Problem};
+use crate::gemm::{
+    accumulator_form_refused, stored, Gemm, GemmPath, Operand, Problem, MATRIX_INSTRUCTION_DTYPES,
+};
+use crate::gemv::GroupEpilogue;
 use crate::stream::Stream;
 
 use super::{
-    broadcast_shapes, check_disjoint, element_count, Array, BinaryOp, Layout, Scalar, LINALG_DTYPES,
+    broadcast_shapes, check_disjoint, element_count, gated_values, Array, BinaryOp, GatedParams,
+    Layout, Scalar, LINALG_DTYPES,
 };
 
 impl Array {
@@ -69,7 +73,10 @@ impl Gemm {
     /// `b`. With `beta == 0`, `c` is not read (NaN in `c` does not
     /// propagate). When hipBLASLt runs on more than one call (outer batch
     /// dimensions that do not merge), the returned path is the fallback
-    /// if any call fell back.
+    /// if any call fell back. Under [`GemmPolicy::MatrixInstructionOrder`]
+    /// an F16 or BF16 product may write an F32 `c`: the accumulator form,
+    /// which stores `alpha * acc + beta * c + bias` without rounding it to
+    /// the operands' dtype.
     pub fn array_matmul_into(
         &self,
         stream: &Stream,
@@ -93,41 +100,38 @@ impl Gemm {
         weight: &Array,
         bias: Option<&Array>,
     ) -> Result<(Array, GemmPath)> {
-        if input.rank() == 0 || weight.rank() != 2 {
-            return Err(Error::ShapeMismatch {
-                op: "linear",
-                lhs: input.shape().to_vec(),
-                rhs: weight.shape().to_vec(),
-            });
-        }
-        let features = weight.shape()[0];
-        let mut shape = input.shape().to_vec();
-        *shape.last_mut().expect("rank checked") = features;
-        let bias = match bias {
-            Some(bias) => {
-                if bias.shape() != [features] {
-                    return Err(Error::ShapeMismatch {
-                        op: "linear bias",
-                        lhs: bias.shape().to_vec(),
-                        rhs: vec![features],
-                    });
-                }
-                expect_dtype("linear bias", input.dtype, bias.dtype)?;
-                Some(bias.contiguous(stream)?)
-            }
-            None => None,
-        };
-        let inner = input.shape()[input.rank() - 1];
-        let rows = element_count(&shape[..shape.len() - 1])?;
-        let lhs = match input.reshape(&[rows, inner]) {
-            Ok(flat) => flat,
-            Err(_) => input.clone(),
-        };
-        let rhs = weight.transpose(0, 1)?;
+        let (lhs, rhs, bias, shape) = linear_operands(stream, input, weight, bias)?;
         let out = Array::empty_on(stream, input.dtype, &shape)?;
         let mut target = out.reshape(&product_shape(&lhs, &rhs)?)?;
         let (_, path) = self.product(stream, &lhs, &rhs, &mut target, 1.0, 0.0, bias.as_ref())?;
         Ok((out, path))
+    }
+
+    /// Writes [`Gemm::linear`]'s projection into `out` (`[..., out]`, a view
+    /// that can take the product's shape), of the input's dtype or, as the
+    /// accumulator form of [`Gemm::array_matmul_into`], F32.
+    pub fn linear_into(
+        &self,
+        stream: &Stream,
+        input: &Array,
+        weight: &Array,
+        bias: Option<&Array>,
+        out: &mut Array,
+    ) -> Result<(Completion, GemmPath)> {
+        let (lhs, rhs, bias, shape) = linear_operands(stream, input, weight, bias)?;
+        if out.shape() != shape.as_slice() {
+            return Err(Error::ShapeMismatch {
+                op: "linear output",
+                lhs: out.shape().to_vec(),
+                rhs: shape,
+            });
+        }
+        let mut target = out.reshape(&product_shape(&lhs, &rhs)?).map_err(|_| {
+            Error::InvalidArgument(
+                "linear_into: the output view cannot take the product's shape".into(),
+            )
+        })?;
+        self.product(stream, &lhs, &rhs, &mut target, 1.0, 0.0, bias.as_ref())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -149,7 +153,13 @@ impl Gemm {
             });
         }
         expect_dtype("matmul", dtype, b.dtype)?;
-        expect_dtype("matmul", dtype, c.dtype)?;
+        let accumulator_form = c.dtype == DType::F32 && MATRIX_INSTRUCTION_DTYPES.contains(&dtype);
+        if accumulator_form && !self.policy().matrix_instruction(dtype) {
+            return Err(accumulator_form_refused(dtype, c.dtype));
+        }
+        if !accumulator_form {
+            expect_dtype("matmul", dtype, c.dtype)?;
+        }
         for array in [a, b, &*c].into_iter().chain(bias) {
             array.check_device(stream)?;
         }
@@ -169,11 +179,18 @@ impl Gemm {
         )?;
         let rank = shape.len();
         let (m, n, k) = (shape[rank - 2], shape[rank - 1], a.shape()[a.rank() - 1]);
+        let matrix_instruction = self.policy().matrix_instruction(dtype);
+        if matrix_instruction {
+            crate::wmma::order(self.device())?;
+        }
         if c.element_count() == 0 {
             return Ok((Completion::ready(), empty_path()));
         }
         if k == 0 {
-            return self.empty_reduction(stream, c, beta, bias);
+            // The matrix instruction order's accumulator starts at `+0`, so
+            // its empty sum scales to `alpha * (+0)`.
+            let zero = if matrix_instruction { alpha * 0.0 } else { 0.0 };
+            return self.empty_reduction(stream, c, zero, beta, bias);
         }
 
         if self.policy().matrix_vector(m, n)? {
@@ -226,23 +243,26 @@ impl Gemm {
         Ok((temp.copy_into(stream, c)?, path))
     }
 
-    /// `c = beta * c (+ bias)` for an empty reduction dimension.
+    /// `c = beta * c (+ bias)` for an empty reduction dimension, with `c =
+    /// zero (+ bias)` when `beta` is 0.
     fn empty_reduction(
         &self,
         stream: &Stream,
         c: &mut Array,
+        zero: f32,
         beta: f32,
         bias: Option<&Array>,
     ) -> Result<(Completion, GemmPath)> {
         let mut completion = if beta == 0.0 {
-            c.fill(stream, Scalar::F64(0.0))?
+            c.fill(stream, Scalar::F64(f64::from(zero)))?
         } else {
             let source = c.clone();
             source.binary_scalar_into(stream, BinaryOp::Mul, Scalar::F64(f64::from(beta)), c)?
         };
         if let Some(bias) = bias {
+            let bias = bias.cast(stream, c.dtype)?;
             let source = c.clone();
-            completion = source.binary_into(stream, BinaryOp::Add, bias, c)?;
+            completion = source.binary_into(stream, BinaryOp::Add, &bias, c)?;
         }
         Ok((completion, empty_path()))
     }
@@ -294,7 +314,8 @@ impl Gemm {
                 (base + shift) as usize
             };
             let problem = Problem {
-                dtype: c.dtype,
+                dtype: a.dtype,
+                out: c.dtype,
                 m,
                 n,
                 k,
@@ -321,6 +342,49 @@ impl Gemm {
         }
         Ok((completion, result.unwrap_or(GemmPath::HipBlasLt)))
     }
+}
+
+/// The operands of [`Gemm::linear`]: the input as rows (flattened where
+/// its layout allows), the transposed weight, the contiguous bias and the
+/// output shape.
+fn linear_operands(
+    stream: &Stream,
+    input: &Array,
+    weight: &Array,
+    bias: Option<&Array>,
+) -> Result<(Array, Array, Option<Array>, Vec<usize>)> {
+    if input.rank() == 0 || weight.rank() != 2 {
+        return Err(Error::ShapeMismatch {
+            op: "linear",
+            lhs: input.shape().to_vec(),
+            rhs: weight.shape().to_vec(),
+        });
+    }
+    let features = weight.shape()[0];
+    let mut shape = input.shape().to_vec();
+    *shape.last_mut().expect("rank checked") = features;
+    let bias = match bias {
+        Some(bias) => {
+            if bias.shape() != [features] {
+                return Err(Error::ShapeMismatch {
+                    op: "linear bias",
+                    lhs: bias.shape().to_vec(),
+                    rhs: vec![features],
+                });
+            }
+            expect_dtype("linear bias", input.dtype, bias.dtype)?;
+            Some(bias.contiguous(stream)?)
+        }
+        None => None,
+    };
+    let inner = input.shape()[input.rank() - 1];
+    let rows = element_count(&shape[..shape.len() - 1])?;
+    let lhs = match input.reshape(&[rows, inner]) {
+        Ok(flat) => flat,
+        Err(_) => input.clone(),
+    };
+    let rhs = weight.transpose(0, 1)?;
+    Ok((lhs, rhs, bias, shape))
 }
 
 /// The GEMM operand for `array`'s last two dimensions at element
@@ -426,4 +490,228 @@ fn merge_batch(shape: &[usize], layouts: &[Layout; 3]) -> (Vec<usize>, [Vec<i64>
         }
     }
     (dims, strides)
+}
+
+/// One projection of [`Gemm::linear_rows`]: an `[out, in]` weight and an
+/// optional `[out]` bias of the input's dtype.
+#[derive(Clone, Copy, Debug)]
+pub struct RowProjection<'a> {
+    pub weight: &'a Array,
+    pub bias: Option<&'a Array>,
+}
+
+/// What [`Gemm::linear_rows`] stores.
+#[derive(Clone, Copy, Debug)]
+pub enum RowEpilogue<'a> {
+    /// Each projection's `input @ weightᵀ + bias`, one array per
+    /// projection (at most [`MAX_ROW_PROJECTIONS`]).
+    Plain,
+    /// `residual + (input @ weightᵀ + bias)` for one projection, the
+    /// projection rounded to the dtype before the addition and the sum
+    /// rounded once: the values of a separate projection followed by an
+    /// elementwise addition. `residual` has the output's shape and dtype.
+    Residual(&'a Array),
+    /// The gated product (see [`Array::gated_product`]) of a gate and an up
+    /// projection with equal geometry, each rounded to the dtype first: the
+    /// values of two separate projections followed by the gated product.
+    Gated(GatedParams),
+}
+
+/// The most projections [`Gemm::linear_rows`] runs in one launch.
+pub const MAX_ROW_PROJECTIONS: usize = crate::gemv::MAX_GROUPS;
+
+impl Gemm {
+    /// Whether [`Gemm::linear_rows`] takes `input` (one row: every
+    /// dimension but the last has extent 1) under this policy.
+    pub fn takes_row(&self, input: &Array) -> bool {
+        let rank = input.rank();
+        rank > 0
+            && input.shape()[..rank - 1].iter().all(|&extent| extent == 1)
+            && input.shape()[rank - 1] > 0
+            && crate::kernels::FALLBACK_GEMM_DTYPES.contains(&input.dtype)
+            && self.policy().matrix_vector(1, 2).unwrap_or(false)
+    }
+
+    /// Affine projections `input @ weightᵀ + bias` of one input row (see
+    /// [`Gemm::takes_row`]) in one launch, each output `[..., out]` as a
+    /// new contiguous array, followed by the epilogue. Every projection
+    /// keeps the order of its own launch ([`Gemm::linear`] of the same
+    /// operands under this policy), so each projected value is
+    /// bit-identical to that call's: the matrix-vector kernel's
+    /// decomposition and fold, or under
+    /// [`GemmPolicy::MatrixInstructionOrder`] for F16 and BF16 the matrix
+    /// instruction order.
+    pub fn linear_rows(
+        &self,
+        stream: &Stream,
+        input: &Array,
+        projections: &[RowProjection<'_>],
+        epilogue: RowEpilogue<'_>,
+    ) -> Result<Vec<Array>> {
+        self.rows_launch(stream, input, projections, epilogue, false)
+    }
+
+    /// The F32 accumulators of [`Gemm::linear_rows`]' projections, from the
+    /// same launch with the epilogue replaced by a store of each
+    /// accumulator: one F32 array per projection (gate and up separately
+    /// for [`RowEpilogue::Gated`]; the epilogue selects the launch, its
+    /// residual is not read). Only F16 and BF16 rows under
+    /// [`GemmPolicy::MatrixInstructionOrder`], for checks of the order.
+    ///
+    /// [`GemmPolicy::MatrixInstructionOrder`]: crate::GemmPolicy::MatrixInstructionOrder
+    #[cfg(feature = "row-accumulators")]
+    pub fn linear_rows_accumulators(
+        &self,
+        stream: &Stream,
+        input: &Array,
+        projections: &[RowProjection<'_>],
+        epilogue: RowEpilogue<'_>,
+    ) -> Result<Vec<Array>> {
+        self.rows_launch(stream, input, projections, epilogue, true)
+    }
+
+    fn rows_launch(
+        &self,
+        stream: &Stream,
+        input: &Array,
+        projections: &[RowProjection<'_>],
+        epilogue: RowEpilogue<'_>,
+        accumulators: bool,
+    ) -> Result<Vec<Array>> {
+        let invalid = |reason: &str| Error::InvalidArgument(format!("linear_rows: {reason}"));
+        if accumulators && !self.policy().matrix_instruction(input.dtype) {
+            return Err(invalid(
+                "accumulators need F16 or BF16 rows under GemmPolicy::MatrixInstructionOrder",
+            ));
+        }
+        if !self.takes_row(input) {
+            return Err(invalid("the input is not one row of a matrix-vector dtype"));
+        }
+        let expected = match epilogue {
+            RowEpilogue::Plain => 1..=MAX_ROW_PROJECTIONS,
+            RowEpilogue::Residual(_) => 1..=1,
+            RowEpilogue::Gated(_) => 2..=2,
+        };
+        if !expected.contains(&projections.len()) {
+            return Err(invalid("wrong number of projections for the epilogue"));
+        }
+        let dtype = input.dtype;
+        let inner = input.shape()[input.rank() - 1];
+        input.check_device(stream)?;
+        self.device().same_as(stream.device())?;
+        let lhs = input.reshape(&[1, inner])?;
+        for projection in projections {
+            let weight = projection.weight;
+            if weight.rank() != 2 || weight.shape()[1] != inner || weight.shape()[0] == 0 {
+                return Err(Error::ShapeMismatch {
+                    op: "linear_rows",
+                    lhs: input.shape().to_vec(),
+                    rhs: weight.shape().to_vec(),
+                });
+            }
+            expect_dtype("linear_rows", dtype, weight.dtype)?;
+            weight.check_device(stream)?;
+            if let Some(bias) = projection.bias {
+                if bias.shape() != [weight.shape()[0]] {
+                    return Err(Error::ShapeMismatch {
+                        op: "linear_rows bias",
+                        lhs: bias.shape().to_vec(),
+                        rhs: vec![weight.shape()[0]],
+                    });
+                }
+                expect_dtype("linear_rows bias", dtype, bias.dtype)?;
+                bias.check_device(stream)?;
+            }
+        }
+        let output_shape = |weight: &Array| {
+            let mut shape = input.shape().to_vec();
+            *shape.last_mut().expect("rank checked") = weight.shape()[0];
+            shape
+        };
+        if let RowEpilogue::Gated(params) = epilogue {
+            if projections[0].weight.shape() != projections[1].weight.shape()
+                || projections[0].bias.is_some() != projections[1].bias.is_some()
+            {
+                return Err(invalid("gate and up projections differ in geometry"));
+            }
+            gated_values(&params)?;
+        }
+        if let RowEpilogue::Residual(residual) = epilogue {
+            let shape = output_shape(projections[0].weight);
+            if residual.shape() != shape.as_slice() {
+                return Err(Error::ShapeMismatch {
+                    op: "linear_rows residual",
+                    lhs: residual.shape().to_vec(),
+                    rhs: shape,
+                });
+            }
+            expect_dtype("linear_rows residual", dtype, residual.dtype)?;
+            residual.check_device(stream)?;
+        }
+        let mut weights = Vec::with_capacity(projections.len());
+        let mut biases = Vec::with_capacity(projections.len());
+        let mut outputs = Vec::with_capacity(projections.len());
+        for projection in projections {
+            weights.push(projection.weight.transpose(0, 1)?);
+            biases.push(
+                projection
+                    .bias
+                    .map(|bias| bias.contiguous(stream))
+                    .transpose()?,
+            );
+            outputs.push(Array::empty_on(
+                stream,
+                if accumulators { DType::F32 } else { dtype },
+                &output_shape(projection.weight),
+            )?);
+        }
+        let residual = match epilogue {
+            RowEpilogue::Residual(residual) if !accumulators => Some(residual.contiguous(stream)?),
+            _ => None,
+        };
+        if let (RowEpilogue::Gated(_), false) = (epilogue, accumulators) {
+            outputs.truncate(1);
+        }
+        let targets = outputs
+            .iter()
+            .map(|output| output.reshape(&[1, output.shape()[output.rank() - 1]]))
+            .collect::<Result<Vec<_>>>()?;
+        let problems = weights
+            .iter()
+            .zip(&biases)
+            .enumerate()
+            .map(|(index, (rhs, bias))| {
+                let target = &targets[index.min(targets.len() - 1)];
+                Problem {
+                    dtype,
+                    out: target.dtype,
+                    m: 1,
+                    n: rhs.shape()[1],
+                    k: inner,
+                    batch: 1,
+                    a: operand(&lhs, lhs.layout.offset(), 0),
+                    b: operand(rhs, rhs.layout.offset(), 0),
+                    c: operand(target, target.layout.offset(), 0),
+                    alpha: 1.0,
+                    beta: 0.0,
+                    bias: bias
+                        .as_ref()
+                        .map(|bias| (&bias.buffer, bias.layout.offset())),
+                }
+            })
+            .collect::<Vec<_>>();
+        let group_epilogue = match (epilogue, &residual) {
+            (RowEpilogue::Residual(_), Some(residual)) => {
+                GroupEpilogue::Residual(&residual.buffer, residual.layout.offset())
+            }
+            (RowEpilogue::Gated(params), _) => GroupEpilogue::Gated(gated_values(&params)?),
+            _ => GroupEpilogue::Plain,
+        };
+        if self.policy().matrix_instruction(dtype) {
+            crate::wmma::launch_grouped(self.device(), stream, &problems, group_epilogue)?;
+        } else {
+            crate::gemv::launch_grouped(self.device(), stream, &problems, group_epilogue)?;
+        }
+        Ok(outputs)
+    }
 }

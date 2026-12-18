@@ -140,6 +140,28 @@ impl From<CliToolChoice> for ToolChoice {
     }
 }
 
+/// Summation order of F16 and BF16 projections on ROCm.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, ValueEnum)]
+enum CliSummationOrder {
+    /// Host-reproducible on every device.
+    MatrixVector,
+    /// The device's matrix instruction order where it has one, with bits
+    /// fixed per processor; the matrix-vector order elsewhere.
+    MatrixInstruction,
+}
+
+impl CliSummationOrder {
+    #[cfg(feature = "rocm")]
+    fn rocm(self) -> oi_kit_inference::backends::RocmSummationOrder {
+        match self {
+            Self::MatrixVector => oi_kit_inference::backends::RocmSummationOrder::MatrixVector,
+            Self::MatrixInstruction => {
+                oi_kit_inference::backends::RocmSummationOrder::MatrixInstruction
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliBackend {
     Mlx,
@@ -427,6 +449,11 @@ struct PlanningArgs {
     #[arg(long, value_enum)]
     backend: Option<CliBackend>,
 
+    /// ROCm only: summation order of F16 and BF16 projections for every
+    /// execution context of the command. Defaults to matrix-vector.
+    #[arg(long, value_enum, value_name = "ORDER")]
+    rocm_summation_order: Option<CliSummationOrder>,
+
     /// Automatically select a single-device execution plan. Defaults to quick.
     #[arg(long, value_enum, value_name = "MODE", default_value = "quick")]
     auto: Option<AutoMode>,
@@ -563,6 +590,27 @@ impl std::ops::DerefMut for Cli {
 }
 
 impl PlanningArgs {
+    /// Rejects backend-specific options that `backend` does not take.
+    fn check_backend_options(&self, backend: CliBackend) -> Result<()> {
+        if self.rocm_summation_order.is_some() && !matches!(backend, CliBackend::Rocm) {
+            bail!("--rocm-summation-order requires --backend rocm");
+        }
+        Ok(())
+    }
+
+    /// The ROCm factory of `device` with the command's ROCm options.
+    #[cfg(feature = "rocm")]
+    fn rocm_factory(
+        &self,
+        device: &DevicePlan,
+    ) -> Result<oi_kit_inference::backends::RocmBackendFactory> {
+        let factory = oi_kit_inference::backends::RocmBackendFactory::for_device(device)?;
+        Ok(match self.rocm_summation_order {
+            Some(order) => factory.with_summation_order(order.rocm()),
+            None => factory,
+        })
+    }
+
     fn automatic_plan_defaults(&self, mut plan: ExecutionPlan) -> ExecutionPlan {
         if self.speculative_draft_tokens == 0 {
             plan = plan.with_drafting(DraftingPlan::Disabled);
@@ -1766,11 +1814,14 @@ fn isolated_benchmark_trial(
     plan: &ExecutionPlan,
     candidate: usize,
     run: usize,
-    tokens: usize,
-    timeout_seconds: u64,
+    args: &PlanningArgs,
     prompt: &str,
     prepared_chat: bool,
 ) -> AutoBenchmarkTrial {
+    let (tokens, timeout_seconds) = (
+        args.auto_benchmark_tokens,
+        args.auto_benchmark_timeout_seconds,
+    );
     let plan_path = temporary_trial_path("plan", candidate, run);
     let telemetry_path = temporary_trial_path("telemetry", candidate, run);
     let stderr_path = temporary_trial_path("stderr", candidate, run);
@@ -1803,6 +1854,11 @@ fn isolated_benchmark_trial(
             .arg("--max-tokens")
             .arg(tokens.to_string())
             .args((!prepared_chat).then_some("--raw"))
+            .args(
+                args.rocm_summation_order
+                    .and_then(|order| order.to_possible_value())
+                    .map(|value| format!("--rocm-summation-order={}", value.get_name())),
+            )
             .arg(prompt)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1894,11 +1950,14 @@ fn benchmark_automatic_plans(
     factory: &impl BackendInspection,
     model_path: &Path,
     mut heuristic: ExecutionPlanReport,
-    tokens: usize,
-    runs: usize,
-    timeout_seconds: u64,
+    args: &PlanningArgs,
     prompt: &str,
 ) -> Result<AutoBenchmarkReport> {
+    let (tokens, runs, timeout_seconds) = (
+        args.auto_benchmark_tokens,
+        args.auto_benchmark_runs,
+        args.auto_benchmark_timeout_seconds,
+    );
     let cache_key = automatic_cache_key(model_path, &heuristic)?;
     let plans = automatic_benchmark_candidates(factory, model_path, &heuristic)?;
     let prepared_chat = plans
@@ -1921,8 +1980,7 @@ fn benchmark_automatic_plans(
                     &plan,
                     candidate,
                     run,
-                    tokens,
-                    timeout_seconds,
+                    args,
                     prompt,
                     prepared_chat,
                 )
@@ -2241,6 +2299,7 @@ fn main() -> Result<()> {
     let backend = args
         .backend
         .unwrap_or_else(|| CliBackend::default_for_text(args.common.device, args.verbose));
+    args.check_backend_options(backend)?;
     match backend {
         #[cfg(feature = "mlx")]
         CliBackend::Mlx => {
@@ -2268,7 +2327,8 @@ fn main() -> Result<()> {
                 (Some(plan), None) => plan.device().clone(),
                 (_, request) => rocm_device(request)?,
             };
-            let factory = oi_kit_inference::backends::RocmBackendFactory::for_device(&device)?
+            let factory = args
+                .rocm_factory(&device)?
                 .with_residency_diagnostics(args.verbose, args.verbose);
             run_text(&factory, args, overrides, total_started, trial_plan)
         }
@@ -2446,9 +2506,7 @@ where
                         factory,
                         model_path,
                         heuristic,
-                        args.auto_benchmark_tokens,
-                        args.auto_benchmark_runs,
-                        args.auto_benchmark_timeout_seconds,
+                        args,
                         benchmark_prompt.unwrap_or(AUTO_BENCHMARK_PROMPT),
                     )?;
                     if let Some(path) = &args.auto_cache {

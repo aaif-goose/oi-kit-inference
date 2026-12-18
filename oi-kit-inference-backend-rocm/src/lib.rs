@@ -69,7 +69,10 @@ pub use capture::{capabilities as capture_capabilities, RocmCapture};
 pub use checkpoint::RocmParameterReadError;
 pub use completion::RocmCompletion;
 pub use component::RocmCommunicationMetadata;
-pub use device::{CachePrefixCopies, OperandPromotions, PackedDecodes, RocmContext, RocmPlacement};
+pub use device::{
+    CachePrefixCopies, OperandPromotions, PackedDecodes, RocmContext, RocmPlacement,
+    RocmSummationOrder,
+};
 pub use error::{backend_failure, into_failure};
 pub use factory::{RocmBackendFactory, RocmDraftBinding};
 pub use grouped::{RocmGatedProductGroups, RocmLinearGroups, RocmRelu2Groups, RocmSelector};
