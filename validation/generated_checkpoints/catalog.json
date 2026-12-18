@@ -21267,7 +21267,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE4-G64",
       "recipe": "voicechat-facade-affine4",
-      "reference_inputs": ["voicechat", "frontend", "speech", "rnnt", "function", "tts", "codec", "codec-control", "codec-encode"],
+      "reference_inputs": ["voicechat", "frontend", "speech", "rnnt", "frontend-rnnt", "function", "tts", "codec", "codec-control", "codec-encode"],
       "tags": [
         "codec-roundtrip",
         "voicechat-checkpoint",
@@ -21305,7 +21305,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE4-G64",
       "recipe": "voicechat-facade-affine4-host",
-      "reference_inputs": ["voicechat", "frontend", "speech", "rnnt", "function", "tts", "codec", "codec-control", "codec-encode"],
+      "reference_inputs": ["voicechat", "frontend", "speech", "rnnt", "frontend-rnnt", "function", "tts", "codec", "codec-control", "codec-encode"],
       "tags": [
         "codec-roundtrip",
         "voicechat-checkpoint",
@@ -21343,7 +21343,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE8-G64",
       "recipe": "voicechat-facade-affine8",
-      "reference_inputs": ["voicechat", "frontend", "speech", "rnnt", "function", "tts", "codec", "codec-control", "codec-encode"],
+      "reference_inputs": ["voicechat", "frontend", "speech", "rnnt", "frontend-rnnt", "function", "tts", "codec", "codec-control", "codec-encode"],
       "tags": [
         "codec-roundtrip",
         "voicechat-checkpoint",
@@ -21390,7 +21390,7 @@
       "format": "safetensors",
       "quantization": "F32",
       "recipe": "voicechat-facade-f32",
-      "reference_inputs": ["voicechat", "frontend", "speech", "rnnt", "function", "tts", "codec", "codec-control", "codec-encode"],
+      "reference_inputs": ["voicechat", "frontend", "speech", "rnnt", "frontend-rnnt", "function", "tts", "codec", "codec-control", "codec-encode"],
       "tags": [
         "codec-roundtrip",
         "voicechat-checkpoint",
@@ -21418,7 +21418,7 @@
       "format": "gguf",
       "quantization": "F16",
       "recipe": "voicechat-facade-gguf-f16",
-      "reference_inputs": ["voicechat", "frontend", "speech", "rnnt", "function", "tts", "codec", "codec-control", "codec-encode"],
+      "reference_inputs": ["voicechat", "frontend", "speech", "rnnt", "frontend-rnnt", "function", "tts", "codec", "codec-control", "codec-encode"],
       "tags": [
         "codec-roundtrip",
         "voicechat-checkpoint",
@@ -21446,7 +21446,7 @@
       "format": "gguf",
       "quantization": "Q4_0",
       "recipe": "voicechat-facade-split-gguf-q4-0",
-      "reference_inputs": ["voicechat", "frontend", "speech", "rnnt", "function", "tts", "codec", "codec-control", "codec-encode"],
+      "reference_inputs": ["voicechat", "frontend", "speech", "rnnt", "frontend-rnnt", "function", "tts", "codec", "codec-control", "codec-encode"],
       "tags": [
         "codec-roundtrip",
         "voicechat-checkpoint",
@@ -21476,7 +21476,7 @@
       "recipe": "voicechat-admission-affine4",
       "workload": "admission",
       "exclusive": true,
-      "reference_inputs": ["voicechat", "frontend", "speech", "rnnt", "function", "tts", "codec", "codec-control", "codec-encode"],
+      "reference_inputs": ["voicechat", "frontend", "speech", "rnnt", "frontend-rnnt", "function", "tts", "codec", "codec-control", "codec-encode"],
       "tags": [
         "codec-roundtrip",
         "voicechat-checkpoint"
@@ -21502,7 +21502,7 @@
       "recipe": "voicechat-admission-affine8",
       "workload": "admission",
       "exclusive": true,
-      "reference_inputs": ["voicechat", "frontend", "speech", "rnnt", "function", "tts", "codec", "codec-control", "codec-encode"],
+      "reference_inputs": ["voicechat", "frontend", "speech", "rnnt", "frontend-rnnt", "function", "tts", "codec", "codec-control", "codec-encode"],
       "tags": [
         "codec-roundtrip",
         "voicechat-checkpoint"
@@ -21537,7 +21537,7 @@
       "recipe": "voicechat-admission-f32",
       "workload": "admission",
       "exclusive": true,
-      "reference_inputs": ["voicechat", "frontend", "speech", "rnnt", "function", "tts", "codec", "codec-control", "codec-encode"],
+      "reference_inputs": ["voicechat", "frontend", "speech", "rnnt", "frontend-rnnt", "function", "tts", "codec", "codec-control", "codec-encode"],
       "tags": [
         "codec-roundtrip",
         "voicechat-checkpoint"
@@ -21562,7 +21562,7 @@
       "quantization": "F32",
       "recipe": "voicechat-coupled-f32",
       "workload": "execution",
-      "reference_inputs": ["voicechat", "speech", "rnnt", "function", "tts", "codec"],
+      "reference_inputs": ["voicechat", "speech", "rnnt", "speech-rnnt", "function", "tts", "codec"],
       "tags": [
         "voicechat-checkpoint",
         "nemotron-h-checkpoint"
@@ -21587,7 +21587,7 @@
       "quantization": "MLX-AFFINE4-G64",
       "recipe": "voicechat-function-affine4",
       "workload": "execution",
-      "reference_inputs": ["voicechat", "speech", "rnnt", "function", "tts", "codec"],
+      "reference_inputs": ["voicechat", "speech", "rnnt", "speech-rnnt", "function", "tts", "codec"],
       "tags": [
         "voicechat-checkpoint",
         "nemotron-h-checkpoint"
@@ -21612,7 +21612,7 @@
       "quantization": "MLX-AFFINE8-G64",
       "recipe": "voicechat-function-affine8",
       "workload": "execution",
-      "reference_inputs": ["voicechat", "speech", "rnnt", "function", "tts", "codec"],
+      "reference_inputs": ["voicechat", "speech", "rnnt", "speech-rnnt", "function", "tts", "codec"],
       "tags": [
         "voicechat-checkpoint",
         "nemotron-h-checkpoint"

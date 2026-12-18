@@ -153,7 +153,7 @@ clamped HTK transform uses explicit radix-2 butterflies. Other lengths
 outside the supported real factorizations use RustFFT's host planner.
 
 - Causal inputs compare the last full-vocabulary prefill row and four
-  teacher-forced cached decode rows. Text, speculative target and pool
+  teacher-forced cached decode rows, or six for VoiceChat. Text, speculative target and pool
   transition probes also compare every earlier prompt position. A separate
   observed native prefill supplies the earlier rows. The final row and
   cached steps exercise the ordinary production route. One full publisher
@@ -163,7 +163,10 @@ outside the supported real factorizations use RustFFT's host planner.
   greedy ID from each FP32 row. Each row requires exact greedy ID agreement
   and the checkpoint parity policy, including relative L2 at most
   0.02, cosine similarity at least 0.999 and at least four shared top-five IDs.
-  Ordinary text and VoiceChat use prompt `[1, 17, 7, 4, 17]`. DeepSeek V4
+  Ordinary text and VoiceChat use prompt `[1, 17, 7, 4, 17]`. VoiceChat
+  uses continuation `[21, 12, 31, 4, 32, 31]` to cross the first zero
+  embedding row and return to the last populated row of the large sparse
+  fixtures. Compact VoiceChat uses the same IDs with dense weights. DeepSeek V4
   text uses 129 IDs, each position from 1 to 129 modulo 64, to activate
   both compression ratios. Its `pool-transition` probe checks the earlier
   prefix of nine IDs and feeds IDs 10 through 13 into the cache. The third
@@ -248,9 +251,16 @@ outside the supported real factorizations use RustFFT's host planner.
   LiquidAI runs the full encoder and code selection on the original PCM.
   The reference checks the PyTorch revision, source digest, operator
   arguments and execution of both kernels.
-- VoiceChat compares
-  Nemotron-H vocabulary rows, NeMo speech features, RNNT and function logits,
-  TTS states and decisions, and EAR decoder PCM. Both TTS runs use the same
+- VoiceChat compares Nemotron-H vocabulary rows, NeMo speech features,
+  RNNT and function logits, TTS states and decisions, and EAR decoder PCM.
+  The streaming perception and RNNT driver also processes five consecutive
+  frames. Full artifacts start from 6,400 PCM samples (`frontend-rnnt`).
+  Compact artifacts begin at 33 mel rows (`speech-rnnt`). NeMo uses its
+  streaming configuration and cached Conformer forward and sends its own
+  unprojected encoder outputs to its predictor and joint. The first four frames use
+  labels `[1, 3, 2, 4]`, one per frame followed by blank. The fifth uses
+  blank alone. All nine vocabulary rows and greedy IDs are compared.
+  Both TTS runs use the same
   mixture draws and noise. They compare the logits before sampling and
   require all 31 final code IDs to match. The full geometries include
   frontend and codec encoder observations, even for admission workloads.

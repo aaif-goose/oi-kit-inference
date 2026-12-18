@@ -1388,7 +1388,7 @@ pub(super) fn pcm_round_trip(root: &Path, affine_bits: Option<usize>) -> Result<
         }
         fs::write(root.join("backbone.json"), serde_json::to_vec(&config)?)?;
         let prefix = [1, 17, 7, 4, 17];
-        let continuation = [21, 12, 31, 4];
+        let continuation = observations::BACKBONE_CONTINUATION;
         let mut state = HybridState::device(backbone_layout.clone(), &[])?;
         let mut rows = Vec::new();
         for ids in
@@ -1488,7 +1488,7 @@ pub(super) fn pcm_round_trip(root: &Path, affine_bits: Option<usize>) -> Result<
     probe.rnnt(&mut rnnt);
     probe.function(&mut function, width as i32);
     probe.codec(&mut decoder);
-    let mut input = PerceptionRnnt::from_parts(encoder, rnnt)?;
+    let mut input = probe.recognition(encoder, rnnt, None)?;
     let controls = FeedbackControls::new(
         profile.codec.codebook_size as i32,
         oi_kit_inference_architectures::voicechat::channels::TEXT_EOS_ID,

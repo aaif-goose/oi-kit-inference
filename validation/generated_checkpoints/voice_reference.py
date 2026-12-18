@@ -61,6 +61,7 @@ def reference(publisher, path, request):
         directory = {
             "speech": "perception",
             "rnnt": "perception",
+            "speech-rnnt": "perception",
             "function": "function",
             "tts": "tts",
             "codec": "codec",
@@ -84,25 +85,39 @@ def reference(publisher, path, request):
         if kind == "voicechat":
             return voice_store.backbone(publisher, text, store, request)
         weights = store.component(kind)
-    if kind == "frontend":
-        return rows(
-            nemo.frontend(
-                group(weights, "stt_model.perception.preprocessor.featurizer."),
-                perception["preprocessor"],
-                request["pcm"],
-            )
-        )
-    if kind == "speech":
-        mel = torch.tensor(request["features"]).reshape(1, -1, 128)
-        return rows(*nemo.speech(group(weights, "stt_model.perception."), perception, mel))
-    if kind == "rnnt":
-        frames = torch.tensor(request["frames"]).reshape(1, -1, perception["encoder"]["d_model"])
+    if kind in {"frontend", "frontend-rnnt", "speech", "speech-rnnt"}:
+        state = group(weights, "stt_model.perception.")
+        if kind.startswith("frontend"):
+            if compact or "features" in request:
+                raise ValueError("the NeMo frontend requires PCM and retained coefficients")
+            featurizer = "preprocessor.featurizer."
+            mel = nemo.frontend(group(state, featurizer), perception["preprocessor"], request["pcm"])
+            if kind == "frontend":
+                if len(mel) != 9:
+                    raise ValueError("wrong first frontend window")
+                return rows(mel[:8])
+            # Five streaming steps consume 33 rows. The final eight hops
+            # supply lookahead to the centered STFT.
+            if len(mel) != 41:
+                raise ValueError("expected five 80 ms audio frames")
+            mel = mel[:33][None]
+        else:
+            mel = torch.tensor(request["features"]).reshape(1, 33, 128)
+        if kind == "speech":
+            return rows(*nemo.speech(state, perception, mel))
+        frames = nemo.streaming_encoder(group(state, "encoder."), perception, mel)
+    if kind in {"rnnt", "frontend-rnnt", "speech-rnnt"}:
+        if kind == "rnnt":
+            frames = torch.tensor(request["frames"]).reshape(1, -1, perception["encoder"]["d_model"])
+        elif frames.shape[1] != 5 or len(request["labels"]) != 4 or "frames" in request:
+            raise ValueError("expected five encoder frames and four forced RNNT labels")
         scores = nemo.rnnt(
             group(weights, "stt_model.rnnt_decoder."),
             group(weights, "stt_model.rnnt_joint."),
             rnnt,
             frames,
             request["labels"],
+            score_after_label=kind != "rnnt",
         )
         return rows(*scores)
     if kind == "function":

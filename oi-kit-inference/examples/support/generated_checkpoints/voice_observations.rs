@@ -20,6 +20,17 @@ use oi_kit_inference_runtime::{state::KeyValueState, StateLayout};
 use serde_json::{json, Value};
 use std::path::Path;
 
+#[path = "voice_recognition.rs"]
+mod recognition;
+
+pub(super) const BACKBONE_CONTINUATION: [i32; 6] = [21, 12, 31, 4, 32, 31];
+
+fn wave(n: i32) -> Vec<f32> {
+    (0..n)
+        .map(|i| libm::sinf(i as f32 * 0.11) * 0.1 + libm::cosf(i as f32 * 0.021) * 0.03)
+        .collect()
+}
+
 pub(super) struct VoiceProbe<'a> {
     root: &'a Path,
     ctx: &'a Context,
@@ -266,11 +277,6 @@ pub(super) fn full(
     let config = retained.plan().config();
     let ctx = &backend::open_context()?;
     let probe = VoiceProbe::new(root, ctx, false);
-    let wave = |n: i32| {
-        (0..n)
-            .map(|i| libm::sinf(i as f32 * 0.11) * 0.1 + libm::cosf(i as f32 * 0.021) * 0.03)
-            .collect::<Vec<_>>()
-    };
     check("publisher_fp32", "frontend", || {
         let mut frontend = VoiceChatFrontend::from_retained(
             retained,
@@ -303,6 +309,7 @@ pub(super) fn full(
         bind(retained, &mut rnnt, ctx)?;
         probe.perception(&mut encoder);
         probe.rnnt(&mut rnnt);
+        probe.recognition(encoder, rnnt, Some(retained))?;
     }
     {
         let fmt = retained.plan().parameters()["stt_model.function_head.weight"].linear_format;
@@ -422,7 +429,9 @@ pub(super) fn full(
         let mut model = prepared.bind::<Neural, HybridState<Cache>, _>(&binder, ctx)?;
         let mut state = HybridState::device(model.state_layout().clone(), &[])?;
         let prompt = [1, 17, 7, 4, 17];
-        let continuation = [21, 12, 31, 4];
+        // Row 32 is the first unpopulated large embedding row. Return
+        // immediately to the last populated row on the retained cache.
+        let continuation = BACKBONE_CONTINUATION;
         let mut rows = Vec::new();
         for ids in
             std::iter::once(prompt.as_slice()).chain(continuation.iter().map(std::slice::from_ref))

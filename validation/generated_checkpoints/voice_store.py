@@ -145,6 +145,9 @@ class Store:
         return value.float()
 
     def component(self, kind):
+        if kind == "frontend-rnnt":
+            encoder = self.read(k for k in self.shapes if k.startswith("stt_model.perception.encoder."))
+            return self.component("frontend") | encoder | self.component("rnnt")
         if kind == "codec-control":
             return self.component("codec") | self.read(
                 ("tts_model._control_codes", "tts_model.codec_silence_tokens")
