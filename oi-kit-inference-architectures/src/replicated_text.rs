@@ -4920,9 +4920,12 @@ fn replicated_text_requirements_for_structure(
             // These extensions consume the target vocabulary head.
             // Every independently executing prediction replica needs its selected
             // embedding and head shard, including non-output pipeline stages.
-            PredictionExtensionKind::DeepSeekV4Embedded
-            | PredictionExtensionKind::QwenHybridMtp
-            | PredictionExtensionKind::NemotronHMtp => &["embedding", "output"],
+            PredictionExtensionKind::DeepSeekV4Embedded | PredictionExtensionKind::NemotronHMtp => {
+                &["embedding", "output"]
+            }
+            // The first Qwen MTP depth normalizes the unprojected target
+            // residual on every prediction replica before fusion.
+            PredictionExtensionKind::QwenHybridMtp => &["embedding", "norm", "output"],
             PredictionExtensionKind::InklingMtp => &["embedding", "embedding_norm", "output"],
         };
         requirements = requirements

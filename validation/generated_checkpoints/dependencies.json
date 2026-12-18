@@ -1298,10 +1298,7 @@
     },
     {
       "path": "oi-kit-inference-architectures/src/replicated_text.rs",
-      "tags": [
-        "gguf",
-        "safetensors"
-      ]
+      "all": true
     },
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/speculative.rs",
