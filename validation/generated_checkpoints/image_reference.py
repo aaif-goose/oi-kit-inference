@@ -204,7 +204,7 @@ def inputs(model, family, prompt, modality, media, path, projector=None):
             media.check_prompt(family, model.config, modality, prompt)
         if family == "gemma4":
             return {**audio, "mm_token_type_ids": slots.long() * 3}
-        if family == "muse_spark":
+        if family in {"inkling", "muse_spark"}:
             return audio
     else:
         visual = media.visual(family, model.config, path, projector)
@@ -215,21 +215,6 @@ def inputs(model, family, prompt, modality, media, path, projector=None):
                 "pixel_values": visual["pixel_values_videos"],
                 "image_position_ids": visual["video_position_ids"],
             }
-
-    if family == "inkling":
-        # The opening marker and payload share an ID. Keep the opening
-        # embedding, then insert exactly one publisher feature per content slot.
-        if modality == "image":
-            features = model.model.get_image_features(**visual).pooler_output
-        else:
-            features = model.model.get_audio_features(**audio).last_hidden_state
-        slots[0, slots[0].nonzero()[0]] = False
-        embedded = model.get_input_embeddings()(ids)
-        features = features.reshape(-1, embedded.shape[-1])
-        if features.shape != embedded[slots].shape:
-            raise ValueError("Inkling encoder length differs from the media span")
-        embedded[slots] = features
-        return {"inputs_embeds": embedded}
 
     if family.startswith("qwen") or family == "gemma4":
         visual["mm_token_type_ids"] = slots.long() * (2 if modality == "video" else 1)

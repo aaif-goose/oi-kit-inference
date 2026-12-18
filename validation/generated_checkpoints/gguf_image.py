@@ -131,12 +131,16 @@ def model(path, family, read, meta, vision, audio):
     if family == "inkling":
         import gguf_inkling
 
-        text, state = gguf_inkling.translate(*read(path), family)
+        reader, tensors = read(path)
+        text, state = gguf_inkling.translate(reader, tensors, family)
+        tokens = reader.fields["tokenizer.ggml.tokens"].contents()
         cfg = {
             "model_type": "inkling_mm_model",
             "text_config": text,
-            "image_token_id": 60,
-            "audio_token_id": 61,
+            "image_bos_token_id": tokens.index("<|content_image|>"),
+            "audio_bos_token_id": tokens.index("<|content_audio_input|>"),
+            "image_token_id": tokens.index("<|unused_200054|>"),
+            "audio_token_id": tokens.index("<|unused_200053|>"),
             "vision_config": {
                 "text_hidden_size": text["hidden_size"],
                 "num_hidden_layers": 4,

@@ -514,6 +514,10 @@ and one full-attention block, and verify proposals against the target. The test
 compares committed token IDs and finish reasons with target-only generation.
 Inkling-Small exercises its hMLP and dMel projectors with the released
 decoder width, a compact text stack, and generated image and PCM inputs.
+Image and audio opening markers have distinct IDs from the content slots.
+The GGUF reference resolves the four IDs from the tokenizer. Transformers
+embeds the opening marker and inserts the image or audio features in its
+ordinary conditional generation call.
 The official BF16 and NVFP4 media fixtures include a compact prediction
 depth with the dense, interleaved layout of the first published MTP layer.
 Both cases compare target, draft and cached draft scores. The MLX MXFP4
