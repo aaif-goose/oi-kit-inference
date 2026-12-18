@@ -871,6 +871,12 @@ root, and the index must assign every tensor to the shard header that contains
 it without omitting physical shard tensors. The same validation applies to
 checkpoint conversion and quantization.
 
+Llama-family and routed Qwen3-VL decoders widen selected BF16 token
+embedding rows to F32. Residual arithmetic and the default floating cache
+use F32, so K/V elements take four bytes instead of two. This preserves
+close token scores and routed expert selection. The stored embedding table,
+including tied readout weights, keeps its admitted precision.
+
 Recognized stored formats include dense F32/F16/BF16, packed affine and MXFP4
 layouts, family-specific packed experts and E4M3 block-FP8. The projection
 specifies activation arithmetic separately. DeepSeek V3/V4, Gemma 4,

@@ -301,7 +301,7 @@ fn invalid(error: impl Display) -> PreparationCapabilityError {
 
 pub use oi_kit_inference_runtime::executable_binding::FloatingStateDtypeSource;
 
-fn resolve_floating_state_dtype_source(
+pub(crate) fn resolve_floating_state_dtype_source(
     plan: &SafetensorsCheckpointPlan,
     parameter: &str,
     tensors: &TensorCatalog,
@@ -454,22 +454,30 @@ pub fn prepared_safetensors_floating_state_dtype_source(
     };
     let source =
         resolve_floating_state_dtype_source(architecture.checkpoint(), &parameter, tensors)?;
-    // These decoders widen the selected embedding rows before the first block.
-    if matches!(
-        architecture.model(),
-        SafetensorsModelConfig::Gemma4(_)
-            | SafetensorsModelConfig::QwenHybrid(_)
-            | SafetensorsModelConfig::Qwen4Exp(_, _)
-            | SafetensorsModelConfig::DeepSeekV4(_)
-            | SafetensorsModelConfig::MlaMoe(_)
-            | SafetensorsModelConfig::GptOss(_)
-            | SafetensorsModelConfig::DiffusionGemma(_)
-            | SafetensorsModelConfig::Inkling(_)
-            | SafetensorsModelConfig::Inkling2Loop(_)
-            | SafetensorsModelConfig::Lfm3(_)
-            | SafetensorsModelConfig::Lfm3Vl(_)
-            | SafetensorsModelConfig::Muse(_)
-    ) {
+    // Use the retained lookup policy even for a BF16 source table.
+    let decoder = architecture.dense.as_deref().or_else(|| {
+        architecture
+            .vl
+            .as_ref()
+            .map(|vl| vl.text_declaration().common().as_ref())
+    });
+    if decoder.is_some_and(|d| d.static_construction().embedding_spec().f32_lookup)
+        || matches!(
+            architecture.model(),
+            SafetensorsModelConfig::Gemma4(_)
+                | SafetensorsModelConfig::QwenHybrid(_)
+                | SafetensorsModelConfig::Qwen4Exp(_, _)
+                | SafetensorsModelConfig::DeepSeekV4(_)
+                | SafetensorsModelConfig::MlaMoe(_)
+                | SafetensorsModelConfig::GptOss(_)
+                | SafetensorsModelConfig::DiffusionGemma(_)
+                | SafetensorsModelConfig::Inkling(_)
+                | SafetensorsModelConfig::Inkling2Loop(_)
+                | SafetensorsModelConfig::Lfm3(_)
+                | SafetensorsModelConfig::Lfm3Vl(_)
+                | SafetensorsModelConfig::Muse(_)
+        )
+    {
         return Ok(FloatingStateDtypeSource::new(
             source.parameter().into(),
             source.checkpoint_tensor().into(),

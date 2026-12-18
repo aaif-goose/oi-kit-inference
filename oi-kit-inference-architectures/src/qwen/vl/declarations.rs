@@ -52,6 +52,10 @@ impl Declaration {
     pub fn args(&self) -> &ModelArgs {
         &self.args
     }
+    pub(crate) fn set_f32_lookup(&mut self) {
+        Arc::make_mut(&mut self.text_scope).set_f32_lookup();
+    }
+
     /// Exact common and provider slots of the text component.
     pub fn text_declaration(&self) -> &Arc<crate::qwen::Declaration> {
         &self.text_scope

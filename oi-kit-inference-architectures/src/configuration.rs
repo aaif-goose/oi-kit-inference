@@ -1962,6 +1962,33 @@ impl SafetensorsArchitecturePlan {
             resolve_safetensors_plan(&catalog, &self.checkpoint)
                 .map_err(invalid_checkpoint_validation)?,
         );
+        // Preserve the residual before the first block. Repeated BF16
+        // rounding can swap close logits or change the chosen VL experts.
+        let bf16_lookup = |decoder: &crate::decoder::DecoderDeclaration| {
+            let slot = &decoder.static_construction().embedding_spec().weight;
+            crate::preparation::resolve_floating_state_dtype_source(
+                &self.checkpoint,
+                slot.id.as_str(),
+                tensors,
+            )
+            .map(|source| source.dtype() == &TensorDtype::Bf16)
+            .map_err(|error| ArtifactError::InvalidArchitecturePlan(error.to_string()))
+        };
+        match &self.model {
+            SafetensorsModelConfig::Llama(_) => {
+                let decoder = self.dense.as_mut().expect("admitted Llama scopes");
+                if bf16_lookup(decoder)? {
+                    std::sync::Arc::make_mut(decoder).set_f32_lookup();
+                }
+            }
+            SafetensorsModelConfig::QwenVl(args) if args.text.is_moe() => {
+                let vl = self.vl.as_mut().expect("admitted VL scopes");
+                if bf16_lookup(vl.text_declaration().common())? {
+                    std::sync::Arc::make_mut(vl).set_f32_lookup();
+                }
+            }
+            _ => {}
+        }
         if let SafetensorsModelConfig::Inkling2Loop(config) = &mut self.model {
             config
                 .resolve_decoder_arithmetic(&catalog)
