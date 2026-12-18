@@ -991,6 +991,14 @@
       ]
     },
     {
+      "path": "oi-kit-inference-architectures/src/qwen/hybrid/declarations.rs",
+      "tags": [
+        "qwen-hybrid",
+        "qwen4-exp-checkpoint",
+        "attached-gguf-mtp"
+      ]
+    },
+    {
       "path": "oi-kit-inference-architectures/src/qwen/hybrid/config.rs",
       "tags": [
         "qwen-checkpoint",

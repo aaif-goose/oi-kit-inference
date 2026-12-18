@@ -3,7 +3,11 @@ use super::{
     specs::{FeedForwardParameters, MixerParameters},
     BlockParameters, HybridPolicy,
 };
-use oi_kit_inference_nn::{DeclareLogicalParameters, Error, LinearSpec};
+use crate::linear_format::{fp32_block_format, project_matrix_format};
+use oi_kit_inference_checkpoint::LinearFormat;
+use oi_kit_inference_nn::{
+    DeclareLogicalParameters, Error, LinearFormatSpec, LinearSpec, ParameterSpec,
+};
 use std::sync::Arc;
 
 /// Validated hybrid text policy with immutable target, static and prediction scopes.
@@ -34,6 +38,48 @@ impl DeclareLogicalParameters for Parameters {
         Ok(p)
     }
 }
+impl Parameters {
+    // A block-FP8 checkpoint supplies weight scales. Decode those weights
+    // with floating activations throughout the target and prediction paths.
+    fn project_formats(&mut self, policy: &HybridPolicy) -> Result<(), Error> {
+        let mut embedding = self.statics.embedding_spec().clone();
+        embedding.format = project_matrix_format(
+            &embedding.weight,
+            &embedding.format,
+            policy
+                .linear_format(embedding.weight.id.as_str())
+                .weight_quantization()
+                .into(),
+        )?;
+        let mut head = self.statics.head_spec().cloned();
+        if let Some(h) = &mut head {
+            format_linear(h, policy)?;
+        }
+        self.statics = crate::decoder::StaticModuleConstruction::new(
+            embedding,
+            head,
+            self.statics.normalization_spec().clone(),
+        )?;
+        for scope in Arc::make_mut(&mut self.target)
+            .iter_mut()
+            .chain(Arc::make_mut(&mut self.prediction).iter_mut())
+        {
+            scope.project_formats(policy)?;
+        }
+        if let Some(shared) = &mut self.shared {
+            shared.fusion.format = projection_format(
+                &shared.fusion.weight,
+                &shared.fusion.format,
+                policy
+                    .linear_formats
+                    .get(shared.fusion.weight.id.as_str())
+                    .copied()
+                    .unwrap_or(LinearFormat::Dense),
+            )?;
+        }
+        Ok(())
+    }
+}
 impl HybridConfig {
     /// Declares each source owner once after normalizing external configuration.
     pub fn new(policy: HybridPolicy) -> Result<Self, Error> {
@@ -62,12 +108,20 @@ impl HybridConfig {
         let shared = (policy.mtp_num_hidden_layers > 0)
             .then(|| super::PredictionSharedSpec::new(&policy))
             .transpose()?;
-        let scopes = Parameters {
+        let mut scopes = Parameters {
             statics,
             target: Arc::new(target),
             prediction: Arc::new(prediction),
             shared,
         };
+        if policy.fp8.is_some()
+            || policy
+                .linear_formats
+                .values()
+                .any(|f| matches!(f, LinearFormat::E4M3BlockFp8(_)))
+        {
+            scopes.project_formats(&policy)?;
+        }
         oi_kit_inference_nn::validate_logical_parameter_topology(&scopes.logical_parameters()?)
             .map_err(Error::from)?;
         Ok(Self {
@@ -119,41 +173,7 @@ impl HybridConfig {
         }
         policy.validate().map_err(Error::invalid_input_source)?;
         let mut scopes = self.scopes.as_ref().clone();
-        let mut embedding = scopes.statics.embedding_spec().clone();
-        embedding.format = crate::linear_format::project_matrix_format(
-            &embedding.weight,
-            &embedding.format,
-            policy
-                .linear_format(embedding.weight.id.as_str())
-                .weight_quantization()
-                .into(),
-        )?;
-        let mut head = scopes.statics.head_spec().cloned();
-        if let Some(h) = &mut head {
-            format_linear(h, &policy)?;
-        }
-        scopes.statics = crate::decoder::StaticModuleConstruction::new(
-            embedding,
-            head,
-            scopes.statics.normalization_spec().clone(),
-        )?;
-        for scope in Arc::make_mut(&mut scopes.target)
-            .iter_mut()
-            .chain(Arc::make_mut(&mut scopes.prediction).iter_mut())
-        {
-            scope.project_formats(&policy)?;
-        }
-        if let Some(shared) = &mut scopes.shared {
-            shared.fusion.format = crate::linear_format::project_matrix_format(
-                &shared.fusion.weight,
-                &shared.fusion.format,
-                policy
-                    .linear_formats
-                    .get(shared.fusion.weight.id.as_str())
-                    .copied()
-                    .unwrap_or(oi_kit_inference_checkpoint::LinearFormat::Dense),
-            )?;
-        }
+        scopes.project_formats(&policy)?;
         oi_kit_inference_nn::validate_logical_parameter_topology(&scopes.logical_parameters()?)
             .map_err(Error::from)?;
         Ok(Self {
@@ -217,14 +237,24 @@ impl std::ops::Deref for HybridConfig {
         &self.policy
     }
 }
+
+fn projection_format(
+    weight: &ParameterSpec,
+    format: &LinearFormatSpec,
+    encoding: LinearFormat,
+) -> Result<LinearFormatSpec, Error> {
+    fp32_block_format(project_matrix_format(weight, format, encoding)?)
+}
+
 fn format_linear(spec: &mut LinearSpec, policy: &HybridPolicy) -> Result<(), Error> {
-    spec.format = crate::linear_format::project_matrix_format(
+    spec.format = projection_format(
         &spec.weight,
         &spec.format,
         policy.linear_format(spec.weight.id.as_str()),
     )?;
     Ok(())
 }
+
 fn resize_mlp(
     spec: &mut oi_kit_inference_nn::SplitGatedProductSpec,
     width: i32,
@@ -333,18 +363,19 @@ impl BlockParameters {
             FeedForwardParameters::Dense(s) => project_mlp(s)?,
             FeedForwardParameters::Routed(s) => {
                 let selector = &s.routed.selector;
-                s.routed.selector =
-                    selector
-                        .clone()
-                        .with_format(crate::linear_format::project_matrix_format(
-                            selector.weight(),
-                            selector.format(),
-                            policy.linear_format(selector.weight().id.as_str()),
-                        )?)?;
+                s.routed.selector = selector.clone().with_format(projection_format(
+                    selector.weight(),
+                    selector.format(),
+                    policy.linear_format(selector.weight().id.as_str()),
+                )?)?;
                 s.routed.experts = crate::linear_format::project_packed_gated_formats(
                     &s.routed.experts,
                     |name| policy.linear_format(name),
-                )?;
+                )?
+                .map_projections(|p| {
+                    p.clone()
+                        .with_format(fp32_block_format(p.format().clone())?)
+                })?;
                 project_mlp(&mut s.shared)?;
                 format_linear(&mut s.shared_gate, policy)?;
             }

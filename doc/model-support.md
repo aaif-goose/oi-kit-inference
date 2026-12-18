@@ -873,10 +873,12 @@ checkpoint conversion and quantization.
 
 Recognized stored formats include dense F32/F16/BF16, packed affine and MXFP4
 layouts, family-specific packed experts and E4M3 block-FP8. The projection
-specifies activation arithmetic separately. For example, the DeepSeek V3/V4,
-Gemma 4 and Qwen4 Exp block-FP8 projections retain F32 inputs. Qwen hybrid
-layers also support dynamic activation quantization. The original packed
-weight representation remains the source of the decoded values.
+specifies activation arithmetic separately. DeepSeek V3/V4, Gemma 4,
+Qwen hybrid and Qwen4 Exp block-FP8 projections retain F32 inputs. Qwen
+hybrid checkpoints declare `dynamic` in the publisher metadata and supply
+no fixed activation scales. Target, expert and prediction projections use
+the actual encoded weights and scales with floating activations. Explicit
+dynamic activation quantization remains a separate operator policy.
 
 ### GGUF
 
