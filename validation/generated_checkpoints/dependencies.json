@@ -482,6 +482,18 @@
       "all": true
     },
     {
+      "prefix": "oi-kit-inference-backend-rocm/src/",
+      "all": true
+    },
+    {
+      "prefix": "saferocm/src/",
+      "all": true
+    },
+    {
+      "prefix": "saferocm-sys/",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-architectures/src/replicated_model.rs",
       "all": true
     },
@@ -538,12 +550,28 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/context_backend.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/rocm_backend.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/mlx_backend.rs",
       "all": true
     },
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/causal.rs",
       "all": true
+    },
+    {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/realtime.rs",
+      "tags": ["realtime-session"]
+    },
+    {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/no_realtime.rs",
+      "tags": ["realtime-session"]
     },
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/categorical.rs",

@@ -396,3 +396,26 @@ cargo test --release -p oi-kit-inference --no-default-features \
   --features rocm,tensor-capture --test rocm_chunk_boundaries \
   -- --ignored --test-threads=1 --nocapture
 ```
+
+## Generated checkpoints
+
+Every pull request builds and links the ROCm checkpoint runner on a GitHub-hosted
+CPU runner. This checks compilation only. For a single-device run on a ROCm host,
+activate a dedicated Python environment outside the checkout and run from the
+workspace root:
+
+```sh
+bash validation/generated_checkpoints/setup.sh
+cargo build --locked -p oi-kit-inference --no-default-features \
+  --features rocm,image,audio,tensor-capture --example generated_checkpoint
+work=$(mktemp -d)
+python3 validation/generated_checkpoints/plan.py --worktree --output "$work/plan.json"
+python3 validation/generated_checkpoints/run.py --worktree --plan "$work/plan.json" \
+  --executable target/debug/examples/generated_checkpoint --backend rocm \
+  --case qwen3-safetensors-bf16 --results "$work/results"
+```
+
+The runner defaults to `gpu:0`. Use `--device gpu:N` to select another device.
+Cases tagged `realtime-session` require a realtime context factory, which ROCm
+does not implement. Selecting these cases produces a failure. The catalog
+describes fixtures and does not imply ROCm support for every encoding or workload.
