@@ -426,9 +426,10 @@ Schema version 11 records the following.
 - block ranges, shapes, dtypes, and payload digests; and
 - exact prefix token identity plus the caller's processed-prefix fingerprint.
 
-Load requires schema version 11. Recompute prefixes saved under earlier
-schemas. Equal shapes and tensor dtypes can conceal different activation
-precision, attention selection or rounding of inputs to packed projections.
+Load requires schema version 12. Recompute prefixes saved under earlier
+schemas. Equal shapes and tensor dtypes can conceal differences in media
+processing, recurrent normalization, attention selection or rounding of
+projection inputs.
 The loader preserves the admitted source precision for affine companions.
 Model family, architecture fingerprint,
 prefix identity, layer ownership, topology, state representation, tensor
