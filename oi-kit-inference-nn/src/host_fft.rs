@@ -6,6 +6,7 @@
 
 mod real;
 
+use rayon::prelude::*;
 use rustfft::{num_complex::Complex32, FftPlanner};
 use std::sync::Arc;
 
@@ -100,14 +101,48 @@ pub fn rfft<T: Tensor>(
     let length = length as usize;
     let bins = length / 2 + 1;
     let plan = RealFftPlan::new(length)?;
-    let mut fft = plan.workspace();
-    let count = input.len() / length * bins;
-    let (mut real, mut imaginary) = (Vec::with_capacity(count), Vec::with_capacity(count));
-    for row in input.chunks_exact(length) {
-        let lane = fft.forward(row)?;
-        real.extend(lane.iter().map(|value| value.re));
-        imaginary.extend(lane.iter().map(|value| value.im));
-    }
+    let rows = input.len() / length;
+    let count = rows * bins;
+    // Each span of independent frames has one workspace and borrows the
+    // same plan. Avoid starting the host pool for small or streaming inputs.
+    let tasks = if rows >= 64 && input.len() >= 65_536 {
+        rayon::current_num_threads().min(4)
+    } else {
+        1
+    };
+    let (real, imaginary) = if tasks == 1 {
+        let mut fft = plan.workspace();
+        let (mut real, mut imaginary) = (Vec::with_capacity(count), Vec::with_capacity(count));
+        for row in input.chunks_exact(length) {
+            let lane = fft.forward(row)?;
+            real.extend(lane.iter().map(|value| value.re));
+            imaginary.extend(lane.iter().map(|value| value.im));
+        }
+        (real, imaginary)
+    } else {
+        let span = rows.div_ceil(tasks);
+        let mut real = vec![0.0; count];
+        let mut imaginary = vec![0.0; count];
+        input
+            .par_chunks(span * length)
+            .zip(real.par_chunks_mut(span * bins))
+            .zip(imaginary.par_chunks_mut(span * bins))
+            .try_for_each(|((samples, re), im)| {
+                let mut fft = plan.workspace();
+                for ((row, real), imaginary) in samples
+                    .chunks_exact(length)
+                    .zip(re.chunks_exact_mut(bins))
+                    .zip(im.chunks_exact_mut(bins))
+                {
+                    for ((re, im), z) in real.iter_mut().zip(imaginary).zip(fft.forward(row)?) {
+                        *re = z.re;
+                        *im = z.im;
+                    }
+                }
+                Ok::<(), Error>(())
+            })?;
+        (real, imaginary)
+    };
     Ok((
         restore_axis(&real, shape, axis, last, bins as i32, context)?,
         restore_axis(&imaginary, shape, axis, last, bins as i32, context)?,

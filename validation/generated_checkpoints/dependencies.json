@@ -113,6 +113,10 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-nn/Cargo.toml",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-nn/src/host_fft.rs",
       "all": true
     },
