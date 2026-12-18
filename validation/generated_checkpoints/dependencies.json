@@ -255,6 +255,10 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-gguf/src/format.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-backend-mlx/src/tensor.rs",
       "all": true
     },

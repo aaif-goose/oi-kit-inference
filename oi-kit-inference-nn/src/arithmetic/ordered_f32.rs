@@ -375,9 +375,8 @@ pub const fn attention_value_lanes(query_rows: u64) -> usize {
 
 /// Fused dot with a fixed lane count and a fixed pairwise merge.
 /// The caller selects whether the tail occupies its original lanes.
-// Keep mul_add under the caller's runtime-selected FMA target features.
-#[cfg_attr(target_arch = "x86_64", inline(always))]
-#[cfg_attr(not(target_arch = "x86_64"), inline)]
+// Preserve constant block sizes and the caller's selected FMA instructions.
+#[inline(always)]
 pub fn dot<const N: usize>(a: &[f32], b: &[f32], pad: bool) -> f32 {
     let mut lanes = [0.; N];
     let aligned = a.len() / N * N;
@@ -395,15 +394,20 @@ pub fn dot<const N: usize>(a: &[f32], b: &[f32], pad: bool) -> f32 {
 }
 
 /// Merges four, sixteen or thirty-two FP32 lanes.
-#[inline]
+#[inline(always)]
 pub fn reduce_dot_lanes(lanes: &mut [f32]) -> f32 {
-    for step in [16, 8, 4] {
-        if lanes.len() >= 2 * step {
-            for lane in 0..step {
-                lanes[lane] += lanes[lane + step];
+    // Fixed stages keep short dots in registers even in a large block loop.
+    #[inline(always)]
+    fn merge<const STEP: usize>(lanes: &mut [f32]) {
+        if lanes.len() >= 2 * STEP {
+            for lane in 0..STEP {
+                lanes[lane] += lanes[lane + STEP];
             }
         }
     }
+    merge::<16>(lanes);
+    merge::<8>(lanes);
+    merge::<4>(lanes);
     sum4(lanes[..4].try_into().expect("four dot product lanes"))
 }
 
