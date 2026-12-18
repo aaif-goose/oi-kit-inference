@@ -215,6 +215,28 @@ fn floating_operands(
     Ok((lhs.to_dtype(promoted)?, rhs.to_dtype(promoted)?))
 }
 
+fn linear_product(
+    input: &NativeTensor,
+    weight: &NativeTensor,
+    shape: (usize, usize),
+) -> candle_core::Result<NativeTensor> {
+    if input.dtype() == DType::F32
+        && weight.dtype() == DType::BF16
+        && input.device().same_device(weight.device())
+        && weight.is_contiguous()
+    {
+        if crate::float_cpu::applies(input) {
+            return crate::float_cpu::project_bf16_weights(&input.reshape(shape)?, weight);
+        }
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if crate::metal_f32::applies(input) {
+            return crate::metal_f32::project_bf16_weights(&input.reshape(shape)?, weight);
+        }
+    }
+    let (input, weight) = floating_operands(input, weight)?;
+    crate::matmul::project(&input.reshape(shape)?, &weight)
+}
+
 fn product_operands(
     lhs: &NativeTensor,
     rhs: &NativeTensor,
@@ -1313,19 +1335,7 @@ impl Tensor for CandleTensor {
                 candle_core::bail!("linear input feature count differs from weight");
             }
             let rows = input.value.elem_count() / input_width;
-            let result = if crate::float_cpu::applies(&input.value)
-                && weight.value.dtype() == DType::BF16
-                && weight.value.device().is_cpu()
-                && weight.value.is_contiguous()
-            {
-                crate::float_cpu::project_bf16_weights(
-                    &input.value.reshape((rows, input_width))?,
-                    &weight.value,
-                )?
-            } else {
-                let (input, native_weight) = floating_operands(&input.value, &weight.value)?;
-                crate::matmul::project(&input.reshape((rows, input_width))?, &native_weight)?
-            };
+            let result = linear_product(&input.value, &weight.value, (rows, input_width))?;
             *last = weight.value.dim(0)?;
             let result = match bias {
                 Some(bias) => {

@@ -158,7 +158,10 @@ Candle widens coefficients during contraction. It preserves the dense FP32
 lane count, reduction order and scalar tail. Four-lane prefill can batch up to
 16 tokens and uses at most 2 MiB of transposed input and 512 KiB of output
 scratch per projection. Wider inputs, short batches and scalar projection
-scopes use direct dot products.
+scopes use direct dot products. On Metal, groups of four or sixteen threads
+consume the same mixed operands directly and combine the FP32 partial sums
+in the dense reduction order. Four complete token rows can share each
+coefficient. Neither path retains a dense FP32 replica.
 
 ## Follow one operator from a loaded model to Metal
 

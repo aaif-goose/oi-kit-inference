@@ -189,6 +189,64 @@ kernel void f32_dot(
     output[size_t(row) * shape.columns + column] = result;
 }
 
+// One complete group of four or sixteen threads owns a dot. Preserve
+// the dense FP32 lane order, then append any remaining features in order.
+kernel void f32_bf16_projection(
+    device const float* input [[buffer(0)]],
+    device const bfloat* weight [[buffer(1)]],
+    device float* output [[buffer(2)]],
+    constant uint* shape [[buffer(3)]],
+    uint2 index [[thread_position_in_grid]])
+{
+    const uint width = shape[0], columns = shape[1], lanes = shape[2];
+    const uint column = index.x / lanes, lane = index.x % lanes;
+    input += size_t(index.y) * width;
+    weight += size_t(column) * width;
+    const uint end = width - width % lanes;
+    float sum = 0.f;
+    for (uint i = lane; i < end; i += lanes) {
+        sum = fma(input[i], float(weight[i]), sum);
+    }
+    if (lanes == 16) {
+        sum += simd_shuffle_xor(sum, 8);
+        sum += simd_shuffle_xor(sum, 4);
+    }
+    sum += simd_shuffle_xor(sum, 1);
+    sum += simd_shuffle_xor(sum, 2);
+    if (lane == 0) {
+        for (uint i = end; i < width; ++i) {
+            sum = fma(input[i], float(weight[i]), sum);
+        }
+        output[size_t(index.y) * columns + column] = sum;
+    }
+}
+
+// With four complete token rows, reuse each weight for all four.
+kernel void f32_bf16_projection_batched(
+    device const float* input [[buffer(0)]],
+    device const bfloat* weight [[buffer(1)]],
+    device float* output [[buffer(2)]],
+    constant uint* shape [[buffer(3)]],
+    uint2 index [[thread_position_in_grid]])
+{
+    const size_t width = shape[0], columns = shape[1];
+    const uint column = index.x / 4, lane = index.x % 4;
+    input += size_t(index.y) * width * 4;
+    weight += size_t(column) * width;
+    float4 sum = 0.f;
+    for (size_t i = lane; i < width; i += 4) {
+        const float4 v(input[i], input[i + width], input[i + 2 * width], input[i + 3 * width]);
+        sum = fma(v, float4(float(weight[i])), sum);
+    }
+    sum += simd_shuffle_xor(sum, 1);
+    sum += simd_shuffle_xor(sum, 2);
+    if (lane == 0) {
+        for (uint i = 0; i < 4; ++i) {
+            output[(size_t(index.y) * 4 + i) * columns + column] = sum[i];
+        }
+    }
+}
+
 kernel void gelu_half_table(device const float* input [[buffer(0)]],
                             device const float* table [[buffer(1)]],
                             device float* out [[buffer(2)]],
