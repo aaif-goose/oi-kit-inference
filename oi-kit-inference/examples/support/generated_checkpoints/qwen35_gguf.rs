@@ -137,7 +137,9 @@ pub(super) fn exercise(root: &Path, recipe: &str) -> Result<()> {
     );
     let parsed =
         hybrid::model_args_from_gguf_catalog(&names, &metadata.clone().into_iter().collect())?;
-    let mut plan = hybrid::gguf_plan(&parsed.text).map_err(anyhow::Error::msg)?;
+    // Construct the tail independently from the published tensor list below.
+    let mut plan =
+        hybrid::gguf_plan(&parsed.text.without_prediction()).map_err(anyhow::Error::msg)?;
     for group in std::mem::take(&mut plan.layout_groups) {
         let variant = group
             .variants
@@ -235,9 +237,7 @@ pub(super) fn exercise(root: &Path, recipe: &str) -> Result<()> {
     multimodal::compare_media(&target, "qwen3_5", true)?;
     if !profile.tail.is_empty() {
         ensure!(!profile.moe && profile.tail.len() == 1 && profile.layers.len() == 4);
-        let view = root.join("prediction-view");
-        prediction_view(&target, &view)?;
-        super::speculative::compare_embedded_view(&view, &target)?;
+        super::speculative::compare_embedded(&target, 1)?;
     }
     Ok(())
 }
@@ -308,111 +308,4 @@ fn write_projector(
     fixtures::write_schema_gguf_shards(path, None, &metadata, &plan, |tensor| {
         GgmlType::from_code(profile.tensors[&tensor.key])
     })
-}
-
-/// Native GGUF target admission leaves the published NextN block opaque.
-/// Bind the compact dense layout (three linear blocks, one full block, one
-/// prediction block) through the supported SafeTensors MTP reader. All five
-/// blocks come from the encoded file. No reference scores or publisher
-/// translations participate in constructing this view.
-fn prediction_view(source: &Path, view: &Path) -> Result<()> {
-    let checkpoint = oi_kit_inference_gguf::Checkpoint::open(source)?;
-    let mut reader = checkpoint.materializer();
-    let mut weights = Vec::new();
-    let mut add = |name: String, shape: Vec<usize>, values: &[f32]| {
-        weights.push(fixtures::SafeTensor {
-            name,
-            dtype: safetensors::Dtype::F32,
-            shape,
-            bytes: values.iter().flat_map(|x| x.to_le_bytes()).collect(),
-        });
-    };
-    for tensor in checkpoint.tensors() {
-        let d = tensor.descriptor();
-        let name = d.name.as_str();
-        let mut shape = d
-            .row_major_shape()
-            .into_iter()
-            .map(usize::try_from)
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut values = fixtures::decode_gguf_tensor(&mut reader, name)?;
-        let (prefix, field) = match name.strip_prefix("blk.") {
-            None => ("model.".to_owned(), name),
-            Some(s) => {
-                let (layer, field) = s.split_once('.').context("missing Qwen layer index")?;
-                let prefix = match layer {
-                    "0" | "1" | "2" | "3" => format!("model.layers.{layer}."),
-                    "4" if field.starts_with("nextn.") => "mtp.".to_owned(),
-                    "4" => "mtp.layers.0.".to_owned(),
-                    _ => anyhow::bail!("unexpected Qwen layer {layer}"),
-                };
-                (prefix, field)
-            }
-        };
-        // The dense target has equal SSM key/value head counts. There is
-        // no value-head shuffle, only the two row-wise concatenations.
-        let key = match field {
-            "token_embd.weight" => "embed_tokens.weight",
-            "output_norm.weight" | "nextn.shared_head_norm.weight" => "norm.weight",
-            "attn_norm.weight" => "input_layernorm.weight",
-            "post_attention_norm.weight" => "post_attention_layernorm.weight",
-            "attn_q.weight" => "self_attn.q_proj.weight",
-            "attn_k.weight" => "self_attn.k_proj.weight",
-            "attn_v.weight" => "self_attn.v_proj.weight",
-            "attn_q_norm.weight" => "self_attn.q_norm.weight",
-            "attn_k_norm.weight" => "self_attn.k_norm.weight",
-            "attn_output.weight" => "self_attn.o_proj.weight",
-            "ffn_gate.weight" => "mlp.gate_proj.weight",
-            "ffn_down.weight" => "mlp.down_proj.weight",
-            "ffn_up.weight" => "mlp.up_proj.weight",
-            "ssm_norm.weight" => "linear_attn.norm.weight",
-            "ssm_out.weight" => "linear_attn.out_proj.weight",
-            "ssm_dt.bias" => "linear_attn.dt_bias",
-            "ssm_a" => {
-                ensure!(values.iter().all(|v| *v < 0.0), "invalid decay");
-                values.iter_mut().for_each(|v| *v = (-*v).ln());
-                "linear_attn.A_log"
-            }
-            "ssm_conv1d.weight" => {
-                shape.insert(1, 1);
-                "linear_attn.conv1d.weight"
-            }
-            "attn_qkv_gate.weight" | "ssm_beta_alpha.weight" => {
-                let (first, second, n) = if field == "attn_qkv_gate.weight" {
-                    ("qkv", "z", 768)
-                } else {
-                    ("b", "a", 2)
-                };
-                let (lhs, rhs) = values.split_at(n * shape[1]);
-                for (component, rows, data) in [(first, n, lhs), (second, shape[0] - n, rhs)] {
-                    add(
-                        format!("{prefix}linear_attn.in_proj_{component}.weight"),
-                        vec![rows, shape[1]],
-                        data,
-                    );
-                }
-                continue;
-            }
-            "nextn.eh_proj.weight" => "fc.weight",
-            "nextn.enorm.weight" => "pre_fc_norm_embedding.weight",
-            "nextn.hnorm.weight" => "pre_fc_norm_hidden.weight",
-            _ => anyhow::bail!("unmapped Qwen prediction view tensor {name}"),
-        };
-        if field != "ssm_norm.weight" && field.ends_with("norm.weight") {
-            values.iter_mut().for_each(|v| *v -= 1.0);
-        }
-        add(prefix + key, shape, &values);
-    }
-    let config = serde_json::json!({
-        "model_type":"qwen3_5_text", "vocab_size":64, "hidden_size":256, "intermediate_size":256,
-        "num_hidden_layers":4, "num_attention_heads":4, "num_key_value_heads":2, "head_dim":64,
-        "rms_norm_eps":1e-6, "max_position_embeddings":128, "tie_word_embeddings":true,
-        "bos_token_id":1, "eos_token_id":2, "attn_output_gate":true,
-        "layer_types":["linear_attention","linear_attention","linear_attention","full_attention"],
-        "linear_conv_kernel_dim":4, "linear_key_head_dim":128, "linear_value_head_dim":128,
-        "linear_num_key_heads":2, "linear_num_value_heads":2, "mtp_num_hidden_layers":1,
-        "rope_parameters":{"rope_type":"default", "rope_theta":10000000.0,
-                            "partial_rotary_factor":0.25, "mrope_interleaved":true, "mrope_section":[6,5,5]}
-    });
-    fixtures::write_safetensors(view, &config, 1, false, &weights)
 }

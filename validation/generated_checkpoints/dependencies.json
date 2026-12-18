@@ -1238,6 +1238,7 @@
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/qwen35_gguf.rs",
       "tags": [
+        "attached-gguf-mtp",
         "qwen35-dense-gguf-media",
         "qwen35-moe-gguf-media"
       ]
@@ -1245,6 +1246,7 @@
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/qwen35_gguf_layouts.json",
       "tags": [
+        "attached-gguf-mtp",
         "qwen35-dense-gguf-media",
         "qwen35-moe-gguf-media"
       ]

@@ -387,10 +387,27 @@ pub(crate) fn source_declarations(
                     _ => None,
                 });
                 let checkpoint = vl.map_or_else(|| primary.prepared_checkpoint(validated.checkpoint()), |(backbone, _)| backbone);
-                let resolution = oi_kit_inference_checkpoint::validation::resolve_gguf_plan(checkpoint, primary.checkpoint()).map_err(|e| invalid(format!("{e:?}")))?;
-                let mapping = plan.gguf_media_projector().map_or(primary.tensor_mapping(), |p| p.primary_tensor_mapping());
-                let catalog = oi_kit_inference_checkpoint::gguf_store::GgufCatalog::from_resolved_checkpoint(checkpoint, &resolution, mapping).map_err(|e| invalid(e.to_string()))?;
-                let keys = catalog.keys().into_iter().collect::<BTreeSet<_>>();
+                // An attached predictor shares the primary file. Retain the selected
+                // target representations (including rank-local conversions) and
+                // restore only the prediction slots from the complete admission.
+                let attached = plan.prediction_extension().and_then(|extension| {
+                    extension.attached_gguf().map(|complete| (complete, extension.parameter_residencies()))
+                });
+                let schema = attached.map_or(primary, |(complete, _)| complete).checkpoint();
+                let resolution = oi_kit_inference_checkpoint::validation::resolve_gguf_plan(checkpoint, schema).map_err(|e| invalid(format!("{e:?}")))?;
+                let mut mapping = plan.gguf_media_projector().map_or(primary.tensor_mapping(), |p| p.primary_tensor_mapping()).to_vec();
+                if let Some((complete, owners)) = attached {
+                    mapping.extend(complete.tensor_mapping().iter().filter(|entry| owners.contains_key(&entry.layout.name)).cloned());
+                }
+                let catalog = oi_kit_inference_checkpoint::gguf_store::GgufCatalog::from_resolved_checkpoint(checkpoint, &resolution, &mapping).map_err(|e| invalid(e.to_string()))?;
+                let mut keys = catalog.keys().into_iter().collect::<BTreeSet<_>>();
+                if let Some((_, owners)) = attached {
+                    let mut prediction = BTreeSet::new();
+                    for name in owners.keys() {
+                        prediction.insert(keys.take(name).ok_or_else(|| invalid(format!("missing attached GGUF parameter {name}")))?);
+                    }
+                    declarations.roles.insert(ArtifactSourceRole::Prediction, BTreeMap::from([(PhysicalArtifactId::Primary, prediction)]));
+                }
                 if vl.is_some() {
                     declarations.roles.insert(ArtifactSourceRole::Component(crate::lfm3::vision::DECODER_ROLE), BTreeMap::from([(PhysicalArtifactId::Primary, keys.clone())]));
                 }
@@ -405,7 +422,7 @@ pub(crate) fn source_declarations(
                     }
                     _ => checkpoint.clone(),
                 };
-                declarations.artifacts.insert(PhysicalArtifactId::Primary, PhysicalArtifactPreparation::Gguf { checkpoint, mapping: mapping.to_vec(), resolution });
+                declarations.artifacts.insert(PhysicalArtifactId::Primary, PhysicalArtifactPreparation::Gguf { checkpoint, mapping, resolution });
                 match (plan.gguf_media_projector(), validated.companion(&ArtifactCompanionRole::MediaProjector)) {
                     (Some(projector), Some(companion)) => {
                         let checkpoint = vl.map_or_else(|| companion.checkpoint(), |(_, projector)| projector);

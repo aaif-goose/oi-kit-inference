@@ -217,6 +217,10 @@ def read_catalog(data: dict) -> dict:
             required.add("draft")
         if "cached-mtp" in tags:
             required.add("draft-cache")
+        if "attached-gguf-mtp" in tags:
+            if case["format"] != "gguf" or not {"embedded-prediction", "cached-mtp"} <= tags:
+                raise ValueError(f"{case_id} needs an attached GGUF predictor and its cached probes")
+            required.update({"target", "draft", "draft-cache"})
         if case["family"] == "deepseek_v4" and "draft" in inputs and "cached-mtp" not in tags:
             required.update({"confidence", "confidence-live"})
         if case["family"] == "deepseek_v4" and "text" in inputs:

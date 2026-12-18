@@ -70,7 +70,7 @@ pub(super) fn compare_standalone_mtp(path: &Path, draft: &Path) -> Result<()> {
         None,
         None,
         None,
-        Some((path, draft)),
+        Some(draft),
         None,
     )
 }
@@ -135,34 +135,7 @@ fn compare_with_prediction_source(
     drafting: DraftingPlan,
     source: Option<&Path>,
 ) -> Result<()> {
-    compare_execution(
-        path,
-        drafting,
-        source,
-        None,
-        None,
-        source.map(|draft| (path, draft)),
-        None,
-    )
-}
-
-/// Run the ordinary native MTP implementation on a decoded view while the
-/// publisher independently reads the original target and tail from GGUF.
-#[cfg(feature = "image")]
-pub(super) fn compare_embedded_view(view: &Path, original: &Path) -> Result<()> {
-    compare_execution(
-        view,
-        DraftingPlan::Embedded {
-            max_draft_tokens: 1,
-            lookahead: false,
-            adaptive_lookahead: false,
-        },
-        None,
-        None,
-        None,
-        Some((original, original)),
-        None,
-    )
+    compare_execution(path, drafting, source, None, None, source, None)
 }
 
 fn request<P>(
@@ -186,7 +159,7 @@ fn compare_execution(
     source: Option<&Path>,
     media: Option<&ChatPart>,
     probe: Option<&str>,
-    artifacts: Option<(&Path, &Path)>,
+    companion: Option<&Path>,
     mut proposal: Option<&mut super::deepseek_draft::Proposal>,
 ) -> Result<()> {
     let check_uninterrupted = probe.is_some();
@@ -206,13 +179,12 @@ fn compare_execution(
     if let Some(rank) = rank {
         target = target.with_topology(rank.topology());
     }
-    let (reference_target, companion) = artifacts.unwrap_or((path, path));
     let capacity = drafting
         .max_draft_tokens()
         .context("missing draft capacity")?;
     let assistant = match &drafting {
         DraftingPlan::External { model, .. } => Some(std::path::PathBuf::from(model)),
-        _ => Some(companion.to_owned()),
+        _ => Some(companion.unwrap_or(path).to_owned()),
     };
     let mut drafting = target.clone().with_drafting(drafting);
     if let Some(source) = source {
@@ -289,14 +261,7 @@ fn compare_execution(
             let continuation = [21, 12, 31, 4];
             let scores = super::prefill(&mut runtime, &prompt)?;
             let rows = super::cached_rows(&mut runtime, scores, &continuation)?;
-            super::publisher(
-                reference_target,
-                &family,
-                &prompt,
-                &continuation,
-                &rows,
-                target_input,
-            )
+            super::publisher(path, &family, &prompt, &continuation, &rows, target_input)
         });
     }
     let mut baseline = load(&target)?;
@@ -519,14 +484,14 @@ fn compare_execution(
             }
             match observation {
                 Some(observation) => super::reference::publisher_media(
-                    reference_target,
+                    path,
                     family,
                     label,
                     &rows,
                     request,
                     observation,
                 ),
-                None => super::publisher_request(reference_target, family, label, &rows, request),
+                None => super::publisher_request(path, family, label, &rows, request),
             }
         };
         super::check("publisher_fp32", draft_input, || observe(draft_input));

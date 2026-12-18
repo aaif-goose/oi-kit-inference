@@ -340,6 +340,13 @@ the same selection. For block-cutting shards, supply a prepared checkpoint
 cache with `with_prepared_checkpoint_cache` to slice the decoded columns.
 The CLI supplies a cache by default.
 
+Dense Qwen3.5 GGUF files with one declared NextN block include that block in
+the physical layer count. Admission checks its full-attention weights, fusion,
+input norms and readout norm. The target excludes the block from its decoder
+schedule. Embedded prediction binds it from the same file and reuses the
+target embedding and vocabulary head. Other Qwen hybrid GGUF tail
+layouts remain outside the executable predictor.
+
 ## Runtime-state residency
 
 `CacheResidencyPolicy::Device` keeps request state on the execution device and

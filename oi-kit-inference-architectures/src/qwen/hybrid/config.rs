@@ -770,10 +770,9 @@ pub fn model_args_from_config_value(
 }
 
 /// Strictly normalizes a Qwen3-Next or Qwen3.5 GGUF catalog without opening
-/// device tensors. GGUF counts next-token prediction blocks in `block_count`,
-/// but the admitted llama.cpp artifact contract exposes those blocks as
-/// opaque extras rather than the complete embedded-MTP module. The returned
-/// schedule therefore excludes them and leaves embedded MTP disabled.
+/// device tensors. The target schedule excludes all prediction blocks counted
+/// in `block_count`. A single dense Qwen3.5 NextN block has its own prediction
+/// declaration. Other tail layouts remain outside target execution.
 pub fn model_args_from_gguf_catalog(
     arrays: &impl GgufTensorCatalog,
     metadata: &HashMap<String, MetadataValue>,
@@ -808,6 +807,8 @@ pub(crate) fn gguf_config_and_prediction_blocks(
         )));
     }
     let num_hidden_layers = block_count - gguf_nextn_layers;
+    let mtp_num_hidden_layers =
+        i32::from(variant == HybridVariant::Qwen35Dense && gguf_nextn_layers == 1);
     let hidden_size = gguf_i32(metadata, &key("embedding_length"))?;
     let num_attention_heads = gguf_i32(metadata, &key("attention.head_count"))?;
     let num_key_value_heads = gguf_i32(metadata, &key("attention.head_count_kv"))?;
@@ -891,7 +892,7 @@ pub(crate) fn gguf_config_and_prediction_blocks(
         vocab_size,
         hidden_size,
         num_hidden_layers,
-        mtp_num_hidden_layers: 0,
+        mtp_num_hidden_layers,
         num_attention_heads,
         num_key_value_heads,
         head_dim,
@@ -947,7 +948,7 @@ pub(crate) fn gguf_config_and_prediction_blocks(
             video_token_id: None,
             vision: None,
         },
-        num_hidden_layers..block_count,
+        num_hidden_layers + mtp_num_hidden_layers..block_count,
     ))
 }
 

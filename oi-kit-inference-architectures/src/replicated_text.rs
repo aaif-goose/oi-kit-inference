@@ -4981,13 +4981,7 @@ fn prediction_extension_materialization_parameters(
                 .unwrap_or_else(|| draft.source_recipe(name)))
         });
     }
-    let complete = extension.safetensors_source().ok_or_else(|| {
-        ReplicatedTextRequirementsError::InvalidArtifact(
-            "prediction source is not SafeTensors".into(),
-        )
-    })?;
-    let recipe_source = safetensors_inspection_recipe_source(inspection, complete)?;
-    let config = match complete.model() {
+    let config = match extension.model() {
         SafetensorsModelConfig::MlaMoe(args) => EligibleConfig::MlaMoe(args),
         SafetensorsModelConfig::DeepSeekV4(args) => EligibleConfig::DeepSeekV4(args),
         SafetensorsModelConfig::Inkling(args) => EligibleConfig::Inkling(args),
@@ -5007,19 +5001,57 @@ fn prediction_extension_materialization_parameters(
             ));
         }
     };
-    let parameters = safetensors_parameters(
-        complete,
-        inspection.tensors(),
-        &config,
-        recipe_source.as_ref(),
-    )?;
+    let recipe_source;
+    let mut source_recipes = BTreeMap::new();
+    let parameters = if let Some(complete) = extension.attached_gguf() {
+        use crate::artifact_preparation::{
+            source_declarations, PhysicalArtifactId, PhysicalArtifactPreparation,
+        };
+        let sources = source_declarations(inspection)?;
+        let Some(
+            primary @ PhysicalArtifactPreparation::Gguf {
+                checkpoint,
+                mapping,
+                ..
+            },
+        ) = sources.artifacts().get(&PhysicalArtifactId::Primary)
+        else {
+            return Err(ReplicatedTextRequirementsError::InvalidArtifact(
+                "attached predictor has no GGUF primary".into(),
+            ));
+        };
+        // The attached declaration owns the decoder and predictor. Projector
+        // sources and their patch recipes belong to the separate media file.
+        let active = mapping.iter().map(|m| m.layout.name.clone()).collect();
+        recipe_source = artifact::physical_catalog(inspection, primary, active)?;
+        artifact::gguf_parameters(
+            &mut source_recipes,
+            mapping,
+            complete.checkpoint(),
+            checkpoint,
+            &config,
+            recipe_source.as_ref(),
+        )?
+    } else {
+        let complete = extension.safetensors_source().ok_or_else(|| {
+            ReplicatedTextRequirementsError::InvalidArtifact("prediction source is missing".into())
+        })?;
+        recipe_source = safetensors_inspection_recipe_source(inspection, complete)?;
+        safetensors_parameters(
+            complete,
+            inspection.tensors(),
+            &config,
+            recipe_source.as_ref(),
+        )?
+    };
     let extra_recipes = prediction_extension_recipes(extension, recipe_source.as_ref())?;
     let extra_targets = extra_recipes.keys().cloned().collect::<BTreeSet<_>>();
+    source_recipes.extend(extra_recipes);
     let (mut parameters, mut recipes, mut outputs) = finalize_materialization_parameters(
         &config,
         parameters,
         recipe_source.as_ref(),
-        extra_recipes,
+        source_recipes,
     )?;
     let missing_recipe_parameters = extra_targets
         .iter()

@@ -67,6 +67,19 @@ pub struct GgufMediaProjectorPlan {
 }
 
 impl GgufMediaProjectorPlan {
+    /// Keep the conditional target's decoder scopes and primary mappings in
+    /// sync when the predictor is admitted as a separate execution role.
+    pub(crate) fn project_prediction_target(&mut self, primary: &GgufArchitecturePlan) {
+        match &mut self.model {
+            GgufMediaProjectorConfig::Qwen35(args)
+            | GgufMediaProjectorConfig::Qwen35Pending(args) => {
+                args.text = args.text.without_prediction();
+                self.set_primary_tensor_mapping(primary.tensor_mapping().to_vec());
+            }
+            _ => unreachable!("only Qwen3.5 has an attached GGUF prediction block"),
+        }
+    }
+
     pub(crate) fn set_primary_tensor_mapping(
         &mut self,
         mapping: Vec<oi_kit_inference_gguf::TranslatedTensorLayout>,

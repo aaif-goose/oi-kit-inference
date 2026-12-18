@@ -27,7 +27,10 @@ pub(crate) fn prediction_descriptor(
         ArtifactArchitecturePlan::from_safetensors_architecture(source.clone())
     } else {
         ArtifactArchitecturePlan::from_gguf_architecture(
-            extension.gguf_source().expect("split GGUF source").clone(),
+            extension
+                .gguf_source()
+                .expect("GGUF prediction source")
+                .clone(),
         )
     };
     source.architecture_descriptor()

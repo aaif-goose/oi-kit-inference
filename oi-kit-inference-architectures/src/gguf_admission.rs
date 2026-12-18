@@ -276,8 +276,8 @@ fn canonical_tensor_mapping(
         GgufModelConfig::Qwen(args) => checkpoint.translated_outputs(|name| {
             crate::qwen::translate_gguf_weight_name(name, args.is_moe())
         }),
-        GgufModelConfig::QwenHybrid(_) => {
-            return crate::qwen::hybrid::gguf_tensor_mapping(checkpoint, plan);
+        GgufModelConfig::QwenHybrid(args) => {
+            return crate::qwen::hybrid::gguf_tensor_mapping(checkpoint, plan, &args.text);
         }
     };
     mapping.map_err(|error| error.to_string())
@@ -672,18 +672,18 @@ fn resolve_family(
             Ok((GgufModelConfig::Qwen(args), plan, None))
         }
         GgufArchitecture::Qwen35 | GgufArchitecture::Qwen35Moe | GgufArchitecture::Qwen3Next => {
-            let (parsed, prediction_blocks) =
+            let (parsed, opaque_blocks) =
                 crate::qwen::hybrid::gguf_config_and_prediction_blocks(checkpoint, &metadata)
                     .map_err(|error| error.to_string())?;
             let mut plan = crate::qwen::hybrid::gguf_plan(&parsed.text)?;
-            // Only the declared physical prediction tail is opaque to target execution.
+            // Admitted NextN blocks have required tensors in the primary schema.
             for tensor in checkpoint.tensors() {
                 let name = &tensor.descriptor().name;
                 let block = name
                     .strip_prefix("blk.")
                     .and_then(|s| s.split_once('.'))
                     .and_then(|(i, _)| i.parse().ok());
-                if block.is_some_and(|i| prediction_blocks.contains(&i)) {
+                if block.is_some_and(|i| opaque_blocks.contains(&i)) {
                     plan.catalog_policy
                         .explicitly_allowed_keys
                         .insert(name.clone());

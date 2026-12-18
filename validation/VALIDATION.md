@@ -339,12 +339,12 @@ and retains the original affine scales and offsets. The 50
 Qwen3.5 GGUF cases load all pinned ggml-org and Unsloth backbone variants
 with their BF16, F16, F32 or Q8_0 projectors. They preserve the published
 layer encoding mixtures, fused and split recurrent inputs, and any admitted
-prediction tail. Media generation runs on the encoded target. The GGUF
-loader retains Qwen3.5 prediction tails as opaque tensors. For these cases
-the native MTP probe uses an FP32 SafeTensors view decoded by the native
-GGUF reader. The publisher separately decodes the original GGUF target and
-tail. This covers the stored predictor and its equations. Direct execution
-of an attached Qwen3.5 GGUF tail remains outside that measurement.
+prediction tail. Media generation runs on the encoded target. The dense
+ggml-org BF16 and Q8_0 pairs exercise the attached NextN block directly
+through embedded prediction. Target and predictor share the GGUF, with
+separate preparation roles. The publisher independently decodes both from
+that file. Draft comparisons cover ordinary verification and a second run
+with forced commitments and bonus tokens to exercise the prediction cache.
 The two Qwen3 VL Q8_0 pairs exercise split temporal
 patch weights, three DeepStack mergers, and image and video generation. The MoE
 pair also uses its independent output head and F16 vision down projections.
