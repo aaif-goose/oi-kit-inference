@@ -61,7 +61,10 @@ REFERENCE_INPUTS = {
     "omni-video",
 }
 PUBLISHERS = {"official", "ggml-org", "unsloth", "mlx-community"}
-FULL_PREFILL_INPUTS = {"text", "pool-transition", "target", "target-accept"}
+FULL_PREFILL_INPUTS = {
+    "text", "pool-transition", "target", "target-accept", "voicechat",
+    "image", "video", "video-sampled", "audio", "audio-tail", "audio-prepared",
+}
 
 
 def git(*args: str) -> bytes:

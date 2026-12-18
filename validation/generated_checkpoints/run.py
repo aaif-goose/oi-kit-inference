@@ -160,10 +160,7 @@ def compact_batch(cases, executable, placement, directory, timeout, supervisor, 
     return results
 
 
-CAUSAL = {
-    "text", "pool-transition", "image", "video", "video-sampled", "audio", "audio-tail",
-    "audio-prepared", "voicechat", "target", "target-accept",
-}
+CAUSAL = FULL_PREFILL_INPUTS
 RNNT_STREAMS = {"speech-rnnt", "frontend-rnnt"}
 CAUSAL_STEPS = {role: 6 if role == "voicechat" else 4 for role in CAUSAL}
 ACTIVATIONS = {
@@ -186,7 +183,6 @@ ACTIVATIONS = {
 # causal prefill and decode sequence does. Draft lengths depend on EOS and
 # acceptance, and the categorical stream count comes from the artifact.
 FIXED_ROWS = {
-    **{role: 1 + CAUSAL_STEPS[role] for role in CAUSAL - FULL_PREFILL_INPUTS},
     **dict.fromkeys(RNNT_STREAMS, 9),
     **dict.fromkeys(("diffusion", "diffusion-image", "diffusion-video"), 8),
     "masked": 4,
@@ -439,20 +435,23 @@ def measurement(data: dict, row: dict, family: str) -> dict:
         raise ValueError(f"{role}: incomplete teacher-forced RNNT transcript")
     if role == "voicechat" and replay.get("continuation") != [21, 12, 31, 4, 32, 31]:
         raise ValueError("incomplete VoiceChat sparse embedding boundary")
-    if role in CAUSAL and (
-        not replay.get("prompt") or len(replay.get("continuation", [])) != CAUSAL_STEPS[role]
-    ):
-        raise ValueError(f"{role}: missing prefill or cached decode IDs")
-    if role in FULL_PREFILL_INPUTS:
-        count = {
+    if role in CAUSAL:
+        count = len(replay.get("prompt", []))
+        steps = CAUSAL_STEPS[role]
+        if not count or len(replay.get("continuation", [])) != steps:
+            raise ValueError(f"{role}: missing prefill or cached decode IDs")
+        expected = {
             "text": 129 if family == "deepseek_v4" else 5,
             "pool-transition": 9,
             "target": 13,
             "target-accept": 13,
-        }[role]
-        if len(replay["prompt"]) != count:
-            raise ValueError(f"{role}: expected {count} prompt IDs")
-        if replay.get("prefill_positions") != list(range(count)) or total != count + 4:
+            "voicechat": 5,
+        }.get(role)
+        # A processor determines the number of media slots. Require
+        # complete coverage of its actual prompt, including every slot.
+        if expected is not None and count != expected:
+            raise ValueError(f"{role}: expected {expected} prompt IDs")
+        if replay.get("prefill_positions") != list(range(count)) or total != count + steps:
             raise ValueError(f"{role}: missing prompt positions or cached scores")
     elif "prefill_positions" in replay:
         raise ValueError(f"{role}: unexpected prefill positions")

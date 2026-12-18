@@ -211,6 +211,7 @@ def backbone(publisher, config, store, request):
         request["continuation"],
         capture=True,
         require_cache_length=True,
+        capture_all_prefill="prefill_positions" in request,
     )
     if bound != expected:
         raise ValueError(f"unexecuted VoiceChat parameters {expected - bound}")

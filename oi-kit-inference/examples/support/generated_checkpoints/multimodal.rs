@@ -1803,15 +1803,22 @@ fn media_outputs(
                     observation.video_text(&video_text)?;
                 }
                 let continuation = [21, 12, 31, 4];
-                let scores = backend::logits(runtime.prefill(prompt)?.wait()?)
-                    .context("missing image prefill scores")?;
-                let rows = super::cached_rows(&mut runtime, scores, &continuation)?;
+                let scores = backend::logits(runtime.prefill(prompt.clone())?.wait()?)
+                    .context("missing media prefill scores")?;
+                let ordinary = super::cached_rows(&mut runtime, scores, &continuation)?;
+                let rows =
+                    super::prefill::with_prepared_rows(&mut runtime, prompt, ids.len(), ordinary)?;
                 super::reference::publisher_media(
                     path,
                     family,
                     input,
                     &rows,
-                    json!({"prompt": ids, "continuation": continuation, "companion": source}),
+                    json!({
+                        "prompt": ids,
+                        "prefill_positions": (0..ids.len()).collect::<Vec<_>>(),
+                        "continuation": continuation,
+                        "companion": source,
+                    }),
                     observation,
                 )
             });

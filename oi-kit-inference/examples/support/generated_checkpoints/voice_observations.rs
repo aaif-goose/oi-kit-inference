@@ -437,7 +437,26 @@ pub(super) fn full(
         // Row 32 is the first unpopulated large embedding row. Return
         // immediately to the last populated row on the retained cache.
         let continuation = BACKBONE_CONTINUATION;
-        let mut rows = Vec::new();
+        let vocab = parameters.args().vocab_size as usize;
+        // The ordinary layerwise path projects only the final position.
+        // Capture the earlier rows with fresh state on the same weights.
+        let mut rows = {
+            let tokens = NativeTensor::from_i32_slice(&prompt, &[1, prompt.len() as i32], ctx)?;
+            let mut observed = HybridState::device(model.state_layout().clone(), &[])?;
+            let scores = model
+                .execute(
+                    nemotron_h::EmbeddedInput::target(&tokens, None),
+                    &mut observed,
+                    &mut oi_kit_inference_runtime::NoopObserver,
+                )?
+                .to_f32_vec(ctx)?;
+            anyhow::ensure!(scores.len() == prompt.len() * vocab);
+            scores
+                .chunks_exact(vocab)
+                .take(prompt.len() - 1)
+                .map(<[f32]>::to_vec)
+                .collect::<Vec<_>>()
+        };
         for ids in
             std::iter::once(prompt.as_slice()).chain(continuation.iter().map(std::slice::from_ref))
         {
@@ -445,7 +464,6 @@ pub(super) fn full(
             let scores = model
                 .execute_final_text(nemotron_h::EmbeddedInput::target(&tokens, None), &mut state)?;
             let row = scores.to_f32_vec(ctx)?;
-            let vocab = parameters.args().vocab_size as usize;
             anyhow::ensure!(row.len() == vocab || row.len() == ids.len() * vocab);
             rows.push(row[row.len() - vocab..].to_vec());
         }
@@ -456,7 +474,11 @@ pub(super) fn full(
         probe.compare(
             "voicechat",
             &rows,
-            json!({"prompt":prompt,"continuation":continuation}),
+            json!({
+                "prompt": prompt,
+                "prefill_positions": (0..prompt.len()).collect::<Vec<_>>(),
+                "continuation": continuation,
+            }),
         )
     });
     Ok(())
