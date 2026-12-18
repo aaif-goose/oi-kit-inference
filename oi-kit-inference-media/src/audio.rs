@@ -388,13 +388,34 @@ pub fn extract_leading_slaney_log_mel(
     waveform: AudioWaveform<'_>,
     config: &LeadingSlaneyLogMelConfig,
 ) -> Result<LogMelFeatures, MediaError> {
+    leading_slaney_log_mel(waveform, config, None)
+}
+
+/// Floors the power of each Fourier bin before taking its square root.
+/// The separate energy floor still applies after the mel filters.
+pub fn extract_leading_slaney_log_mel_with_power_floor(
+    waveform: AudioWaveform<'_>,
+    config: &LeadingSlaneyLogMelConfig,
+    power_floor: f32,
+) -> Result<LogMelFeatures, MediaError> {
+    if !power_floor.is_finite() || power_floor <= 0.0 {
+        return Err(MediaError::invalid("invalid spectral power floor"));
+    }
+    leading_slaney_log_mel(waveform, config, Some(power_floor))
+}
+
+fn leading_slaney_log_mel(
+    waveform: AudioWaveform<'_>,
+    config: &LeadingSlaneyLogMelConfig,
+    power_floor: Option<f32>,
+) -> Result<LogMelFeatures, MediaError> {
     #[cfg(feature = "audio")]
     {
-        extract_leading_slaney_log_mel_enabled(waveform, config)
+        extract_leading_slaney_log_mel_enabled(waveform, config, power_floor)
     }
     #[cfg(not(feature = "audio"))]
     {
-        let _ = (waveform, config);
+        let _ = (waveform, config, power_floor);
         Err(MediaError::invalid(
             "Slaney log-mel extraction requires the `audio` feature",
         ))
@@ -405,6 +426,7 @@ pub fn extract_leading_slaney_log_mel(
 fn extract_leading_slaney_log_mel_enabled(
     waveform: AudioWaveform<'_>,
     config: &LeadingSlaneyLogMelConfig,
+    power_floor: Option<f32>,
 ) -> Result<LogMelFeatures, MediaError> {
     if waveform.sample_rate != config.sample_rate {
         return Err(MediaError::invalid(format!(
@@ -474,7 +496,10 @@ fn extract_leading_slaney_log_mel_enabled(
         );
         fft.process_with_scratch(&mut spectrum, &mut scratch);
         for (magnitude, bin) in magnitudes.iter_mut().zip(&spectrum) {
-            *magnitude = libm::hypotf(bin.re, bin.im);
+            *magnitude = match power_floor {
+                Some(floor) => (bin.re * bin.re + bin.im * bin.im).max(floor).sqrt(),
+                None => libm::hypotf(bin.re, bin.im),
+            };
         }
         for (mel, energy) in filters.energies(&magnitudes).enumerate() {
             values[frame * config.mel_bins + mel] = libm::log10f(energy.max(config.energy_floor));

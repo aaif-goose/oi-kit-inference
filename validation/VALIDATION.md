@@ -104,9 +104,28 @@ replay IDs before comparing results. The reference loads the generated shards an
 companions, including per-module scales and biases. It decodes packed weights
 from those bytes, reverses converter transforms, and checks parameter bindings
 against the publisher model. GGUF uses the [shared FP32 decoder](../oi-kit-inference-evaluation/scripts/gguf_fp32_reference.py)
-and independent decoding for additional formats. Prepared host pixels,
-spectral inputs, masks, positions and token IDs can be shared. Learned
-towers, projections, hidden states and caches are computed separately.
+and independent decoding for additional formats. Learned towers, projections,
+hidden states and caches are computed separately.
+
+Audio and LFM3 speech probes start from mono PCM. The native process keeps
+its prepared tensors private. The publisher runs its own feature extractor
+and feeds those results into its model. Acceptance requires both the
+processor tensors and the model outputs. Shapes, masks, waveform blocks
+and discrete Inkling IDs must match exactly. Continuous spectral features
+use the checkpoint relative L2 and cosine limits. The component report
+records the processor class, tensor shapes and metrics separately from
+vocabulary and activation rows.
+
+Gemma 4 and Inkling use 4,096 samples at 16 kHz. A second 4,097-sample
+`audio-tail` probe checks the final partially padded window. The Inkling
+tail clip attenuates the signal by a factor of 4,096 to exercise quiet bins.
+Inkling floors spectral power before taking the magnitude and floors mel
+energy again before the logarithm. Its reference uses the same non-MKL
+PyTorch spectral operators as LiquidCodec. Gemma 4 uses Google's additive mel
+floor and pads the waveform to a multiple of 128 samples for both GGUF
+and SafeTensors. Gemma 4 Unified packs waveform blocks directly. Muse
+Spark uses 3,841 samples at 24 kHz. LFM3 compares Liquid's published
+feature extractor, encoder and projector on the same 8,400 samples.
 
 Generated waveforms, window coefficients and DSpark confidence inputs use
 Rust `libm` trigonometry at the original FP32 phases. The ordinary host
@@ -234,7 +253,7 @@ speculation, residency, realtime and Ring checks have their own outcomes.
 A case fails on any unsuccessful check or incomplete run. The catalog
 inventory flag records family coverage only. The runner exits nonzero on
 numerical discrepancies as well as infrastructure failures. The TSV lists
-incomplete comparisons first, then changed decisions, changed selector
+incomplete comparisons first, then processor failures, changed decisions, changed selector
 support, other score differences and passing cases. Its `missing_inputs`
 column includes every required input lacking a valid measurement, including
 any rejected by report validation. Row indices are zero-based
@@ -243,10 +262,12 @@ including any missing observations. The `replay` field records the prompt
 and continuation IDs received by the publisher, plus draft positions,
 capacity and selector size when present. Its SHA-256 covers the request
 fields excluding artifact paths and null fields, encoded as compact JSON
-with sorted keys. It includes the prepared media or component inputs.
-The four-placement CI matrix separately checks that the publisher receives
-identical inputs. Each job hashes the sorted triples of case ID, input name
-and replay SHA-256. A missing or unequal digest fails the matrix. To compare
+with sorted keys. It includes the raw PCM, visual inputs or component inputs.
+The four-placement CI matrix separately checks the publisher replay and
+native model inputs. Each job hashes the sorted records of case ID, input
+name, replay SHA-256 and prepared tensor identities. Each measured processor
+tensor has a name, shape and SHA-256 over its native values in little-endian
+FP32 order. A missing or unequal digest fails the matrix. To compare
 local reports for the same selection, run
 `python3 validation/generated_checkpoints/report.py results.json --input-digest`
 on each and use the component TSVs to locate any difference. This check

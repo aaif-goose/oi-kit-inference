@@ -22,7 +22,15 @@ def input_digest(cases):
             digest = probe.get("execution", {}).get("replay", {}).get("sha256", "")
             if not probe["measured"] or not re.fullmatch(r"[a-f0-9]{64}", digest):
                 raise ValueError(f"{case['id']} {probe['input']}: missing or invalid input digest")
-            records.append((case["id"], probe["input"], digest))
+            if bool(probe.get("preprocessing")) != bool(probe["execution"].get("processor")):
+                raise ValueError(f"{case['id']} {probe['input']}: incomplete processor evidence")
+            prepared = []
+            for name, tensor in sorted(probe.get("preprocessing", {}).items()):
+                native = tensor.get("native_sha256", "")
+                if not re.fullmatch(r"[a-f0-9]{64}", native):
+                    raise ValueError(f"{case['id']} {probe['input']}: missing prepared {name} digest")
+                prepared.append((name, tensor["shape"], native))
+            records.append((case["id"], probe["input"], digest, prepared))
     encoded = json.dumps(sorted(records), separators=(",", ":")).encode()
     return hashlib.sha256(encoded).hexdigest()
 
@@ -45,6 +53,9 @@ def issues(case):
             if row["passed"]:
                 continue
             failures.append((impact(row), check["input"], index, row["metrics"]["relative_l2"]))
+        for name, tensor in check.get("preprocessing", {}).items():
+            if not tensor["passed"]:
+                failures.append(("processor", check["input"], name, tensor["metrics"]["relative_l2"]))
     return failures
 
 
@@ -52,7 +63,7 @@ def priority(case):
     if case["publisher"] != "numerical_failure":
         return case["publisher"]
     problems = {problem for problem, *_ in issues(case)}
-    return next(name for name in ("decision", "support", "scores") if name in problems)
+    return next(name for name in ("processor", "decision", "support", "scores") if name in problems)
 
 
 def inventory(cases):
@@ -71,6 +82,7 @@ def inventory(cases):
             "inputs",
             "missing_inputs",
             "failed_inputs",
+            "failed_processor_tensors",
             "failed_rows",
             "first_failed_row",
             "decision_rows",
@@ -84,6 +96,7 @@ def inventory(cases):
         "missing_reference",
         "reference_error",
         "native_error",
+        "processor",
         "decision",
         "support",
         "scores",
@@ -95,6 +108,7 @@ def inventory(cases):
 
     for case in sorted(cases, key=order):
         failures = issues(case)
+        rows = [failure for failure in failures if failure[0] != "processor"]
         writer.writerow(
             [
                 case["id"],
@@ -118,8 +132,9 @@ def inventory(cases):
                     )
                 ),
                 ",".join(sorted({name for _, name, *_ in failures})),
-                len(failures),
-                f"{failures[0][1]}[{failures[0][2]}]" if failures else "",
+                len(failures) - len(rows),
+                len(rows),
+                f"{rows[0][1]}[{rows[0][2]}]" if rows else "",
                 sum(reason == "decision" for reason, *_ in failures),
                 sum(
                     score.get("support_matches") is False
@@ -165,6 +180,8 @@ def components(cases):
             "transformers",
             "module_calls",
             "replay",
+            "processor",
+            "processor_tensors",
         ]
     )
     for case in cases:
@@ -174,10 +191,13 @@ def components(cases):
             observed = check.get("execution", {})
             scores = check.get("scores", [])
             failed = defaultdict(list)
+            for name, tensor in check.get("preprocessing", {}).items():
+                if not tensor["passed"]:
+                    failed["processor"].append((name, tensor))
             for i, score in enumerate(scores):
                 if not score["passed"]:
                     failed[impact(score)].append((i, score))
-            reason = next((key for key in ("decision", "support", "scores") if failed[key]), "")
+            reason = next((key for key in ("processor", "decision", "support", "scores") if failed[key]), "")
             index, example = failed[reason][0] if reason else ("", {})
             metrics = [s["metrics"] for s in scores]
             code = example.get("code_difference", {})
@@ -214,6 +234,8 @@ def components(cases):
                     observed.get("transformers", ""),
                     json.dumps(observed.get("modules", {}), sort_keys=True, separators=(",", ":")),
                     json.dumps(observed.get("replay", {}), sort_keys=True, separators=(",", ":")),
+                    observed.get("processor", ""),
+                    json.dumps(check.get("preprocessing", {}), sort_keys=True, separators=(",", ":")),
                 ]
             )
 
@@ -240,6 +262,10 @@ def summarize(data):
         if check["name"] == "publisher_fp32" and check["measured"]
     ]
     total_inputs = sum(len(case["reference_inputs"]) for case in cases)
+    prepared = [p for p in probes if p.get("preprocessing")]
+    if prepared:
+        failures = sum(not t["passed"] for p in prepared for t in p["preprocessing"].values())
+        print(f"Compared **{len(prepared)}** raw media inputs. **{failures}** processor tensors failed parity.\n")
     print(
         f"Measured **{len(probes)}/{total_inputs}** required inputs and "
         f"**{sum(check['rows'] for check in probes)}** output rows. "
@@ -267,15 +293,15 @@ def summarize(data):
         )
         counts = Counter(priority(case) for case in cases)
         print(
-            f"Changed decisions {counts['decision']} · Selector support {counts['support']} · "
+            f"Preprocessing {counts['processor']} · Changed decisions {counts['decision']} · Selector support {counts['support']} · "
             f"Scores only {counts['scores']}\n"
         )
-        print("| Family | Format | Parity | Decision | Selector support | Scores only | Incomplete |")
-        print("|---|---|---:|---:|---:|---:|---:|")
+        print("| Family | Format | Parity | Processor | Decision | Selector support | Scores only | Incomplete |")
+        print("|---|---|---:|---:|---:|---:|---:|---:|")
         for (family, storage), results in sorted(by_storage.items()):
-            compared = sum(results[k] for k in ("passed", "decision", "support", "scores"))
+            compared = sum(results[k] for k in ("passed", "processor", "decision", "support", "scores"))
             print(
-                f"| {family} | {storage} | {results['passed']} | {results['decision']} | "
+                f"| {family} | {storage} | {results['passed']} | {results['processor']} | {results['decision']} | "
                 f"{results['support']} | {results['scores']} | {sum(results.values()) - compared} |"
             )
         print()

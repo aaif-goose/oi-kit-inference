@@ -4,7 +4,7 @@
 use anyhow::{ensure, Context, Result};
 use oi_kit_inference_evaluation::{compare_checkpoint_logit_rows, ParityMetrics};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 #[derive(Debug)]
 enum Failure {
@@ -127,7 +127,81 @@ pub(super) fn publisher_request(
     family: &str,
     input: &str,
     observed: &[Vec<f32>],
+    request: Value,
+) -> Result<()> {
+    compare(
+        checkpoint,
+        family,
+        input,
+        observed,
+        request,
+        BTreeMap::new(),
+    )
+}
+
+/// Only the raw media is part of the replay. Keep the native processor's
+/// observations private, like the model scores.
+pub(super) fn publisher_media(
+    checkpoint: &Path,
+    family: &str,
+    input: &str,
+    observed: &[Vec<f32>],
+    request: Value,
+    prepared: Value,
+) -> Result<()> {
+    let tensors: BTreeMap<String, ProcessorTensor> = serde_json::from_value(prepared)?;
+    ensure!(
+        request["raw_media"].is_object()
+            && !tensors.is_empty()
+            && tensors.values().all(ProcessorTensor::valid),
+        "invalid native processor observations"
+    );
+    compare(checkpoint, family, input, observed, request, tensors)
+}
+
+#[derive(serde::Deserialize)]
+struct ProcessorTensor {
+    shape: Vec<usize>,
+    values: Vec<f32>,
+}
+
+impl ProcessorTensor {
+    // Keep cross-placement input identity separate from numerical parity.
+    // Only the digest of the native model input leaves this process.
+    fn digest(&self) -> String {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write;
+        let mut digest = Sha256::new();
+        for value in &self.values {
+            digest.update(value.to_le_bytes());
+        }
+        let mut hex = String::with_capacity(64);
+        for byte in digest.finalize() {
+            write!(hex, "{byte:02x}").expect("write to string");
+        }
+        hex
+    }
+
+    fn valid(&self) -> bool {
+        !self.shape.is_empty()
+            && !self.values.is_empty()
+            && self
+                .shape
+                .iter()
+                .copied()
+                .try_fold(1usize, usize::checked_mul)
+                == Some(self.values.len())
+            && self.values.iter().all(|v| v.is_finite())
+    }
+}
+
+fn compare(
+    checkpoint: &Path,
+    family: &str,
+    input: &str,
+    observed: &[Vec<f32>],
     mut request: Value,
+    prepared: BTreeMap<String, ProcessorTensor>,
 ) -> Result<()> {
     ensure!(
         !observed.is_empty() && observed.iter().all(|row| valid_row(row, &request)),
@@ -140,13 +214,31 @@ pub(super) fn publisher_request(
         return Err(anyhow::anyhow!("publisher script {}", PUBLISHER).context(Failure::Missing));
     }
     println!("PUBLISHER_FP32_START {input}");
-    let (expected, execution) = reference_rows(&request, observed).map_err(|error| {
+    let ReferenceRows {
+        rows: expected,
+        execution,
+        preprocessing,
+    } = reference_rows(&request, observed, &prepared).map_err(|error| {
         if error.is::<Failure>() {
             error
         } else {
             error.context(Failure::Reference)
         }
     })?;
+    let mut processor_scores = BTreeMap::new();
+    for (name, tensor) in preprocessing {
+        let native = &prepared[&name];
+        let exact = !matches!(name.as_str(), "features" | "pixels")
+            || execution.processor.as_deref() == Some("Gemma4UnifiedAudioFeatureExtractor");
+        let mut score = compare_tensor(input, &native.values, tensor.values, exact)?;
+        score["shape"] = json!(native.shape);
+        score["native_sha256"] = json!(native.digest());
+        if score["passed"] != true {
+            eprintln!("publisher {input} processor {name}: {score}");
+        }
+        processor_scores.insert(name, score);
+    }
+    let processor_failed = processor_scores.values().any(|s| s["passed"] != true);
     let mut scores = Vec::new();
     let mut failures = 0;
     for (index, (actual, reference)) in observed.iter().zip(expected).enumerate() {
@@ -211,14 +303,15 @@ pub(super) fn publisher_request(
         "PUBLISHER_FP32_MEASURED {}",
         json!({
             "input": input, "rows": observed.len(), "failed_rows": failures,
-            "scores": scores, "execution": execution
+            "scores": scores, "execution": execution, "preprocessing": processor_scores
         })
     );
-    if failures > 0 {
-        return Err(
-            anyhow::anyhow!("{failures} of {} rows failed", observed.len())
-                .context(Failure::Numerical),
-        );
+    if failures > 0 || processor_failed {
+        return Err(anyhow::anyhow!(
+            "{failures} of {} rows failed, processor failure {processor_failed}",
+            observed.len()
+        )
+        .context(Failure::Numerical));
     }
     Ok(())
 }
@@ -312,6 +405,8 @@ struct PublisherExecution {
     transformers: String,
     modules: std::collections::BTreeMap<String, usize>,
     replay: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    processor: Option<String>,
     // Each score record already includes its publisher choice.
     #[serde(skip_serializing)]
     greedy_ids: Vec<usize>,
@@ -322,13 +417,21 @@ struct PublisherOutput {
     input: String,
     request_sha256: [u8; 32],
     execution: PublisherExecution,
+    preprocessing: BTreeMap<String, ProcessorTensor>,
     rows: Vec<Vec<Option<f32>>>,
+}
+
+struct ReferenceRows {
+    rows: Vec<Vec<f32>>,
+    execution: PublisherExecution,
+    preprocessing: BTreeMap<String, ProcessorTensor>,
 }
 
 fn reference_rows(
     request: &Value,
     observed: &[Vec<f32>],
-) -> Result<(Vec<Vec<f32>>, PublisherExecution)> {
+    prepared: &BTreeMap<String, ProcessorTensor>,
+) -> Result<ReferenceRows> {
     let output = tempfile::tempdir()?;
     let input = output.path().join("request.json");
     let result = output.path().join("rows.json");
@@ -355,8 +458,26 @@ fn reference_rows(
         input,
         request_sha256,
         execution,
+        preprocessing,
         rows,
     } = serde_json::from_slice(&std::fs::read(result)?)?;
+    ensure!(
+        preprocessing.keys().eq(prepared.keys())
+            && execution
+                .processor
+                .as_deref()
+                .is_some_and(|s| !s.is_empty())
+                != prepared.is_empty(),
+        "missing or unexpected publisher processor tensors for {input}"
+    );
+    for (name, tensor) in &preprocessing {
+        ensure!(
+            tensor.valid() && tensor.shape == prepared[name].shape,
+            "invalid {input} {name} geometry, publisher {:?}, native {:?}",
+            tensor.shape,
+            prepared[name].shape
+        );
+    }
     ensure!(
         request_sha256 == sent
             && request["input"] == input
@@ -426,7 +547,11 @@ fn reference_rows(
             "publisher returned only constant score vectors"
         );
     }
-    Ok((rows, execution))
+    Ok(ReferenceRows {
+        rows,
+        execution,
+        preprocessing,
+    })
 }
 
 /// Use FP32 for floating component parameters and preserve a quantized

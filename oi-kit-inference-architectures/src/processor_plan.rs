@@ -1850,7 +1850,6 @@ pub struct Gemma4ProcessorPlan {
     image_framing: Option<MediaFraming>,
     audio_framing: Option<MediaFraming>,
     has_audio: bool,
-    unpadded_audio: bool,
     waveform_width: Option<usize>,
 }
 
@@ -1932,7 +1931,6 @@ impl Gemma4ProcessorPlan {
             })
             .transpose()?;
         let plan = Self {
-            unpadded_audio: false,
             waveform_width,
             image: image_policy,
             video: video_policy,
@@ -2007,7 +2005,6 @@ impl Gemma4ProcessorPlan {
         let video_num_frames = optional_metadata_usize(projector, "clip.vision.video.frame_count")?
             .unwrap_or(default_gemma_video_frames());
         let plan = Self {
-            unpadded_audio: crate::gemma4::projector::published_audio(projector),
             waveform_width,
             image: has_vision.then_some(Gemma4VisualPolicy {
                 patch_size,
@@ -2144,13 +2141,11 @@ impl Gemma4ProcessorPlan {
             min_frequency: 0.0,
             max_frequency: 8_000.0,
             mel_floor: 1e-3,
-            arithmetic: if self.unpadded_audio {
-                oi_kit_inference_media::audio::LogMelArithmetic::ClampedFloor
-            } else {
-                oi_kit_inference_media::audio::LogMelArithmetic::AdditiveFloor
-            },
+            // Both the original and converted towers consume Google's
+            // semicausal features, including the final masked frame.
+            arithmetic: oi_kit_inference_media::audio::LogMelArithmetic::AdditiveFloor,
             max_samples: 480_000,
-            pad_to_multiple: if self.unpadded_audio { 1 } else { 128 },
+            pad_to_multiple: 128,
         })
     }
 
@@ -2625,6 +2620,11 @@ pub struct InklingAudioPlan {
     pub dmel_max: f32,
     /// Energy floor before base-ten logarithm.
     pub energy_floor: f32,
+}
+
+impl InklingAudioPlan {
+    /// Minimum power per Fourier bin, before magnitude and mel filtering.
+    pub const POWER_FLOOR: f32 = 1e-10;
 }
 
 /// Backend-neutral analysis-window function.

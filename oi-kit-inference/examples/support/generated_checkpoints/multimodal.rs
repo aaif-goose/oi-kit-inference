@@ -1696,6 +1696,25 @@ fn media_outputs(
         let samples = (0..samples).map(super::audio_sample).collect();
         media.push(ChatPart::Audio(Audio::new(samples, rate)?));
     }
+    let ordinary = media.len();
+    #[cfg(feature = "audio")]
+    if probe
+        && include_audio
+        && matches!(family, "inkling" | "gemma4")
+        && crate::selected_ring_rank().is_none()
+    {
+        // Cross a 128-sample padding boundary. Inkling also exercises
+        // dMel quantization in the low-power part of the spectrum.
+        let gain = if family == "inkling" {
+            1.0 / 4096.0
+        } else {
+            1.0
+        };
+        let samples = (0..4097).map(|i| super::audio_sample(i) * gain).collect();
+        media.push(ChatPart::Audio(oi_kit_inference_core::Audio::new(
+            samples, 16_000,
+        )?));
+    }
     let mut previous_media = None;
     let mut outputs = Vec::with_capacity(media.len());
     for (index, part) in media.into_iter().enumerate() {
@@ -1713,9 +1732,15 @@ fn media_outputs(
                     ("video", Media::Video(video.clone()), companions.vision())
                 }
                 #[cfg(feature = "audio")]
-                ChatPart::Audio(audio) => {
-                    ("audio", Media::Audio(audio.clone()), companions.audio())
-                }
+                ChatPart::Audio(audio) => (
+                    if index == ordinary {
+                        "audio-tail"
+                    } else {
+                        "audio"
+                    },
+                    Media::Audio(audio.clone()),
+                    companions.audio(),
+                ),
                 _ => anyhow::bail!("expected a media input"),
             };
             super::check("publisher_fp32", input, || {
@@ -1750,6 +1775,46 @@ fn media_outputs(
                 let scores = backend::logits(runtime.prefill(prompt)?.wait()?)
                     .context("missing image prefill scores")?;
                 let rows = super::cached_rows(&mut runtime, scores, &continuation)?;
+                #[cfg(feature = "audio")]
+                if let ChatPart::Audio(audio) = &part {
+                    use serde_json::json;
+                    ensure!(
+                        parts.as_array().is_some_and(|p| p.len() == 1),
+                        "expected one audio payload"
+                    );
+                    let value = &parts[0]["value"];
+                    let prepared = if family == "muse_spark" {
+                        let samples = parts[0]["extents"][0]["audio_valid_samples"]
+                            .as_u64()
+                            .context("missing valid waveform length")?;
+                        let width = value["shape"][1]
+                            .as_u64()
+                            .context("missing padded waveform length")?;
+                        ensure!(samples <= width, "invalid waveform extent");
+                        let mask = (0..width)
+                            .map(|i| u8::from(i < samples))
+                            .collect::<Vec<_>>();
+                        json!({"waveform": value, "mask": {"shape": [1, width], "values": mask}})
+                    } else {
+                        let key = if family == "inkling" {
+                            "codes"
+                        } else {
+                            "features"
+                        };
+                        json!({(key): value, "mask": parts[0]["metadata"]["AudioMask"]})
+                    };
+                    return super::reference::publisher_media(
+                        path,
+                        family,
+                        input,
+                        &rows,
+                        json!({
+                            "prompt": ids, "continuation": continuation, "companion": source,
+                            "raw_media": {"samples":audio.samples(), "sampling_rate":audio.sample_rate()}
+                        }),
+                        prepared,
+                    );
+                }
                 super::publisher_request(
                     path,
                     family,
@@ -1760,6 +1825,9 @@ fn media_outputs(
                     }),
                 )
             });
+        }
+        if index == ordinary {
+            continue;
         }
         let mut run = || -> Result<()> {
             let input = || ChatInputRequest {

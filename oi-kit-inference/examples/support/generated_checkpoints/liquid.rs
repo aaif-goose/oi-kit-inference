@@ -3,7 +3,7 @@
 
 use super::super::{
     backend::{self, Cache, Context, NativeTensor, Neural},
-    reference::{bind_parameters, check, component_parameter, publisher_request},
+    reference::{bind_parameters, check, component_parameter, publisher_media, publisher_request},
 };
 use anyhow::{ensure, Result};
 use oi_kit_inference_architectures::lfm3::audio::{
@@ -56,12 +56,13 @@ pub(super) fn speech(path: &Path, model: &PreparedAudio) {
         let mut state = HybridState::<Cache>::device(model.encoder.state_layout().clone(), &[])?;
         let hidden = encoder.forward(&input, &mut state, ctx)?;
         let projected = projector.forward(&hidden, ctx)?;
-        publisher_request(
+        publisher_media(
             path,
             "lfm3_audio",
             "speech",
             &[hidden.to_f32_vec(ctx)?, projected.to_f32_vec(ctx)?],
-            json!({"measurement":"tensor", "features":features.values}),
+            json!({"measurement":"tensor", "raw_media":{"samples":pcm,"sampling_rate":16000}}),
+            json!({"features":{"shape":[1,features.frames,features.mel_bins],"values":features.values}}),
         )
     });
     let codes = (0..12).map(|i| (i * 13 + 5) % 31).collect::<Vec<i32>>();

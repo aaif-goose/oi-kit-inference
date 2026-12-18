@@ -4,7 +4,8 @@ set -euo pipefail
 : "${VIRTUAL_ENV:?Activate a Python virtual environment first}"
 cd "$(dirname "$0")"
 if [[ $(uname -s) == Linux ]]; then
-    python -m pip install --index-url https://download.pytorch.org/whl/cpu "$(grep '^torch==' requirements.txt)"
+    python -m pip install --index-url https://download.pytorch.org/whl/cpu \
+        "$(grep '^torch==' requirements.txt)" "$(grep '^torchvision==' requirements.txt)"
 fi
 python -m pip install -r requirements.txt
 python -m pip install --no-deps --upgrade --target "$VIRTUAL_ENV/nanbeige" \

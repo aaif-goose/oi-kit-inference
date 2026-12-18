@@ -1,9 +1,9 @@
-"""Select the non-MKL PyTorch FP32 spectral operators for LiquidCodec analysis.
+"""Select the non-MKL PyTorch FP32 spectral operators for discrete audio codes.
 
 The x86 Linux CPU wheel uses MKL for real FFTs. Quiet-bin phase normalization
-is sensitive to FFT summation order. Use the same PocketFFT revision and
+and log-mel binning are sensitive to FFT summation order. Use the same PocketFFT revision and
 SLEEF cosine as the non-MKL CPU build. PyTorch still constructs the periodic
-window and performs STFT framing. The publisher runs its complete encoder.
+window and performs STFT framing. The publisher computes the codes.
 """
 
 from contextlib import contextmanager
@@ -25,7 +25,7 @@ def operators():
     caps = torch.cpu.get_capabilities()
     if not (caps.get("avx2") and caps.get("fma3")):
         raise RuntimeError("Linux x86-64 spectral reference requires AVX2 and FMA")
-    # Compile only for a codec analysis request. Use the verified bytes,
+    # Compile only for an audio analysis request. Use the verified bytes,
     # never a cached or prebuilt local library.
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)

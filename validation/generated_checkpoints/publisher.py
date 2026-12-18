@@ -1000,6 +1000,8 @@ def load_media(path, family, prompt, modality, media, companion=None):
 def reference(request):
     path = Path(request["checkpoint"])
     family, modality = request["family"], request["input"]
+    if modality == "audio-tail":
+        modality = "audio"
     prompt, continuation = request.get("prompt", []), request.get("continuation", [])
     companion, media = request.get("companion"), request.get("media")
     kwargs = {}
@@ -1174,6 +1176,14 @@ def checked_reference(request):
     ):
         raise ValueError("publisher requires FP32 inference with autocast disabled")
     replay = replay_inputs(request)
+    processor = None
+    if "raw_media" in request:
+        from processors import Media
+
+        if "media" in request:
+            raise ValueError("ambiguous raw and prepared media")
+        processor = Media(request["raw_media"])
+        request = {**request, "media": processor}
     bindings.reset()
     executed = Counter()
 
@@ -1210,6 +1220,8 @@ def checked_reference(request):
         rows = reference(request)
     if not executed:
         raise ValueError("publisher did not execute a model")
+    if processor is not None and not processor.tensors:
+        raise ValueError("publisher did not process the raw input")
     # Select independently in PyTorch. Sparse selector slots use JSON null
     # for negative infinity. Never substitute a zero score for a masked ID.
     greedy_ids = []
@@ -1220,7 +1232,9 @@ def checked_reference(request):
             greedy_ids.append(torch.tensor(row, dtype=torch.float32).argmax().item())
     return {
         "input": request["input"],
+        "preprocessing": processor.tensors if processor else {},
         "execution": {
+            "processor": processor.implementation if processor else None,
             "greedy_ids": greedy_ids,
             "torch": version("torch"),
             "transformers": version("transformers"),
