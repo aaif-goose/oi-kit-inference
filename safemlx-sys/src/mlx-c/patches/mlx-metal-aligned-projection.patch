@@ -1,0 +1,19 @@
+diff --git a/mlx/backend/metal/matmul.cpp b/mlx/backend/metal/matmul.cpp
+--- a/mlx/backend/metal/matmul.cpp
++++ b/mlx/backend/metal/matmul.cpp
+@@ -410,6 +410,15 @@ void steel_matmul_regular_axpby(
+   char devc = d.get_architecture().back();
+   GEMM_TPARAM_MACRO(devc)
+ 
++  // Steel accumulates a partial K tile before the complete tiles. For FP32
++  // projections with a 16-feature tail, use the aligned 64x64x16 kernel so
++  // both dense and mixed-storage products traverse features in order.
++  if (!transpose_a && transpose_b && out.dtype() == float32 &&
++      bk == 32 && K > bk && K % bk == 16) {
++    bn = 64;
++    bk = 16;
++  }
++
+   // Prepare kernel name
+   std::ostringstream kname;
+ 

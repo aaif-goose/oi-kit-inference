@@ -158,6 +158,7 @@ else()
       mlx-cache-limit-query.patch
       mlx-metal-kernel-selection-trace.patch
       mlx-metal-mixed-storage-gemm.patch
+      mlx-metal-aligned-projection.patch
       mlx-timing-summary.patch
       mlx-prefix-append-exports.patch
       mlx-device-storage-placement.patch
