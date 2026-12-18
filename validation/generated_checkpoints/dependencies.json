@@ -9,6 +9,10 @@
       "all": true
     },
     {
+      "path": "validation/generated_checkpoints/publisher_weights.py",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-evaluation/fixtures/voicechat/sources.json",
       "all": true
     },

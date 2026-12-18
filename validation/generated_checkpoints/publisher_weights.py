@@ -58,9 +58,14 @@ def converted(cls, cfg, state):
         dtype=torch.float32,
         attn_implementation="eager",
         experts_implementation="eager",
+        # A local state dict still opts into Hub kernel replacement by
+        # default. Keep the publisher's ordinary PyTorch modules.
+        use_kernels=False,
         local_files_only=True,
         output_loading_info=True,
     )
+    if model.use_kernels:
+        raise ValueError("publisher conversion enabled external kernels")
     if any(info.values()):
         raise ValueError(f"publisher conversion incomplete: {info}")
     for name, value in model.named_parameters():
