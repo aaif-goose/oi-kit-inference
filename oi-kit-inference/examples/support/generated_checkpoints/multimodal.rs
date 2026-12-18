@@ -1770,59 +1770,18 @@ fn media_outputs(
                 )
                 .map_err(|error| anyhow::anyhow!("{error:?}"))?;
                 let ids = super::TextDriver::prepared_input_token_ids(&runtime, &prompt)?;
-                let parts = prepared_features(&runtime, &prompt)?;
+                let observation = observe_media(&runtime, &prompt, &part, family)?;
                 let continuation = [21, 12, 31, 4];
                 let scores = backend::logits(runtime.prefill(prompt)?.wait()?)
                     .context("missing image prefill scores")?;
                 let rows = super::cached_rows(&mut runtime, scores, &continuation)?;
-                #[cfg(feature = "audio")]
-                if let ChatPart::Audio(audio) = &part {
-                    use serde_json::json;
-                    ensure!(
-                        parts.as_array().is_some_and(|p| p.len() == 1),
-                        "expected one audio payload"
-                    );
-                    let value = &parts[0]["value"];
-                    let prepared = if family == "muse_spark" {
-                        let samples = parts[0]["extents"][0]["audio_valid_samples"]
-                            .as_u64()
-                            .context("missing valid waveform length")?;
-                        let width = value["shape"][1]
-                            .as_u64()
-                            .context("missing padded waveform length")?;
-                        ensure!(samples <= width, "invalid waveform extent");
-                        let mask = (0..width)
-                            .map(|i| u8::from(i < samples))
-                            .collect::<Vec<_>>();
-                        json!({"waveform": value, "mask": {"shape": [1, width], "values": mask}})
-                    } else {
-                        let key = if family == "inkling" {
-                            "codes"
-                        } else {
-                            "features"
-                        };
-                        json!({(key): value, "mask": parts[0]["metadata"]["AudioMask"]})
-                    };
-                    return super::reference::publisher_media(
-                        path,
-                        family,
-                        input,
-                        &rows,
-                        json!({
-                            "prompt": ids, "continuation": continuation, "companion": source,
-                            "raw_media": {"samples":audio.samples(), "sampling_rate":audio.sample_rate()}
-                        }),
-                        prepared,
-                    );
-                }
-                super::publisher_request(
+                super::reference::publisher_media(
                     path,
                     family,
                     input,
                     &rows,
-                    serde_json::json!({
-                        "prompt": ids, "continuation": continuation, "media": parts, "companion": source
-                    }),
+                    json!({"prompt": ids, "continuation": continuation, "companion": source}),
+                    observation,
                 )
             });
         }
@@ -2198,50 +2157,129 @@ fn media_outputs(
     Ok(outputs)
 }
 
-/// Export processor inputs at the neural-model boundary. The publisher runs
-/// the encoder and projector itself, including all learned preprocessing.
-pub(super) fn prepared_features(
+/// Replay only the original pixels and sampling request. The publisher
+/// independently selects frames and constructs its model inputs.
+pub(super) fn raw_vision(part: &ChatPart) -> Result<serde_json::Value> {
+    let (frames, sampling) = match part {
+        ChatPart::Image(image) => (std::slice::from_ref(image), None),
+        ChatPart::Video(video) => {
+            let VideoSampling::FrameCount(count) = video.sampling() else {
+                anyhow::bail!("expected an explicit video frame count")
+            };
+            (
+                video.frames(),
+                Some(json!({
+                    "count": count,
+                    "fps": video.source_fps().context("missing video frame rate")?,
+                })),
+            )
+        }
+        _ => anyhow::bail!("expected an RGB image or video"),
+    };
+    let first = frames.first().context("empty video")?;
+    Ok(json!({
+        "height":first.height(), "width":first.width(), "sampling":sampling,
+        "frames":frames.iter().map(RgbImage::pixels).collect::<Vec<_>>(),
+    }))
+}
+
+/// Read the native model inputs before prefill. Keep observations on this
+/// side of the process boundary, including the actual unpadded extents.
+pub(super) fn observe_media(
     runtime: &backend::Runtime,
     prompt: &super::PreparedTextPrompt<backend::DeviceTensor>,
-) -> Result<serde_json::Value> {
-    use oi_kit_inference_core::PreparedInputPayload;
+    source: &ChatPart,
+    family: &str,
+) -> Result<super::reference::MediaObservation> {
+    use oi_kit_inference_core::{InputExtent, InputMetadataKey, PreparedInputPayload};
     use oi_kit_inference_nn::{Tensor, TensorElementType};
-    use serde_json::json;
 
     fn export(
         runtime: &backend::Runtime,
         x: &(impl Clone + Into<backend::NativeTensor>),
-    ) -> Result<serde_json::Value> {
+    ) -> Result<(Vec<usize>, Vec<f32>)> {
         let tensor: backend::NativeTensor = x.clone().into();
-        let shape = tensor.shape().to_vec();
-        if tensor.element_type() == Some(TensorElementType::I32) {
-            let values = tensor.to_i32_vec(backend::context(runtime))?;
-            return Ok(json!({"shape": shape, "values": values}));
-        }
-        let values = backend::scores(runtime, tensor)?;
-        ensure!(
-            values.iter().all(|v| v.is_finite()),
-            "nonfinite processor input"
-        );
-        Ok(json!({"shape": shape, "values": values}))
+        let shape = tensor
+            .shape()
+            .iter()
+            .map(|&n| usize::try_from(n))
+            .collect::<Result<Vec<_>, _>>()?;
+        let values = if tensor.element_type() == Some(TensorElementType::I32) {
+            tensor
+                .to_i32_vec(backend::context(runtime))?
+                .into_iter()
+                .map(|v| v as f32)
+                .collect()
+        } else {
+            backend::scores(runtime, tensor)?
+        };
+        Ok((shape, values))
     }
+    let (raw, payload) = match source {
+        #[cfg(feature = "audio")]
+        ChatPart::Audio(audio) => (
+            json!({"samples": audio.samples(), "sampling_rate": audio.sample_rate()}),
+            match family {
+                "inkling" => "codes",
+                "muse_spark" => "waveform",
+                _ => "features",
+            },
+        ),
+        _ => (raw_vision(source)?, "pixels"),
+    };
+    let mut observation = super::reference::MediaObservation::new(raw);
     prompt.with_borrowed(|view| {
-        let mut features = Vec::new();
         for part in view.parts {
-            let value = match part.payload() {
+            let (shape, values) = match part.payload() {
                 PreparedInputPayload::TokenIds(_) => continue,
                 PreparedInputPayload::Embeddings(_) => {
                     anyhow::bail!("publisher requires unprojected inputs")
                 }
                 PreparedInputPayload::Tensor(tensor) => export(runtime, tensor)?,
             };
-            let mut metadata = serde_json::Map::new();
-            for (key, tensor) in part.metadata() {
-                metadata.insert(format!("{key:?}"), export(runtime, tensor)?);
+            if payload == "waveform" {
+                let [InputExtent::AudioValidSamples(samples)] = part.extents() else {
+                    anyhow::bail!("missing valid waveform length")
+                };
+                ensure!(
+                    shape.len() == 2 && shape[0] == 1 && *samples <= shape[1],
+                    "invalid waveform extent"
+                );
+                let mask = (0..shape[1]).map(|i| f32::from(i < *samples)).collect();
+                observation.append("mask", shape.clone(), mask)?;
             }
-            features.push(json!({"value": value, "metadata": metadata, "extents": part.extents()}));
+            observation.append(payload, shape, values)?;
+            for (key, tensor) in part.metadata() {
+                let name = match key {
+                    InputMetadataKey::AudioMask => "mask",
+                    InputMetadataKey::PatchGrid => "grid",
+                    InputMetadataKey::PatchPositions => "positions",
+                    _ => anyhow::bail!("unexpected processor metadata {key:?}"),
+                };
+                let (shape, values) = export(runtime, tensor)?;
+                observation.append(name, shape, values)?;
+            }
+            for extent in part.extents() {
+                if let InputExtent::PatchGrid {
+                    time,
+                    height,
+                    width,
+                } = extent
+                {
+                    // Inkling 2 conveys the patch grid as a host extent alone.
+                    let name = if part.metadata().contains_key(&InputMetadataKey::PatchGrid) {
+                        "extent"
+                    } else {
+                        "grid"
+                    };
+                    observation.append(
+                        name,
+                        vec![1, 3],
+                        vec![*time as f32, *height as f32, *width as f32],
+                    )?;
+                }
+            }
         }
-        ensure!(!features.is_empty(), "missing processor inputs");
-        Ok(json!(features))
+        Ok(observation)
     })
 }

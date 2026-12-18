@@ -172,6 +172,8 @@ ACTIVATIONS = {
     "codec-encode",
     "vision-image",
     "vision-video",
+    "omni-image",
+    "omni-video",
 }
 # Fixed probe schedules have to survive a partial exchange just as the
 # causal prefill and decode sequence does. Draft lengths depend on EOS and
@@ -184,6 +186,8 @@ FIXED_ROWS = {
     "speech": 2,
     "vision-image": 2,
     "vision-video": 2,
+    "omni-image": 2,
+    "omni-video": 2,
     "depth": 36,
     "feedback": 1,
     "codec": 1,
@@ -327,6 +331,25 @@ def validate_processor(family, role, processor, tensors):
         }[family]
     elif family == "lfm3_audio" and role == "speech":
         expected = {"Lfm3AudioFeatureExtractor": {"features"}}
+    elif family == "lfm3_audio" and role in {"vision-image", "vision-video"}:
+        # These isolated tower probes accompany the required raw Omni probes.
+        expected = {}
+    elif "image" in role or "video" in role:
+        kind = "Video" if "video" in role else "Image"
+        if family in {"gemma4", "diffusion_gemma"}:
+            names = ["Gemma4", "Gemma4Unified"] if family == "gemma4" else ["Gemma4"]
+            expected = {name + kind + "Processor": {"pixels", "grid", "extent", "positions"} for name in names}
+        elif family == "inkling":
+            expected = {"InklingImageProcessor": {"pixels"}}
+        elif family == "inkling2_loop":
+            expected = {"Inkling2ImageProcessor": {"pixels", "grid"}}
+        elif family.startswith("muse_"):
+            expected = {"MuseGlimmer" + kind + "Processor": {"pixels", "grid"}}
+        elif family.startswith("qwen") or family in {"lfm3_vl", "lfm3_audio"}:
+            name = "Qwen3VLVideoProcessor" if kind == "Video" else "Qwen2VLImageProcessor"
+            expected = {name: {"pixels", "grid"}}
+        else:
+            raise ValueError(f"{family}: no {role} processor declared")
     if not isinstance(tensors, dict) or (processor is None and (expected or tensors)):
         raise ValueError(f"{role}: missing processor evidence")
     if processor is not None and (processor not in expected or set(tensors) != expected[processor]):
@@ -343,7 +366,7 @@ def validate_processor(family, role, processor, tensors):
             or math.prod(shape) != width
         ):
             raise ValueError(f"{role}: invalid processor measurement")
-        exact = name not in {"features", "pixels"} or processor == "Gemma4UnifiedAudioFeatureExtractor"
+        exact = name != "features" or processor == "Gemma4UnifiedAudioFeatureExtractor"
         validate_tensor(score, width, exact)
 
 
@@ -362,10 +385,10 @@ def measurement(data: dict, row: dict, family: str) -> dict:
     verify_calls(role, modules)
     preprocessing = data["preprocessing"]
     validate_processor(family, role, execution.get("processor"), preprocessing)
-    if role in {"audio", "audio-tail"} and family == "gemma4":
+    if preprocessing and family == "gemma4":
         unified = "Gemma4UnifiedForConditionalGeneration" in modules
-        if unified != (execution["processor"] == "Gemma4UnifiedAudioFeatureExtractor"):
-            raise ValueError("Gemma audio processor does not match the model")
+        if unified != execution["processor"].startswith("Gemma4Unified"):
+            raise ValueError("Gemma processor does not match the model")
     processor_failed = any(not t["passed"] for t in preprocessing.values())
     replay = execution["replay"]
     if not isinstance(replay, dict) or not re.fullmatch(r"[a-f0-9]{64}", replay["sha256"]):

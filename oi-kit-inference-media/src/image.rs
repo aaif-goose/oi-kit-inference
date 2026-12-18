@@ -29,9 +29,9 @@ pub enum RgbResample {
     BilinearAlignCorners,
     /// Bicubic interpolation.
     Bicubic,
-    /// Antialiased cubic interpolation with one final RGB8 rounding.
+    /// Antialiased cubic interpolation with RGB8 rounding after each axis.
     AntialiasedBicubic,
-    /// Lanczos interpolation with a three-lobe kernel.
+    /// Three-lobe Lanczos interpolation with RGB8 rounding after each axis.
     Lanczos3,
 }
 
@@ -467,7 +467,8 @@ pub fn resize_rgb8_bilinear_align_corners(
     })
 }
 
-/// Resizes an RGB8 image with a Lanczos3 filter.
+/// Resizes with a three-lobe antialiased Lanczos filter. Each separable pass
+/// uses fixed-point weights and rounds and clips the result to RGB8.
 pub fn resize_rgb8_lanczos3(
     image: RgbImageView<'_>,
     width: u32,
@@ -475,7 +476,7 @@ pub fn resize_rgb8_lanczos3(
 ) -> Result<RgbImage, MediaError> {
     #[cfg(feature = "image")]
     {
-        resize_rgb8_lanczos3_enabled(image, width, height)
+        resize_antialiased(image, width, height, Kernel::Lanczos3)
     }
     #[cfg(not(feature = "image"))]
     {
@@ -484,35 +485,6 @@ pub fn resize_rgb8_lanczos3(
             "Lanczos3 RGB resize requires the `image` feature",
         ))
     }
-}
-
-#[cfg(feature = "image")]
-fn resize_rgb8_lanczos3_enabled(
-    image: RgbImageView<'_>,
-    width: u32,
-    height: u32,
-) -> Result<RgbImage, MediaError> {
-    if width == 0 || height == 0 {
-        return Err(MediaError::invalid(format!(
-            "resize dimensions must be positive, got {width}x{height}"
-        )));
-    }
-    if width == image.width && height == image.height {
-        return Ok(RgbImage {
-            pixels: image.packed_pixels(),
-            width,
-            height,
-        });
-    }
-    let source =
-        ImageBuffer::<Rgb<u8>, _>::from_raw(image.width, image.height, image.packed_bytes())
-            .ok_or_else(|| MediaError::invalid("failed to construct RGB8 image buffer"))?;
-    let resized = image::imageops::resize(&source, width, height, FilterType::Lanczos3);
-    Ok(RgbImage {
-        pixels: resized.into_raw(),
-        width,
-        height,
-    })
 }
 
 /// Rescaling operation applied before channel normalization.
@@ -758,6 +730,46 @@ pub fn resize_rgb8_antialiased_bicubic(
     width: u32,
     height: u32,
 ) -> Result<RgbImage, MediaError> {
+    resize_antialiased(image, width, height, Kernel::Cubic)
+}
+
+#[derive(Clone, Copy)]
+enum Kernel {
+    Cubic,
+    #[cfg(feature = "image")]
+    Lanczos3,
+}
+
+impl Kernel {
+    fn radius(self) -> f64 {
+        match self {
+            Self::Cubic => 2.0,
+            #[cfg(feature = "image")]
+            Self::Lanczos3 => 3.0,
+        }
+    }
+
+    fn weight(self, x: f64) -> f64 {
+        match self {
+            Self::Cubic if x < 1.0 => ((1.5 * x - 2.5) * x) * x + 1.0,
+            Self::Cubic if x < 2.0 => ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0,
+            #[cfg(feature = "image")]
+            Self::Lanczos3 if x < 3.0 => {
+                let sinc = |x: f64| if x == 0.0 { 1.0 } else { libm::sin(x) / x };
+                let z = x * std::f64::consts::PI;
+                sinc(z) * sinc(z / 3.0)
+            }
+            _ => 0.0,
+        }
+    }
+}
+
+fn resize_antialiased(
+    image: RgbImageView<'_>,
+    width: u32,
+    height: u32,
+    kernel: Kernel,
+) -> Result<RgbImage, MediaError> {
     let [source_width, source_height, width, height] =
         [image.width, image.height, width, height].map(|n| n as usize);
     if width == 0 || height == 0 {
@@ -770,23 +782,23 @@ pub fn resize_rgb8_antialiased_bicubic(
             height: height as u32,
         });
     }
-    let overflow = || MediaError::invalid("cubic resize storage overflow");
+    let overflow = || MediaError::invalid("antialiased resize storage overflow");
     let row_bytes = width.checked_mul(3).ok_or_else(overflow)?;
     let output = row_bytes.checked_mul(height).ok_or_else(overflow)?;
     let mut pixels = Vec::new();
     pixels.try_reserve_exact(output).map_err(|_| overflow())?;
     let mut weights = Vec::new();
-    let x_bits = cubic_weight_bits(source_width, width, &mut weights);
-    let y_bits = cubic_weight_bits(source_height, height, &mut weights);
+    let x_bits = weight_bits(kernel, source_width, width, &mut weights);
+    let y_bits = weight_bits(kernel, source_height, height, &mut weights);
 
     // Keep only the horizontal rows needed by the vertical filter for this strip.
     const STRIP_ROWS: usize = 32;
     let mut horizontal = Vec::new();
     for first in (0..height).step_by(STRIP_ROWS) {
         let end = (first + STRIP_ROWS).min(height);
-        let source_first = antialias_cubic_weights(source_height, height, first, &mut weights);
+        let source_first = filter_weights(kernel, source_height, height, first, &mut weights);
         let source_end =
-            antialias_cubic_weights(source_height, height, end - 1, &mut weights) + weights.len();
+            filter_weights(kernel, source_height, height, end - 1, &mut weights) + weights.len();
         let size = (source_end - source_first)
             .checked_mul(row_bytes)
             .ok_or_else(overflow)?;
@@ -795,22 +807,22 @@ pub fn resize_rgb8_antialiased_bicubic(
             .map_err(|_| overflow())?;
         horizontal.resize(size, 0);
         for x in 0..width {
-            let start = antialias_cubic_weights(source_width, width, x, &mut weights);
-            quantize_cubic_weights(&mut weights, x_bits);
+            let start = filter_weights(kernel, source_width, width, x, &mut weights);
+            quantize_weights(&mut weights, x_bits);
             for (row, y) in horizontal
                 .chunks_exact_mut(row_bytes)
                 .zip(source_first..source_end)
             {
                 let source = y * image.row_stride + 3 * start;
                 let samples = &image.pixels[source..source + 3 * weights.len()];
-                row[3 * x..3 * x + 3].copy_from_slice(&cubic_rgb(samples, &weights, x_bits));
+                row[3 * x..3 * x + 3].copy_from_slice(&filtered_rgb(samples, &weights, x_bits));
             }
         }
         for y in first..end {
             let start =
-                antialias_cubic_weights(source_height, height, y, &mut weights) - source_first;
-            quantize_cubic_weights(&mut weights, y_bits);
-            append_cubic_row(
+                filter_weights(kernel, source_height, height, y, &mut weights) - source_first;
+            quantize_weights(&mut weights, y_bits);
+            append_filtered_row(
                 &mut pixels,
                 &horizontal[start * row_bytes..],
                 row_bytes,
@@ -826,7 +838,7 @@ pub fn resize_rgb8_antialiased_bicubic(
     })
 }
 
-fn cubic_rgb(samples: &[u8], weights: &[f64], bits: u32) -> [u8; 3] {
+fn filtered_rgb(samples: &[u8], weights: &[f64], bits: u32) -> [u8; 3] {
     let mut sums = [1_i64 << (bits - 1); 3];
     for (rgb, &weight) in samples.chunks_exact(3).zip(weights) {
         let coefficient = weight as i64;
@@ -837,7 +849,7 @@ fn cubic_rgb(samples: &[u8], weights: &[f64], bits: u32) -> [u8; 3] {
     sums.map(|sum| (sum >> bits).clamp(0, 255) as u8)
 }
 
-fn append_cubic_row(
+fn append_filtered_row(
     pixels: &mut Vec<u8>,
     source: &[u8],
     row_bytes: usize,
@@ -859,14 +871,15 @@ fn append_cubic_row(
     }
 }
 
-fn antialias_cubic_weights(
+fn filter_weights(
+    kernel: Kernel,
     source: usize,
     target: usize,
     position: usize,
     weights: &mut Vec<f64>,
 ) -> usize {
     let scale = source as f64 / target as f64;
-    let support = 2.0 * scale.max(1.0);
+    let support = kernel.radius() * scale.max(1.0);
     let center = scale * (position as f64 + 0.5);
     let start = (center - support + 0.5) as usize;
     let end = ((center + support + 0.5) as usize).min(source);
@@ -874,13 +887,7 @@ fn antialias_cubic_weights(
     weights.clear();
     weights.extend((start..end).map(|index| {
         let x = ((index as f64 - center + 0.5) * inverse).abs();
-        if x < 1.0 {
-            ((1.5 * x - 2.5) * x) * x + 1.0
-        } else if x < 2.0 {
-            ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0
-        } else {
-            0.0
-        }
+        kernel.weight(x)
     }));
     let sum: f64 = weights.iter().sum();
     for weight in weights {
@@ -889,10 +896,10 @@ fn antialias_cubic_weights(
     start
 }
 
-fn cubic_weight_bits(source: usize, target: usize, weights: &mut Vec<f64>) -> u32 {
+fn weight_bits(kernel: Kernel, source: usize, target: usize, weights: &mut Vec<f64>) -> u32 {
     let mut peak = 0.0f64;
     for position in 0..target {
-        antialias_cubic_weights(source, target, position, weights);
+        filter_weights(kernel, source, target, position, weights);
         peak = weights.iter().copied().fold(peak, f64::max);
     }
     // Use the greatest fractional precision that fits the largest signed
@@ -902,7 +909,7 @@ fn cubic_weight_bits(source: usize, target: usize, weights: &mut Vec<f64>) -> u3
         .unwrap_or(22)
 }
 
-fn quantize_cubic_weights(weights: &mut [f64], bits: u32) {
+fn quantize_weights(weights: &mut [f64], bits: u32) {
     let scale = f64::from(1 << bits);
     for weight in weights {
         *weight = (*weight * scale).round();

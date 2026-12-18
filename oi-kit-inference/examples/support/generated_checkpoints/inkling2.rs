@@ -961,11 +961,11 @@ pub(super) fn mini_gguf(root: &Path, encoding: Encoding, projector: GgmlType) ->
         ),
         (
             "clip.vision.image_mean".into(),
-            V::Array(MetadataArray::Float32([0.; 3].into())),
+            V::Array(MetadataArray::Float32([0.5; 3].into())),
         ),
         (
             "clip.vision.image_std".into(),
-            V::Array(MetadataArray::Float32([1.; 3].into())),
+            V::Array(MetadataArray::Float32([0.5; 3].into())),
         ),
     ]);
     for (name, value) in [

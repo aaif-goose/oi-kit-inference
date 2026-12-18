@@ -28,8 +28,11 @@ pub fn rgb8_group_scratch_bytes(
         return Ok(RGB_TABLE_BYTES);
     }
     let peak = rgb_preparation_buffers(source_width, source_height, width, height)?.peak_bytes;
-    let resize_peak = if resample == RgbResample::AntialiasedBicubic {
-        // This filter works horizontally first. Bound either intermediate orientation.
+    let resize_peak = if matches!(
+        resample,
+        RgbResample::AntialiasedBicubic | RgbResample::Lanczos3
+    ) {
+        // These filters work horizontally first. Bound either intermediate orientation.
         peak.max(rgb_preparation_buffers(source_height, source_width, height, width)?.peak_bytes)
     } else {
         peak

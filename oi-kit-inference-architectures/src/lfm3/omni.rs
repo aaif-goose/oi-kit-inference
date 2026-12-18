@@ -268,7 +268,7 @@ impl PreparedOmni {
 
     /// Image and video processor policy retained from the publisher.
     #[cfg(feature = "audio")]
-    fn vision_processor(&self) -> PreparedProcessor {
+    pub fn vision_processor(&self) -> PreparedProcessor {
         PreparedProcessor::from_qwen(self.processor.clone())
     }
 

@@ -91,8 +91,6 @@ struct QwenProcessorSize {
 
 #[derive(Debug, Clone, Deserialize)]
 struct QwenVisualSource {
-    #[serde(skip)]
-    exact_byte_division: bool,
     size: QwenProcessorSize,
     patch_size: usize,
     temporal_patch_size: usize,
@@ -355,7 +353,6 @@ impl QwenProcessorPlan {
                     .ok_or_else(|| invalid("Qwen GGUF maximum pixel geometry overflow"))?,
             );
         let visual = QwenVisualSource {
-            exact_byte_division: true,
             size: QwenProcessorSize {
                 shortest_edge: min_pixels as u64,
                 longest_edge: max_pixels as u64,
@@ -423,7 +420,7 @@ impl QwenProcessorPlan {
             framing: self
                 .framing
                 .ok_or_else(|| invalid("Qwen GGUF media framing token IDs are unresolved"))?,
-            transform: qwen_transform(source, height, width, self.resize_policy),
+            transform: qwen_transform(source, height, width),
             patches: qwen_patches(source),
         })
     }
@@ -533,7 +530,7 @@ impl QwenProcessorPlan {
             framing: self
                 .framing
                 .ok_or_else(|| invalid("Qwen GGUF media framing token IDs are unresolved"))?,
-            transform: qwen_transform(source, height, width, self.resize_policy),
+            transform: qwen_transform(source, height, width),
             patches: qwen_patches(source),
             groups,
         })
@@ -1530,44 +1527,44 @@ fn qwen_patches(source: &QwenVisualSource) -> QwenPatchPlan {
     }
 }
 
-fn qwen_transform(
-    source: &QwenVisualSource,
+// The torchvision processors normalize in byte units when rescaling and
+// normalization are both enabled. Invert the configured factor before its
+// FP32 conversion and round each channel coefficient once.
+fn visual_transform(
     height: usize,
     width: usize,
-    policy: PatchResizePolicy,
+    resample: RgbResample,
+    rescale: Option<f64>,
+    normalization: Option<([f32; 3], [f32; 3])>,
 ) -> RgbTransformPlan {
-    let mut transform = RgbTransformPlan {
+    let (mut mean, mut std) = normalization.unwrap_or(([0.0; 3], [1.0; 3]));
+    let mut factor = rescale.unwrap_or(1.0) as f32;
+    if let (Some(scale), Some(_)) = (rescale, normalization) {
+        let multiplier = scale.recip() as f32;
+        mean = mean.map(|value| value * multiplier);
+        std = std.map(|value| value * multiplier);
+        factor = 1.0;
+    }
+    RgbTransformPlan {
         height,
         width,
-        resample: match policy {
-            PatchResizePolicy::Qwen => RgbResample::Bicubic,
-            PatchResizePolicy::Lfm3 { .. } => RgbResample::AntialiasedBicubic,
-        },
-        rescale: match (source.do_rescale, source.exact_byte_division) {
-            (true, true) => Rgb8Rescale::Divide(255.0),
-            (true, false) => Rgb8Rescale::Multiply(source.rescale_factor as f32),
-            (false, _) => Rgb8Rescale::Multiply(1.0),
-        },
-        mean: if source.do_normalize {
-            source.image_mean
-        } else {
-            [0.0; 3]
-        },
-        std: if source.do_normalize {
-            source.image_std
-        } else {
-            [1.0; 3]
-        },
-    };
-    if matches!(policy, PatchResizePolicy::Lfm3 { .. }) && source.do_rescale && source.do_normalize
-    {
-        // The released processor normalizes in byte units when both steps apply.
-        let input_scale = source.rescale_factor.recip() as f32;
-        transform.mean = transform.mean.map(|value| value * input_scale);
-        transform.std = transform.std.map(|value| value * input_scale);
-        transform.rescale = Rgb8Rescale::Multiply(1.0);
+        resample,
+        rescale: Rgb8Rescale::Multiply(factor),
+        mean,
+        std,
     }
-    transform
+}
+
+fn qwen_transform(source: &QwenVisualSource, height: usize, width: usize) -> RgbTransformPlan {
+    visual_transform(
+        height,
+        width,
+        RgbResample::AntialiasedBicubic,
+        source.do_rescale.then_some(source.rescale_factor),
+        source
+            .do_normalize
+            .then_some((source.image_mean, source.image_std)),
+    )
 }
 
 fn qwen_smart_resize(
@@ -1713,6 +1710,8 @@ struct Gemma4VisionSource {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct Gemma4ImageProcessorSource {
+    #[serde(default)]
+    do_normalize: bool,
     patch_size: Option<usize>,
     pooling_kernel_size: Option<usize>,
     max_soft_tokens: Option<usize>,
@@ -1720,6 +1719,8 @@ struct Gemma4ImageProcessorSource {
 
 #[derive(Debug, Clone, Deserialize)]
 struct Gemma4VideoProcessorSource {
+    #[serde(default = "default_true")]
+    do_normalize: bool,
     #[serde(default = "default_gemma_patch_size")]
     patch_size: usize,
     #[serde(default = "default_gemma_pooling_kernel_size")]
@@ -1733,6 +1734,7 @@ struct Gemma4VideoProcessorSource {
 impl Default for Gemma4VideoProcessorSource {
     fn default() -> Self {
         Self {
+            do_normalize: true,
             patch_size: default_gemma_patch_size(),
             pooling_kernel_size: default_gemma_pooling_kernel_size(),
             max_soft_tokens: default_gemma_video_soft_tokens(),
@@ -1763,6 +1765,7 @@ const fn default_gemma_video_frames() -> usize {
 
 #[derive(Debug, Clone)]
 struct Gemma4VisualPolicy {
+    do_normalize: bool,
     patch_size: usize,
     pooling_kernel_size: usize,
     max_soft_tokens: usize,
@@ -1881,6 +1884,7 @@ impl Gemma4ProcessorPlan {
             .transpose()?
             .unwrap_or_default();
         let image_policy = vision_source.as_ref().map(|vision| Gemma4VisualPolicy {
+            do_normalize: image_source.do_normalize,
             patch_size: vision
                 .model_patch_size
                 .unwrap_or_else(|| image_source.patch_size.unwrap_or(vision.patch_size)),
@@ -1900,6 +1904,7 @@ impl Gemma4ProcessorPlan {
         let video_policy = vision_source.as_ref().map(|vision| {
             (
                 Gemma4VisualPolicy {
+                    do_normalize: video_source.do_normalize,
                     patch_size: vision.model_patch_size.unwrap_or(video_source.patch_size),
                     pooling_kernel_size: if vision.model_patch_size.is_some() {
                         1
@@ -2007,6 +2012,7 @@ impl Gemma4ProcessorPlan {
         let plan = Self {
             waveform_width,
             image: has_vision.then_some(Gemma4VisualPolicy {
+                do_normalize: false,
                 patch_size,
                 pooling_kernel_size,
                 max_soft_tokens,
@@ -2016,6 +2022,7 @@ impl Gemma4ProcessorPlan {
             }),
             video: has_vision.then_some((
                 Gemma4VisualPolicy {
+                    do_normalize: true,
                     patch_size: video_patch,
                     pooling_kernel_size: video_pooling,
                     max_soft_tokens: video_max_soft_tokens,
@@ -2199,6 +2206,13 @@ fn gemma_visual_plan(
     height: usize,
     width: usize,
 ) -> Result<(RgbTransformPlan, usize), ProcessorPlanError> {
+    // Gemma uses identity mean/std. A normalized video divides by the
+    // folded standard deviation. An unnormalized image multiplies by 1/255.
+    let rescale = if policy.do_normalize {
+        Rgb8Rescale::Divide(255.0)
+    } else {
+        Rgb8Rescale::Multiply(1.0 / 255.0)
+    };
     let pool_area = policy
         .pooling_kernel_size
         .checked_mul(policy.pooling_kernel_size)
@@ -2231,7 +2245,7 @@ fn gemma_visual_plan(
                 height,
                 width,
                 resample: RgbResample::BilinearAlignCorners,
-                rescale: Rgb8Rescale::Divide(255.0),
+                rescale,
                 mean: [0.0; 3],
                 std: [1.0; 3],
             },
@@ -2249,8 +2263,8 @@ fn gemma_visual_plan(
         RgbTransformPlan {
             height,
             width,
-            resample: RgbResample::Bicubic,
-            rescale: Rgb8Rescale::Multiply(1.0 / 255.0),
+            resample: RgbResample::AntialiasedBicubic,
+            rescale,
             mean: [0.0; 3],
             std: [1.0; 3],
         },
@@ -2583,6 +2597,10 @@ pub struct InklingImagePlan {
     pub padding_value: f32,
 }
 
+impl InklingImagePlan {
+    pub(crate) const BYTE_SCALE: f32 = 255.0;
+}
+
 /// Inkling audio feature extraction and dMel quantization policy.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct InklingAudioPlan {
@@ -2791,7 +2809,7 @@ impl InklingProcessorPlan {
             temporal_patch_size: 2,
             patch_rows: height.div_ceil(40),
             patch_columns: width / 40 + 1,
-            rescale_factor: 1.0 / 255.0,
+            rescale_factor: 1.0 / InklingImagePlan::BYTE_SCALE,
             mean: [0.481_454_66, 0.457_827_5, 0.408_210_73],
             std: [0.268_629_54, 0.261_302_6, 0.275_777_1],
             padding_value: -1.0,
@@ -2830,10 +2848,6 @@ impl InklingProcessorPlan {
 
 fn default_muse_true() -> bool {
     true
-}
-
-fn default_muse_rescale() -> f32 {
-    1.0 / 255.0
 }
 
 fn default_muse_mean_std() -> [f32; 3] {
@@ -2898,8 +2912,8 @@ struct MuseVisualSource {
     do_resize: bool,
     #[serde(default = "default_muse_true")]
     do_rescale: bool,
-    #[serde(default = "default_muse_rescale")]
-    rescale_factor: f32,
+    #[serde(default = "default_rescale_factor")]
+    rescale_factor: f64,
     #[serde(default = "default_muse_true")]
     do_normalize: bool,
     #[serde(default = "default_muse_mean_std")]
@@ -3079,7 +3093,7 @@ impl MuseProcessorPlan {
             frame_timestamp_format: MuseTimestampPolicy::Tenths,
             do_resize: true,
             do_rescale: true,
-            rescale_factor: default_muse_rescale(),
+            rescale_factor: default_rescale_factor(),
             do_normalize: true,
             image_mean: metadata_rgb(metadata, "clip.vision.image_mean")?,
             image_std: metadata_rgb(metadata, "clip.vision.image_std")?,
@@ -3273,34 +3287,23 @@ fn muse_transform(
         .ok_or_else(|| invalid("Muse-Glimmer resize multiple overflow"))?;
     let (target_height, target_width) =
         muse_smart_resize(height, width, patch_multiple, max_tokens)?;
-    Ok(RgbTransformPlan {
-        height: if source.do_resize {
+    Ok(visual_transform(
+        if source.do_resize {
             target_height
         } else {
             height
         },
-        width: if source.do_resize {
+        if source.do_resize {
             target_width
         } else {
             width
         },
-        resample: RgbResample::Lanczos3,
-        rescale: Rgb8Rescale::Multiply(if source.do_rescale {
-            source.rescale_factor
-        } else {
-            1.0
-        }),
-        mean: if source.do_normalize {
-            source.image_mean
-        } else {
-            [0.0; 3]
-        },
-        std: if source.do_normalize {
-            source.image_std
-        } else {
-            [1.0; 3]
-        },
-    })
+        RgbResample::Lanczos3,
+        source.do_rescale.then_some(source.rescale_factor),
+        source
+            .do_normalize
+            .then_some((source.image_mean, source.image_std)),
+    ))
 }
 
 fn muse_smart_resize(

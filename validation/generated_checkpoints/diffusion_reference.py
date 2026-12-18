@@ -88,7 +88,7 @@ def reference(path, prompt, canvas, read_safe, read_gguf, unpack, media):
     if media:
         from image_reference import inputs
 
-        kwargs = inputs(model, "gemma4", prompt, "image", media)
+        kwargs = inputs(model, "gemma4", prompt, "image", media, path)
     encoded = model.model.encoder(input_ids=torch.tensor([prompt]), use_cache=True, **kwargs)
     if encoded.past_key_values is None:
         raise ValueError("encoder returned no retained state")

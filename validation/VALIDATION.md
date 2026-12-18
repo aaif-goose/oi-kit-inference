@@ -107,6 +107,18 @@ against the publisher model. GGUF uses the [shared FP32 decoder](../oi-kit-infer
 and independent decoding for additional formats. Learned towers, projections,
 hidden states and caches are computed separately.
 
+Image and video probes start from packed RGB8 and the original frame
+sampling request. Transformers selects frames and performs resize, rescale,
+normalization, patchification and padding. Native pixels, grids, extents
+and positions must match exactly. The publisher expands placeholder
+spans for the language prompt. The adapter checks their lengths and the
+framing IDs declared by Gemma and Qwen-style configurations. Prompt text
+and tokenization remain shared inputs. This includes diffusion frames and
+media-conditioned draft probes. Gemma 4 GGUF uses aligned variable-resolution
+images. For Unified projectors the reference converts both planar patch
+weights and affine vectors back to RGB and feeds interleaved pixels to
+Transformers. Only the pixel observation uses the stored planar order.
+
 Audio and LFM3 speech probes start from mono PCM. The native process keeps
 its prepared tensors private. The publisher runs its own feature extractor
 and feeds those results into its model. Acceptance requires both the
@@ -150,8 +162,9 @@ outside the supported real factorizations use RustFFT's host planner.
   and Omni text use prompt `[1, 0, 62, 61, 60]` and continuation
   `[0, 61, 62, 60]`.
 - Media probes include the tower and projector in the publisher forward.
-  Liquid Omni compares vision and projected outputs for image and video
-  separately from speech and language. Companion-only draft cases also run
+  Liquid Omni compares vision and projected outputs using both raw RGB
+  (`omni-image`, `omni-video`) and isolated tower inputs (`vision-image`,
+  `vision-video`), separately from speech and language. Companion-only draft cases also run
   a target prefill and cached decode. Single-token predictors advance the
   publisher target and prediction caches along the committed tokens, comparing
   each observed proposal position. The additional `draft-cache` input uses

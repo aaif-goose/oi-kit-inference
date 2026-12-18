@@ -89,6 +89,14 @@
       "tags": ["audio-processor", "audio", "lfm3-audio", "voicechat-checkpoint"]
     },
     {
+      "path": "oi-kit-inference-media/src/image.rs",
+      "tags": ["visual-processor", "image-video", "image", "video", "lfm3-omni", "draft-media"]
+    },
+    {
+      "path": "oi-kit-inference-media/src/patches.rs",
+      "tags": ["visual-processor", "image-video", "image", "video", "lfm3-omni", "draft-media"]
+    },
+    {
       "path": "oi-kit-inference-media/src/audio/power_mel.rs",
       "tags": ["lfm3-audio", "lfm3-omni"]
     },
@@ -701,6 +709,7 @@
       "path": "oi-kit-inference/examples/support/generated_checkpoints/audio.rs",
       "tags": [
         "lfm3-audio",
+        "lfm3-omni",
         "liquidcodec"
       ]
     },
@@ -1195,6 +1204,7 @@
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/multimodal.rs",
       "tags": [
+        "visual-processor",
         "audio-processor",
         "muse-checkpoint",
         "draft-media",

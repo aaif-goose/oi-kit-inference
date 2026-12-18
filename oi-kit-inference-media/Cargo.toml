@@ -13,7 +13,7 @@ readme = "README.md"
 
 [features]
 default = []
-image = ["dep:image"]
+image = ["dep:image", "dep:libm"]
 audio = ["dep:libm", "dep:rustfft", "dep:oi-kit-inference-nn"]
 system-audio = ["audio", "audio-processing", "dep:cpal", "dep:rtrb", "dep:rubato"]
 audio-processing = ["audio", "dep:webrtc-audio-processing"]

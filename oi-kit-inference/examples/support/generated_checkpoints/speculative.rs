@@ -352,7 +352,9 @@ fn compare_execution(
             } else {
                 PreparedChatInput::token_ids(&chat, prefix())
             };
-            let (prompt, features) = if media.is_some() {
+            let artifact = inspect_artifact(&ArtifactSource::new(path))?;
+            let family = artifact.configuration().family();
+            let (prompt, observation) = if let Some(part) = media {
                 #[cfg(not(feature = "image"))]
                 anyhow::bail!("image feature required for multimodal draft capture");
                 #[cfg(feature = "image")]
@@ -375,11 +377,12 @@ fn compare_execution(
                         .prepared_prompt()
                         .context("missing multimodal draft input")?;
                     let ids = super::TextDriver::prepared_input_token_ids(&runtime, prompt)?;
-                    let features = super::multimodal::prepared_features(&runtime, prompt)?;
-                    (ids, features)
+                    let observation =
+                        super::multimodal::observe_media(&runtime, prompt, part, family)?;
+                    (ids, Some(observation))
                 }
             } else {
-                (prefix(), serde_json::Value::Null)
+                (prefix(), None)
             };
             let output = session.with_controlled(
                 request(settings, capture_input),
@@ -468,18 +471,22 @@ fn compare_execution(
                 ids.extend(proposals);
                 ids
             };
-            let artifact = inspect_artifact(&ArtifactSource::new(path))?;
-            super::publisher_request(
-                reference_target,
-                artifact.configuration().family(),
-                label,
-                &rows,
-                serde_json::json!({
-                    "prompt": prompt, "media": features, "continuation": ids, "companion": assistant,
-                    "capacity": capacity, "positions": positions,
-                    "selector_top_k": probe.map(|_| super::flash_next_gguf::SELECTOR_TOP_K),
-                }),
-            )
+            let request = serde_json::json!({
+                "prompt": prompt, "continuation": ids, "companion": assistant,
+                "capacity": capacity, "positions": positions,
+                "selector_top_k": probe.map(|_| super::flash_next_gguf::SELECTOR_TOP_K),
+            });
+            match observation {
+                Some(observation) => super::reference::publisher_media(
+                    reference_target,
+                    family,
+                    label,
+                    &rows,
+                    request,
+                    observation,
+                ),
+                None => super::publisher_request(reference_target, family, label, &rows, request),
+            }
         };
         super::check("publisher_fp32", draft_input, || observe(draft_input));
         if capacity == 1 {

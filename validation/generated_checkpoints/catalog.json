@@ -3844,6 +3844,7 @@
       "recipe": "diffusion-gemma-text-bf16",
       "reference_inputs": ["diffusion", "diffusion-image", "diffusion-video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "diffusion-gemma-checkpoint"
       ],
@@ -3868,6 +3869,7 @@
       "recipe": "diffusion-gemma-mlx-affine4",
       "reference_inputs": ["diffusion", "diffusion-image", "diffusion-video"],
       "tags": [
+        "visual-processor",
         "diffusion-gemma-checkpoint",
         "image-video"
       ],
@@ -3894,6 +3896,7 @@
       "recipe": "diffusion-gemma-mlx-affine5",
       "reference_inputs": ["diffusion", "diffusion-image", "diffusion-video"],
       "tags": [
+        "visual-processor",
         "diffusion-gemma-checkpoint",
         "image-video"
       ],
@@ -3920,6 +3923,7 @@
       "recipe": "diffusion-gemma-mlx-affine6",
       "reference_inputs": ["diffusion", "diffusion-image", "diffusion-video"],
       "tags": [
+        "visual-processor",
         "diffusion-gemma-checkpoint",
         "image-video"
       ],
@@ -3946,6 +3950,7 @@
       "recipe": "diffusion-gemma-mlx-affine8",
       "reference_inputs": ["diffusion", "diffusion-image", "diffusion-video"],
       "tags": [
+        "visual-processor",
         "diffusion-gemma-checkpoint",
         "image-video"
       ],
@@ -3972,6 +3977,7 @@
       "recipe": "diffusion-gemma-mlx-mxfp4",
       "reference_inputs": ["diffusion", "diffusion-image", "diffusion-video"],
       "tags": [
+        "visual-processor",
         "diffusion-gemma-checkpoint",
         "image-video"
       ],
@@ -3998,6 +4004,7 @@
       "recipe": "diffusion-gemma-mlx-mxfp8",
       "reference_inputs": ["diffusion", "diffusion-image", "diffusion-video"],
       "tags": [
+        "visual-processor",
         "diffusion-gemma-checkpoint",
         "image-video"
       ],
@@ -4024,6 +4031,7 @@
       "recipe": "diffusion-gemma-mlx-nvfp4",
       "reference_inputs": ["diffusion", "diffusion-image", "diffusion-video"],
       "tags": [
+        "visual-processor",
         "diffusion-gemma-checkpoint",
         "image-video"
       ],
@@ -4051,6 +4059,7 @@
       "exclusive": true,
       "reference_inputs": ["diffusion", "diffusion-image", "diffusion-video"],
       "tags": [
+        "visual-processor",
         "diffusion-gemma-checkpoint",
         "image-video"
       ],
@@ -4078,6 +4087,7 @@
       "recipe": "flash-next-bf16",
       "reference_inputs": ["text", "image", "video", "target", "draft", "draft-cache"],
       "tags": [
+        "visual-processor",
         "cached-mtp",
         "draft-media",
         "draft-attachment-replacement",
@@ -4109,6 +4119,7 @@
       "recipe": "flash-next-fp8",
       "reference_inputs": ["text", "image", "video", "target", "draft", "draft-cache"],
       "tags": [
+        "visual-processor",
         "cached-mtp",
         "draft-media",
         "draft-attachment-replacement",
@@ -4194,6 +4205,7 @@
       "recipe": "flash-next-dflash2-gguf-q8-0",
       "reference_inputs": ["target", "draft", "image", "video", "target-accept", "draft-accept", "draft-image", "draft-image-accept", "draft-video"],
       "tags": [
+        "visual-processor",
         "draft-media",
         "qwen4-exp-checkpoint",
         "image",
@@ -4224,6 +4236,7 @@
       "recipe": "flash-next-mlx-4bit",
       "reference_inputs": ["image", "video", "text"],
       "tags": [
+        "visual-processor",
         "draft-media",
         "draft-attachment-replacement",
         "draft-text-edits",
@@ -4274,6 +4287,7 @@
       "recipe": "flash-next-mlx-4bit-mtp",
       "reference_inputs": ["text", "image", "video", "target", "draft", "draft-cache"],
       "tags": [
+        "visual-processor",
         "cached-mtp",
         "draft-media",
         "draft-attachment-replacement",
@@ -4329,6 +4343,7 @@
       "recipe": "flash-next-mlx-optiq-2bit",
       "reference_inputs": ["image", "video", "text"],
       "tags": [
+        "visual-processor",
         "draft-media",
         "draft-attachment-replacement",
         "draft-text-edits",
@@ -4379,6 +4394,7 @@
       "recipe": "flash-next-mlx-oq4-mtp",
       "reference_inputs": ["text", "image", "video", "target", "draft", "draft-cache"],
       "tags": [
+        "visual-processor",
         "cached-mtp",
         "draft-media",
         "draft-attachment-replacement",
@@ -4431,6 +4447,7 @@
       "recipe": "flash-next-mlx-oq6e-mtp",
       "reference_inputs": ["text", "image", "video", "target", "draft", "draft-cache"],
       "tags": [
+        "visual-processor",
         "cached-mtp",
         "draft-media",
         "draft-attachment-replacement",
@@ -4490,6 +4507,7 @@
       "recipe": "flash-next-mlx-oq8e-mtp",
       "reference_inputs": ["text", "image", "video", "target", "draft", "draft-cache"],
       "tags": [
+        "visual-processor",
         "cached-mtp",
         "draft-media",
         "draft-attachment-replacement",
@@ -4557,6 +4575,7 @@
       "recipe": "flash-next-mlx-lexical-table-4bit",
       "reference_inputs": ["text", "image", "video", "target", "draft", "draft-cache"],
       "tags": [
+        "visual-processor",
         "cached-mtp",
         "draft-media",
         "draft-attachment-replacement",
@@ -4626,6 +4645,7 @@
       "recipe": "flash-next-mlx-lexical-table-optiq",
       "reference_inputs": ["text", "image", "video", "target", "draft", "draft-cache"],
       "tags": [
+        "visual-processor",
         "cached-mtp",
         "draft-media",
         "draft-attachment-replacement",
@@ -4665,6 +4685,7 @@
       "recipe": "flash-next-mlx-lexical-table-6bit",
       "reference_inputs": ["text", "image", "video", "target", "draft", "draft-cache"],
       "tags": [
+        "visual-processor",
         "cached-mtp",
         "draft-media",
         "draft-attachment-replacement",
@@ -4704,6 +4725,7 @@
       "recipe": "flash-next-mlx-lexical-table-8bit",
       "reference_inputs": ["text", "image", "video", "target", "draft", "draft-cache"],
       "tags": [
+        "visual-processor",
         "cached-mtp",
         "draft-media",
         "draft-attachment-replacement",
@@ -5418,6 +5440,7 @@
       "recipe": "flash-next-projector-ggml-org-q8-0",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "draft-media",
         "draft-attachment-replacement",
         "draft-text-edits",
@@ -5446,6 +5469,7 @@
       "recipe": "flash-next-projector-unsloth-bf16",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "draft-media",
         "draft-attachment-replacement",
         "draft-text-edits",
@@ -5480,6 +5504,7 @@
       "recipe": "flash-next-projector-unsloth-f16",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "draft-media",
         "draft-attachment-replacement",
         "draft-text-edits",
@@ -5799,6 +5824,7 @@
       "recipe": "gemma4-projector-q8-0-e4b",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -5825,6 +5851,7 @@
       "recipe": "gemma4-projector-q8-0-26b-a4b",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -5849,6 +5876,7 @@
       "recipe": "gemma4-projector-q8-0-31b",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -5873,6 +5901,7 @@
       "recipe": "gemma4-unified-projector-qat",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -5899,6 +5928,7 @@
       "recipe": "gemma4-unified-projector-bf16",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -5933,6 +5963,7 @@
       "recipe": "gemma4-unified-projector-q8-0",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -5959,6 +5990,7 @@
       "recipe": "gemma4-unified-projector-f16",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -5984,6 +6016,7 @@
       "recipe": "gemma4-unified-projector-f32",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -6009,6 +6042,7 @@
       "recipe": "gemma4-projector-bf16-e4b",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -6043,6 +6077,7 @@
       "recipe": "gemma4-projector-bf16-26b-a4b",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -6075,6 +6110,7 @@
       "recipe": "gemma4-projector-bf16-31b",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -6107,6 +6143,7 @@
       "recipe": "gemma4-projector-f16-e4b",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -6132,6 +6169,7 @@
       "recipe": "gemma4-projector-f32-e4b",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -6157,6 +6195,7 @@
       "recipe": "gemma4-projector-f16-26b-a4b",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -6180,6 +6219,7 @@
       "recipe": "gemma4-projector-f32-26b-a4b",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -6203,6 +6243,7 @@
       "recipe": "gemma4-projector-f16-31b",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -6226,6 +6267,7 @@
       "recipe": "gemma4-projector-f32-31b",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -6339,6 +6381,7 @@
       "recipe": "gemma4-qat-e2b",
       "reference_inputs": ["image", "video", "audio", "audio-tail", "text"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -6365,6 +6408,7 @@
       "recipe": "gemma4-qat-e4b",
       "reference_inputs": ["image", "video", "audio", "audio-tail", "text"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -6413,6 +6457,7 @@
       "recipe": "gemma4-qat-26b-a4b",
       "reference_inputs": ["image", "video", "text"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -6437,6 +6482,7 @@
       "recipe": "gemma4-qat-31b",
       "reference_inputs": ["image", "video", "text"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -6597,6 +6643,7 @@
       "recipe": "gemma4-e2b-projector-gguf-bf16",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -6630,6 +6677,7 @@
       "recipe": "gemma4-e2b-projector-gguf-q8-0",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -6655,6 +6703,7 @@
       "recipe": "gemma4-e2b-projector-gguf-f16",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -6680,6 +6729,7 @@
       "recipe": "gemma4-e2b-projector-gguf-f32",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -6705,6 +6755,7 @@
       "recipe": "gemma4-e2b-media-safetensors-bf16",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "draft-media",
@@ -6735,6 +6786,7 @@
       "recipe": "gemma4-e4b-media-safetensors-bf16",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -6912,6 +6964,7 @@
       "recipe": "gemma4-31b-media-safetensors-bf16",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -6993,6 +7046,7 @@
       "recipe": "gemma4-26b-a4b-media-safetensors-bf16",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -7018,6 +7072,7 @@
       "recipe": "gemma4-26b-a4b-media-safetensors-unsloth-fp8-nvfp4",
       "reference_inputs": ["image", "video", "text"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -10060,6 +10115,7 @@
       "recipe": "gemma4-unified-media-safetensors-bf16",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -10087,6 +10143,7 @@
       "recipe": "gemma4-unified-media-mlx-bf16",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-multiple-eos",
@@ -10125,6 +10182,7 @@
       "recipe": "gemma4-unified-media-mlx-affine4",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -10152,6 +10210,7 @@
       "recipe": "gemma4-unified-media-mlx-affine5",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -10179,6 +10238,7 @@
       "recipe": "gemma4-unified-media-mlx-affine6",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -10206,6 +10266,7 @@
       "recipe": "gemma4-unified-media-mlx-affine8",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -10373,6 +10434,7 @@
       "recipe": "gemma4-unified-media-mlx-base-bf16",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-single-eos",
@@ -10401,6 +10463,7 @@
       "recipe": "gemma4-unified-media-mlx-base-affine4",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-single-eos",
@@ -10429,6 +10492,7 @@
       "recipe": "gemma4-unified-media-mlx-base-affine5",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-single-eos",
@@ -10457,6 +10521,7 @@
       "recipe": "gemma4-unified-media-mlx-base-affine6",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-single-eos",
@@ -10485,6 +10550,7 @@
       "recipe": "gemma4-unified-media-mlx-base-affine8",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-single-eos",
@@ -10513,6 +10579,7 @@
       "recipe": "gemma4-31b-media-mlx-bf16",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -10558,6 +10625,7 @@
       "recipe": "gemma4-31b-media-mlx-affine4",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -10593,6 +10661,7 @@
       "recipe": "gemma4-31b-media-mlx-affine5",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -10628,6 +10697,7 @@
       "recipe": "gemma4-31b-media-mlx-affine6",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -10663,6 +10733,7 @@
       "recipe": "gemma4-31b-media-mlx-affine8",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -10698,6 +10769,7 @@
       "recipe": "gemma4-26b-a4b-media-mlx-affine4",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -10723,6 +10795,7 @@
       "recipe": "gemma4-26b-a4b-media-mlx-affine5",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -10748,6 +10821,7 @@
       "recipe": "gemma4-26b-a4b-media-mlx-affine6",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -10773,6 +10847,7 @@
       "recipe": "gemma4-26b-a4b-media-mlx-affine8",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -10798,6 +10873,7 @@
       "recipe": "gemma4-26b-a4b-media-mlx-base-affine4",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-single-eos",
         "gemma4-checkpoint",
         "image-video"
@@ -10824,6 +10900,7 @@
       "recipe": "gemma4-26b-a4b-media-mlx-base-affine5",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-single-eos",
         "gemma4-checkpoint",
         "image-video"
@@ -10850,6 +10927,7 @@
       "recipe": "gemma4-26b-a4b-media-mlx-base-affine6",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-single-eos",
         "gemma4-checkpoint",
         "image-video"
@@ -10876,6 +10954,7 @@
       "recipe": "gemma4-26b-a4b-media-mlx-base-affine8",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-single-eos",
         "gemma4-checkpoint",
         "image-video"
@@ -10902,6 +10981,7 @@
       "recipe": "gemma4-e2b-media-mlx-bf16",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -10939,6 +11019,7 @@
       "recipe": "gemma4-e2b-media-mlx-affine4",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -10966,6 +11047,7 @@
       "recipe": "gemma4-e2b-media-mlx-affine5",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -10993,6 +11075,7 @@
       "recipe": "gemma4-e2b-media-mlx-affine6",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -11020,6 +11103,7 @@
       "recipe": "gemma4-e2b-media-mlx-affine8",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -11047,6 +11131,7 @@
       "recipe": "gemma4-e4b-media-mlx-bf16",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -11084,6 +11169,7 @@
       "recipe": "gemma4-e4b-media-mlx-affine4",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -11111,6 +11197,7 @@
       "recipe": "gemma4-e4b-media-mlx-affine5",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -11138,6 +11225,7 @@
       "recipe": "gemma4-e4b-media-mlx-affine6",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -11165,6 +11253,7 @@
       "recipe": "gemma4-e4b-media-mlx-affine8",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -11192,6 +11281,7 @@
       "recipe": "gemma4-26b-a4b-media-mlx-bf16",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -11367,6 +11457,7 @@
       "recipe": "gemma4-e2b-media-mlx-base-bf16",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -11394,6 +11485,7 @@
       "recipe": "gemma4-e2b-media-mlx-base-affine4",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -11421,6 +11513,7 @@
       "recipe": "gemma4-e2b-media-mlx-base-affine5",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -11448,6 +11541,7 @@
       "recipe": "gemma4-e2b-media-mlx-base-affine6",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -11475,6 +11569,7 @@
       "recipe": "gemma4-e2b-media-mlx-base-affine8",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -11502,6 +11597,7 @@
       "recipe": "gemma4-e4b-media-mlx-base-bf16",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -11529,6 +11625,7 @@
       "recipe": "gemma4-e4b-media-mlx-base-affine4",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -11556,6 +11653,7 @@
       "recipe": "gemma4-e4b-media-mlx-base-affine5",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -11583,6 +11681,7 @@
       "recipe": "gemma4-e4b-media-mlx-base-affine6",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -11610,6 +11709,7 @@
       "recipe": "gemma4-e4b-media-mlx-base-affine8",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -11637,6 +11737,7 @@
       "recipe": "gemma4-e2b-media-mlx-mxfp4",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -11664,6 +11765,7 @@
       "recipe": "gemma4-e2b-media-mlx-base-mxfp4",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -11691,6 +11793,7 @@
       "recipe": "gemma4-e4b-media-mlx-mxfp4",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -11718,6 +11821,7 @@
       "recipe": "gemma4-unified-media-mlx-mxfp4",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -11745,6 +11849,7 @@
       "recipe": "gemma4-unified-media-mlx-base-mxfp4",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-single-eos",
@@ -11773,6 +11878,7 @@
       "recipe": "gemma4-26b-a4b-media-mlx-mxfp4",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -11798,6 +11904,7 @@
       "recipe": "gemma4-26b-a4b-media-mlx-base-mxfp4",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-single-eos",
         "gemma4-checkpoint",
         "image-video"
@@ -11824,6 +11931,7 @@
       "recipe": "gemma4-31b-media-mlx-mxfp4",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -11950,6 +12058,7 @@
       "recipe": "inkling-small-media-safetensors-bf16",
       "reference_inputs": ["image", "audio", "audio-tail", "text", "target", "draft", "draft-cache"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "cached-mtp",
@@ -11981,6 +12090,7 @@
       "recipe": "inkling-small-media-safetensors-nvfp4",
       "reference_inputs": ["image", "audio", "audio-tail", "text", "target", "draft", "draft-cache"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "cached-mtp",
@@ -12010,6 +12120,7 @@
       "recipe": "inkling-small-media-safetensors-mlx-mxfp4",
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "inkling-checkpoint",
         "image-video",
@@ -12036,6 +12147,7 @@
       "recipe": "inkling-small-gguf-bf16",
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12072,6 +12184,7 @@
       "recipe": "inkling-small-gguf-q8-0",
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12104,6 +12217,7 @@
       "recipe": "inkling-small-gguf-mxfp4-moe",
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12134,6 +12248,7 @@
       "recipe": "inkling-small-gguf-ud-iq1-m",
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12162,6 +12277,7 @@
       "recipe": "inkling-small-gguf-ud-iq1-s",
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12190,6 +12306,7 @@
       "recipe": "inkling-small-gguf-ud-iq2-m",
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12218,6 +12335,7 @@
       "recipe": "inkling-small-gguf-ud-iq2-xxs",
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12246,6 +12364,7 @@
       "recipe": "inkling-small-gguf-ud-iq3-s",
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12275,6 +12394,7 @@
       "recipe": "inkling-small-gguf-ud-iq3-xxs",
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12303,6 +12423,7 @@
       "recipe": "inkling-small-gguf-ud-iq4-nl",
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12332,6 +12453,7 @@
       "recipe": "inkling-small-gguf-ud-iq4-xs",
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12361,6 +12483,7 @@
       "recipe": "inkling-small-gguf-ud-q2-k-xl",
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12389,6 +12512,7 @@
       "recipe": "inkling-small-gguf-ud-q3-k-m",
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12418,6 +12542,7 @@
       "recipe": "inkling-small-gguf-ud-q3-k-xl",
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12447,6 +12572,7 @@
       "recipe": "inkling-small-gguf-ud-q4-k-m",
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12477,6 +12603,7 @@
       "recipe": "inkling-small-gguf-ud-q4-k-s",
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12507,6 +12634,7 @@
       "recipe": "inkling-small-gguf-ud-q4-k-xl",
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12537,6 +12665,7 @@
       "recipe": "inkling-small-gguf-ud-q5-k-m",
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12567,6 +12696,7 @@
       "recipe": "inkling-small-gguf-ud-q5-k-s",
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12597,6 +12727,7 @@
       "recipe": "inkling-small-gguf-ud-q5-k-xl",
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12627,6 +12758,7 @@
       "recipe": "inkling-small-gguf-ud-q6-k",
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12658,6 +12790,7 @@
       "recipe": "inkling-small-gguf-ud-q6-k-xl",
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12689,6 +12822,7 @@
       "recipe": "inkling-small-gguf-ud-q8-k-xl",
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12721,6 +12855,7 @@
       "recipe": "inkling-small-projector-f16",
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12757,6 +12892,7 @@
       "recipe": "inkling-small-projector-f32",
       "reference_inputs": ["image", "audio", "audio-tail", "text"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "inkling-checkpoint",
@@ -12793,6 +12929,7 @@
       "recipe": "inkling2-mini-mixed",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "visual-processor",
         "inkling2-checkpoint",
         "image-video"
       ],
@@ -12819,6 +12956,7 @@
       "recipe": "inkling2-mini-gguf-bf16",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "visual-processor",
         "inkling2-checkpoint",
         "image-video"
       ],
@@ -12851,6 +12989,7 @@
       "recipe": "inkling2-mini-gguf-q8-0",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "visual-processor",
         "inkling2-checkpoint",
         "image-video"
       ],
@@ -12875,6 +13014,7 @@
       "recipe": "inkling2-mini-gguf-iq4-nl",
       "reference_inputs": ["text", "image", "target", "draft"],
       "tags": [
+        "visual-processor",
         "inkling2-checkpoint",
         "image-video",
         "embedded-prediction"
@@ -12917,6 +13057,7 @@
       "recipe": "inkling2-mini-gguf-nvfp4",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "visual-processor",
         "inkling2-checkpoint",
         "image-video"
       ],
@@ -12941,6 +13082,7 @@
       "recipe": "inkling2-mini-unsloth-gguf-ud-iq1-m",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "visual-processor",
         "inkling2-checkpoint",
         "image-video"
       ],
@@ -12965,6 +13107,7 @@
       "recipe": "inkling2-mini-unsloth-gguf-ud-iq1-s",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "visual-processor",
         "inkling2-checkpoint",
         "image-video"
       ],
@@ -12989,6 +13132,7 @@
       "recipe": "inkling2-mini-unsloth-gguf-ud-iq2-xxs",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "visual-processor",
         "inkling2-checkpoint",
         "image-video"
       ],
@@ -13013,6 +13157,7 @@
       "recipe": "inkling2-mini-unsloth-gguf-ud-iq3-xxs",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "visual-processor",
         "inkling2-checkpoint",
         "image-video"
       ],
@@ -13037,6 +13182,7 @@
       "recipe": "inkling2-mini-unsloth-gguf-ud-iq4-xs",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "visual-processor",
         "inkling2-checkpoint",
         "image-video"
       ],
@@ -13061,6 +13207,7 @@
       "recipe": "inkling2-mini-unsloth-gguf-ud-q2-k-xl",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "visual-processor",
         "inkling2-checkpoint",
         "image-video"
       ],
@@ -13085,6 +13232,7 @@
       "recipe": "inkling2-mini-unsloth-gguf-ud-q3-k-xl",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "visual-processor",
         "inkling2-checkpoint",
         "image-video"
       ],
@@ -13109,6 +13257,7 @@
       "recipe": "inkling2-mini-unsloth-gguf-ud-q4-k-m",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "visual-processor",
         "inkling2-checkpoint",
         "image-video"
       ],
@@ -13133,6 +13282,7 @@
       "recipe": "inkling2-mini-unsloth-gguf-ud-q4-k-xl",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "visual-processor",
         "inkling2-checkpoint",
         "image-video"
       ],
@@ -13157,6 +13307,7 @@
       "recipe": "inkling2-mini-unsloth-gguf-ud-q8-k-xl",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "visual-processor",
         "inkling2-checkpoint",
         "image-video"
       ],
@@ -13181,6 +13332,7 @@
       "recipe": "inkling2-mini-legacy-unsloth-gguf-ud-iq1-m",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "visual-processor",
         "inkling2-checkpoint",
         "image-video"
       ],
@@ -13205,6 +13357,7 @@
       "recipe": "inkling2-mini-legacy-unsloth-gguf-ud-iq1-s",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "visual-processor",
         "inkling2-checkpoint",
         "image-video"
       ],
@@ -13229,6 +13382,7 @@
       "recipe": "inkling2-mini-legacy-unsloth-gguf-ud-iq2-xxs",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "visual-processor",
         "inkling2-checkpoint",
         "image-video"
       ],
@@ -13253,6 +13407,7 @@
       "recipe": "inkling2-mini-legacy-unsloth-gguf-ud-iq3-xxs",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "visual-processor",
         "inkling2-checkpoint",
         "image-video"
       ],
@@ -13277,6 +13432,7 @@
       "recipe": "inkling2-mini-legacy-unsloth-gguf-ud-iq4-xs",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "visual-processor",
         "inkling2-checkpoint",
         "image-video"
       ],
@@ -13301,6 +13457,7 @@
       "recipe": "inkling2-mini-legacy-unsloth-gguf-ud-q2-k-xl",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "visual-processor",
         "inkling2-checkpoint",
         "image-video"
       ],
@@ -13325,6 +13482,7 @@
       "recipe": "inkling2-mini-legacy-unsloth-gguf-ud-q3-k-xl",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "visual-processor",
         "inkling2-checkpoint",
         "image-video"
       ],
@@ -13349,6 +13507,7 @@
       "recipe": "inkling2-mini-legacy-unsloth-gguf-ud-q4-k-m",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "visual-processor",
         "inkling2-checkpoint",
         "image-video"
       ],
@@ -13373,6 +13532,7 @@
       "recipe": "inkling2-mini-legacy-unsloth-gguf-ud-q4-k-xl",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "visual-processor",
         "inkling2-checkpoint",
         "image-video"
       ],
@@ -13397,6 +13557,7 @@
       "recipe": "inkling2-mini-legacy-unsloth-gguf-ud-q8-k-xl",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "visual-processor",
         "inkling2-checkpoint",
         "image-video"
       ],
@@ -13421,6 +13582,7 @@
       "recipe": "inkling2-mini-projector-f32",
       "reference_inputs": ["image", "text"],
       "tags": [
+        "visual-processor",
         "inkling2-checkpoint",
         "image-video"
       ],
@@ -13452,6 +13614,7 @@
       "recipe": "inkling2-mini-dspark-bf16",
       "reference_inputs": ["image", "target", "draft"],
       "tags": [
+        "visual-processor",
         "inkling2-checkpoint",
         "embedded-prediction",
         "image-video"
@@ -13480,6 +13643,7 @@
       "recipe": "inkling2-mini-dspark-mlx-sidecar-bf16",
       "reference_inputs": ["image", "target", "draft"],
       "tags": [
+        "visual-processor",
         "inkling2-checkpoint",
         "embedded-prediction",
         "image-video"
@@ -13534,6 +13698,7 @@
       "recipe": "inkling2-mini-dspark-mlx-readout-6bit",
       "reference_inputs": ["image", "target", "draft"],
       "tags": [
+        "visual-processor",
         "inkling2-checkpoint",
         "embedded-prediction",
         "gguf-target",
@@ -13578,6 +13743,7 @@
       "recipe": "inkling2-mini-dspark-mlx-readout-8bit",
       "reference_inputs": ["image", "target", "draft"],
       "tags": [
+        "visual-processor",
         "inkling2-checkpoint",
         "embedded-prediction",
         "gguf-target",
@@ -13633,6 +13799,7 @@
       "recipe": "inkling2-mini-dspark-mlx-vocabulary-4bit",
       "reference_inputs": ["image", "target", "draft"],
       "tags": [
+        "visual-processor",
         "inkling2-checkpoint",
         "embedded-prediction",
         "image-video"
@@ -13672,6 +13839,7 @@
       "recipe": "inkling2-mini-dspark-mlx-vocabulary-optiq",
       "reference_inputs": ["image", "target", "draft"],
       "tags": [
+        "visual-processor",
         "inkling2-checkpoint",
         "embedded-prediction",
         "image-video"
@@ -13711,6 +13879,7 @@
       "recipe": "inkling2-mini-dspark-mlx-vocabulary-6bit",
       "reference_inputs": ["image", "target", "draft"],
       "tags": [
+        "visual-processor",
         "inkling2-checkpoint",
         "embedded-prediction",
         "image-video"
@@ -13749,6 +13918,7 @@
       "recipe": "inkling2-mini-dspark-mlx-vocabulary-8bit",
       "reference_inputs": ["image", "target", "draft"],
       "tags": [
+        "visual-processor",
         "inkling2-checkpoint",
         "embedded-prediction",
         "image-video"
@@ -13798,6 +13968,7 @@
       "recipe": "inkling2-mini-mlx-4bit",
       "reference_inputs": ["text", "image", "target", "draft"],
       "tags": [
+        "visual-processor",
         "inkling2-checkpoint",
         "embedded-prediction",
         "image"
@@ -13827,6 +13998,7 @@
       "recipe": "inkling2-mini-mlx-optiq-4bit",
       "reference_inputs": ["text", "image", "target", "draft"],
       "tags": [
+        "visual-processor",
         "inkling2-checkpoint",
         "embedded-prediction",
         "image"
@@ -13856,6 +14028,7 @@
       "recipe": "inkling2-mini-mlx-oq2-5e-mtp",
       "reference_inputs": ["text", "image", "target", "draft"],
       "tags": [
+        "visual-processor",
         "draft-media",
         "draft-attachment-replacement",
         "draft-text-edits",
@@ -13888,6 +14061,7 @@
       "recipe": "inkling2-mini-mlx-oq3e-mtp",
       "reference_inputs": ["text", "image", "target", "draft"],
       "tags": [
+        "visual-processor",
         "draft-media",
         "draft-attachment-replacement",
         "draft-text-edits",
@@ -13920,6 +14094,7 @@
       "recipe": "inkling2-mini-mlx-oq4e-mtp",
       "reference_inputs": ["text", "image", "target", "draft"],
       "tags": [
+        "visual-processor",
         "draft-media",
         "draft-attachment-replacement",
         "draft-text-edits",
@@ -13953,6 +14128,7 @@
       "recipe": "inkling2-mini-dspark-gguf-legacy-bf16",
       "reference_inputs": ["image", "target", "draft"],
       "tags": [
+        "visual-processor",
         "inkling2-checkpoint",
         "embedded-prediction",
         "image-video"
@@ -13993,6 +14169,7 @@
       "recipe": "inkling2-mini-dspark-gguf-legacy-q8-0",
       "reference_inputs": ["image", "target", "draft"],
       "tags": [
+        "visual-processor",
         "inkling2-checkpoint",
         "embedded-prediction",
         "image-video"
@@ -14033,6 +14210,7 @@
       "recipe": "inkling2-mini-dspark-gguf-mainline-bf16",
       "reference_inputs": ["image", "target", "draft"],
       "tags": [
+        "visual-processor",
         "inkling2-checkpoint",
         "inkling2-dspark-mainline",
         "embedded-prediction",
@@ -14074,6 +14252,7 @@
       "recipe": "inkling2-mini-dspark-gguf-mainline-q8-0",
       "reference_inputs": ["image", "target", "draft"],
       "tags": [
+        "visual-processor",
         "inkling2-checkpoint",
         "inkling2-dspark-mainline",
         "embedded-prediction",
@@ -14491,8 +14670,9 @@
       "quantization": "BF16",
       "recipe": "lfm3-omni-gguf-bf16",
       "exclusive": true,
-      "reference_inputs": ["text", "speech", "depth", "feedback", "codec", "vision-image", "vision-video"],
+      "reference_inputs": ["text", "speech", "depth", "feedback", "codec", "vision-image", "vision-video", "omni-image", "omni-video"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "lfm3-checkpoint",
         "lfm3-audio",
@@ -14521,8 +14701,9 @@
       "quantization": "F16",
       "recipe": "lfm3-omni-gguf-f16",
       "exclusive": true,
-      "reference_inputs": ["text", "speech", "depth", "feedback", "codec", "vision-image", "vision-video"],
+      "reference_inputs": ["text", "speech", "depth", "feedback", "codec", "vision-image", "vision-video", "omni-image", "omni-video"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "lfm3-checkpoint",
         "lfm3-audio",
@@ -14551,8 +14732,9 @@
       "quantization": "Q4_0",
       "recipe": "lfm3-omni-gguf-q4-0",
       "exclusive": true,
-      "reference_inputs": ["text", "speech", "depth", "feedback", "codec", "vision-image", "vision-video"],
+      "reference_inputs": ["text", "speech", "depth", "feedback", "codec", "vision-image", "vision-video", "omni-image", "omni-video"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "lfm3-checkpoint",
         "lfm3-audio",
@@ -14581,8 +14763,9 @@
       "quantization": "Q4_K_M",
       "recipe": "lfm3-omni-gguf-q4-k-m",
       "exclusive": true,
-      "reference_inputs": ["text", "speech", "depth", "feedback", "codec", "vision-image", "vision-video"],
+      "reference_inputs": ["text", "speech", "depth", "feedback", "codec", "vision-image", "vision-video", "omni-image", "omni-video"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "lfm3-checkpoint",
         "lfm3-audio",
@@ -14611,8 +14794,9 @@
       "quantization": "Q8_0",
       "recipe": "lfm3-omni-gguf-q8-0",
       "exclusive": true,
-      "reference_inputs": ["text", "speech", "depth", "feedback", "codec", "vision-image", "vision-video"],
+      "reference_inputs": ["text", "speech", "depth", "feedback", "codec", "vision-image", "vision-video", "omni-image", "omni-video"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "lfm3-checkpoint",
         "lfm3-audio",
@@ -14864,6 +15048,7 @@
       "recipe": "lfm3-vl-gguf-bf16",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "lfm3-checkpoint",
         "lfm3-vision",
         "image-video"
@@ -14889,6 +15074,7 @@
       "recipe": "lfm3-vl-gguf-f16",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "lfm3-checkpoint",
         "lfm3-vision",
         "image-video"
@@ -14914,6 +15100,7 @@
       "recipe": "lfm3-vl-gguf-q4-k-m",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "lfm3-checkpoint",
         "lfm3-vision",
         "image-video"
@@ -14939,6 +15126,7 @@
       "recipe": "lfm3-vl-gguf-q5-k-m",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "lfm3-checkpoint",
         "lfm3-vision",
         "image-video"
@@ -14964,6 +15152,7 @@
       "recipe": "lfm3-vl-gguf-q6-k",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "lfm3-checkpoint",
         "lfm3-vision",
         "image-video"
@@ -14989,6 +15178,7 @@
       "recipe": "lfm3-vl-gguf-q8-0",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "lfm3-checkpoint",
         "lfm3-vision",
         "image-video"
@@ -15014,6 +15204,7 @@
       "recipe": "lfm3-vl-gguf-nvfp4",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "lfm3-checkpoint",
         "lfm3-vision",
         "image-video"
@@ -15039,6 +15230,7 @@
       "recipe": "lfm3-vl-gguf-qad-q4-0",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "lfm3-checkpoint",
         "lfm3-vision",
         "image-video"
@@ -15064,6 +15256,7 @@
       "recipe": "lfm3-vl-bf16",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "draft-media",
         "draft-attachment-replacement",
         "draft-text-edits",
@@ -15092,6 +15285,7 @@
       "recipe": "lfm3-vl-mlx-optiq-4bit",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "lfm3-checkpoint",
         "lfm3-vision",
         "image-video"
@@ -15417,6 +15611,7 @@
       "recipe": "muse-glimmer-text-bf16",
       "reference_inputs": ["image", "video", "text"],
       "tags": [
+        "visual-processor",
         "muse-checkpoint",
         "image-video"
       ],
@@ -15839,6 +16034,7 @@
       "recipe": "muse-glimmer-projector-ggml-org-q8-0",
       "reference_inputs": ["image"],
       "tags": [
+        "visual-processor",
         "muse-checkpoint",
         "image-video"
       ],
@@ -15863,6 +16059,7 @@
       "recipe": "muse-glimmer-projector-unsloth-q8-0",
       "reference_inputs": ["image"],
       "tags": [
+        "visual-processor",
         "muse-checkpoint",
         "image-video"
       ],
@@ -15887,6 +16084,7 @@
       "recipe": "muse-glimmer-projector-unsloth-kquant",
       "reference_inputs": ["image"],
       "tags": [
+        "visual-processor",
         "muse-checkpoint",
         "image-video"
       ],
@@ -15911,6 +16109,7 @@
       "recipe": "muse-glimmer-mlx-affine4",
       "reference_inputs": ["image", "video", "text"],
       "tags": [
+        "visual-processor",
         "muse-checkpoint",
         "image-video"
       ],
@@ -15938,6 +16137,7 @@
       "recipe": "muse-glimmer-mlx-affine5",
       "reference_inputs": ["image", "video", "text"],
       "tags": [
+        "visual-processor",
         "muse-checkpoint",
         "image-video"
       ],
@@ -15965,6 +16165,7 @@
       "recipe": "muse-glimmer-mlx-affine6",
       "reference_inputs": ["image", "video", "text"],
       "tags": [
+        "visual-processor",
         "muse-checkpoint",
         "image-video"
       ],
@@ -15992,6 +16193,7 @@
       "recipe": "muse-glimmer-mlx-affine8",
       "reference_inputs": ["image", "video", "text"],
       "tags": [
+        "visual-processor",
         "muse-checkpoint",
         "image-video"
       ],
@@ -16019,6 +16221,7 @@
       "recipe": "muse-glimmer-mlx-optiq4",
       "reference_inputs": ["image", "video", "text"],
       "tags": [
+        "visual-processor",
         "muse-checkpoint",
         "image-video"
       ],
@@ -16045,6 +16248,7 @@
       "recipe": "muse-glimmer-mlx-mxfp4",
       "reference_inputs": ["image", "video", "text"],
       "tags": [
+        "visual-processor",
         "muse-checkpoint",
         "image-video"
       ],
@@ -16072,6 +16276,7 @@
       "recipe": "muse-glimmer-mlx-mxfp8",
       "reference_inputs": ["image", "video", "text"],
       "tags": [
+        "visual-processor",
         "muse-checkpoint",
         "image-video"
       ],
@@ -16099,6 +16304,7 @@
       "recipe": "muse-glimmer-mlx-nvfp4",
       "reference_inputs": ["image", "video", "text"],
       "tags": [
+        "visual-processor",
         "muse-checkpoint",
         "image-video"
       ],
@@ -16126,6 +16332,7 @@
       "recipe": "muse-glimmer-projector-ggml-org-bf16",
       "reference_inputs": ["image"],
       "tags": [
+        "visual-processor",
         "muse-checkpoint",
         "image-video"
       ],
@@ -16150,6 +16357,7 @@
       "recipe": "muse-glimmer-projector-unsloth-bf16",
       "reference_inputs": ["image"],
       "tags": [
+        "visual-processor",
         "muse-checkpoint",
         "image-video"
       ],
@@ -16679,6 +16887,7 @@
       "recipe": "muse-spark-projector-gguf-bf16",
       "reference_inputs": ["image", "audio"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "muse-checkpoint",
@@ -16712,6 +16921,7 @@
       "recipe": "muse-spark-projector-gguf-f16",
       "reference_inputs": ["image", "audio"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "muse-checkpoint",
@@ -16745,6 +16955,7 @@
       "recipe": "muse-spark-projector-gguf-q8-0",
       "reference_inputs": ["image", "audio"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "muse-checkpoint",
@@ -16778,6 +16989,7 @@
       "recipe": "muse-spark-media-bf16",
       "reference_inputs": ["image", "video", "audio", "text"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "draft-media",
@@ -16808,6 +17020,7 @@
       "recipe": "muse-spark-text-nvfp4",
       "reference_inputs": ["image", "video", "audio", "text"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "muse-checkpoint",
@@ -16845,6 +17058,7 @@
       "recipe": "muse-spark-unsloth-nvfp4",
       "reference_inputs": ["image", "video", "audio", "text"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "muse-checkpoint",
@@ -18556,6 +18770,7 @@
       "recipe": "qwen3-vl-bf16",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "draft-media",
         "draft-attachment-replacement",
         "draft-text-edits",
@@ -18585,6 +18800,7 @@
       "recipe": "qwen3-vl-gguf-q8-0",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-vision",
         "image-video"
@@ -18610,6 +18826,7 @@
       "recipe": "qwen3-vl-unsloth-bf16",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-vision",
         "image-video"
@@ -18635,6 +18852,7 @@
       "recipe": "qwen3-vl-unsloth-iq4-nl",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-vision",
         "image-video"
@@ -18660,6 +18878,7 @@
       "recipe": "qwen3-vl-unsloth-iq4-xs",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-vision",
         "image-video"
@@ -18685,6 +18904,7 @@
       "recipe": "qwen3-vl-unsloth-q2-k",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-vision",
         "image-video"
@@ -18710,6 +18930,7 @@
       "recipe": "qwen3-vl-unsloth-q2-k-l",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-vision",
         "image-video"
@@ -18735,6 +18956,7 @@
       "recipe": "qwen3-vl-unsloth-q3-k-m",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-vision",
         "image-video"
@@ -18760,6 +18982,7 @@
       "recipe": "qwen3-vl-unsloth-q3-k-s",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-vision",
         "image-video"
@@ -18785,6 +19008,7 @@
       "recipe": "qwen3-vl-unsloth-q4-0",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-vision",
         "image-video"
@@ -18810,6 +19034,7 @@
       "recipe": "qwen3-vl-unsloth-q4-1",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-vision",
         "image-video"
@@ -18835,6 +19060,7 @@
       "recipe": "qwen3-vl-unsloth-q4-k-m",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-vision",
         "image-video"
@@ -18860,6 +19086,7 @@
       "recipe": "qwen3-vl-unsloth-q4-k-s",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-vision",
         "image-video"
@@ -18885,6 +19112,7 @@
       "recipe": "qwen3-vl-unsloth-q5-k-m",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-vision",
         "image-video"
@@ -18910,6 +19138,7 @@
       "recipe": "qwen3-vl-unsloth-q5-k-s",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-vision",
         "image-video"
@@ -18935,6 +19164,7 @@
       "recipe": "qwen3-vl-unsloth-q6-k",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-vision",
         "image-video"
@@ -18960,6 +19190,7 @@
       "recipe": "qwen3-vl-unsloth-q8-0",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-vision",
         "image-video"
@@ -18985,6 +19216,7 @@
       "recipe": "qwen3-vl-unsloth-ud-iq1-m",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-vision",
         "image-video"
@@ -19010,6 +19242,7 @@
       "recipe": "qwen3-vl-unsloth-ud-iq1-s",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-vision",
         "image-video"
@@ -19035,6 +19268,7 @@
       "recipe": "qwen3-vl-unsloth-ud-iq2-m",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-vision",
         "image-video"
@@ -19060,6 +19294,7 @@
       "recipe": "qwen3-vl-unsloth-ud-iq2-xxs",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-vision",
         "image-video"
@@ -19085,6 +19320,7 @@
       "recipe": "qwen3-vl-unsloth-ud-iq3-xxs",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-vision",
         "image-video"
@@ -19110,6 +19346,7 @@
       "recipe": "qwen3-vl-unsloth-ud-q2-k-xl",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-vision",
         "image-video"
@@ -19135,6 +19372,7 @@
       "recipe": "qwen3-vl-unsloth-ud-q3-k-xl",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-vision",
         "image-video"
@@ -19160,6 +19398,7 @@
       "recipe": "qwen3-vl-unsloth-ud-q4-k-xl",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-vision",
         "image-video"
@@ -19185,6 +19424,7 @@
       "recipe": "qwen3-vl-unsloth-ud-q5-k-xl",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-vision",
         "image-video"
@@ -19210,6 +19450,7 @@
       "recipe": "qwen3-vl-unsloth-ud-q6-k-xl",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-vision",
         "image-video"
@@ -19235,6 +19476,7 @@
       "recipe": "qwen3-vl-unsloth-ud-q8-k-xl",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-vision",
         "image-video"
@@ -19260,6 +19502,7 @@
       "recipe": "qwen3-vl-unsloth-projector-bf16",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-vision",
         "image-video"
@@ -19285,6 +19528,7 @@
       "recipe": "qwen3-vl-unsloth-projector-f16",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-vision",
         "image-video"
@@ -19310,6 +19554,7 @@
       "recipe": "qwen3-vl-unsloth-projector-f32",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-vision",
         "image-video"
@@ -19335,6 +19580,7 @@
       "recipe": "qwen3-vl-moe-bf16",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-vision",
         "image-video"
@@ -19361,6 +19607,7 @@
       "recipe": "qwen3-vl-moe-gguf-q8-0",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-vision",
         "image-video"
@@ -19386,6 +19633,7 @@
       "recipe": "qwen35-bf16",
       "reference_inputs": ["image", "video", "target", "draft", "draft-cache"],
       "tags": [
+        "visual-processor",
         "cached-mtp",
         "draft-media",
         "draft-attachment-replacement",
@@ -19419,6 +19667,7 @@
       "recipe": "qwen35-moe-bf16",
       "reference_inputs": ["image", "video", "target", "draft", "draft-cache"],
       "tags": [
+        "visual-processor",
         "cached-mtp",
         "qwen-checkpoint",
         "qwen-vision",
@@ -19448,6 +19697,7 @@
       "recipe": "qwen35-moe-fp8",
       "reference_inputs": ["image", "video", "target", "draft", "draft-cache"],
       "tags": [
+        "visual-processor",
         "cached-mtp",
         "qwen-checkpoint",
         "qwen-vision",
@@ -19479,6 +19729,7 @@
       "recipe": "qwen35-mlx-affine4",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -19506,6 +19757,7 @@
       "recipe": "qwen35-mlx-affine8",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -19533,6 +19785,7 @@
       "recipe": "qwen35-mlx-optiq4",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -19561,6 +19814,7 @@
       "recipe": "qwen35-ggml-org-dense-bf16",
       "reference_inputs": ["image", "video", "target", "draft", "draft-cache"],
       "tags": [
+        "visual-processor",
         "cached-mtp",
         "qwen-checkpoint",
         "qwen-hybrid",
@@ -19589,6 +19843,7 @@
       "recipe": "qwen35-ggml-org-dense-q4-0",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -19615,6 +19870,7 @@
       "recipe": "qwen35-ggml-org-dense-q8-0",
       "reference_inputs": ["image", "video", "target", "draft", "draft-cache"],
       "tags": [
+        "visual-processor",
         "cached-mtp",
         "qwen-checkpoint",
         "qwen-hybrid",
@@ -19643,6 +19899,7 @@
       "recipe": "qwen35-ggml-org-moe-q8-0",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -19669,6 +19926,7 @@
       "recipe": "qwen35-unsloth-dense-bf16",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -19695,6 +19953,7 @@
       "recipe": "qwen35-unsloth-dense-iq4-nl",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -19721,6 +19980,7 @@
       "recipe": "qwen35-unsloth-dense-iq4-xs",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -19747,6 +20007,7 @@
       "recipe": "qwen35-unsloth-dense-q3-k-m",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -19773,6 +20034,7 @@
       "recipe": "qwen35-unsloth-dense-q3-k-s",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -19799,6 +20061,7 @@
       "recipe": "qwen35-unsloth-dense-q4-0",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -19825,6 +20088,7 @@
       "recipe": "qwen35-unsloth-dense-q4-1",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -19851,6 +20115,7 @@
       "recipe": "qwen35-unsloth-dense-q4-k-m",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -19877,6 +20142,7 @@
       "recipe": "qwen35-unsloth-dense-q4-k-s",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -19903,6 +20169,7 @@
       "recipe": "qwen35-unsloth-dense-q5-k-m",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -19929,6 +20196,7 @@
       "recipe": "qwen35-unsloth-dense-q5-k-s",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -19955,6 +20223,7 @@
       "recipe": "qwen35-unsloth-dense-q6-k",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -19981,6 +20250,7 @@
       "recipe": "qwen35-unsloth-dense-q8-0",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -20007,6 +20277,7 @@
       "recipe": "qwen35-unsloth-dense-ud-iq2-m",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -20033,6 +20304,7 @@
       "recipe": "qwen35-unsloth-dense-ud-iq2-xxs",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -20059,6 +20331,7 @@
       "recipe": "qwen35-unsloth-dense-ud-iq3-xxs",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -20085,6 +20358,7 @@
       "recipe": "qwen35-unsloth-dense-ud-q2-k-xl",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -20111,6 +20385,7 @@
       "recipe": "qwen35-unsloth-dense-ud-q3-k-xl",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -20137,6 +20412,7 @@
       "recipe": "qwen35-unsloth-dense-ud-q4-k-xl",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -20163,6 +20439,7 @@
       "recipe": "qwen35-unsloth-dense-ud-q5-k-xl",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -20189,6 +20466,7 @@
       "recipe": "qwen35-unsloth-dense-ud-q6-k-xl",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -20215,6 +20493,7 @@
       "recipe": "qwen35-unsloth-dense-ud-q8-k-xl",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -20241,6 +20520,7 @@
       "recipe": "qwen35-unsloth-moe-bf16",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -20268,6 +20548,7 @@
       "recipe": "qwen35-unsloth-moe-mxfp4-moe",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -20294,6 +20575,7 @@
       "recipe": "qwen35-unsloth-moe-q3-k-m",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -20320,6 +20602,7 @@
       "recipe": "qwen35-unsloth-moe-q3-k-s",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -20346,6 +20629,7 @@
       "recipe": "qwen35-unsloth-moe-q4-k-m",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -20372,6 +20656,7 @@
       "recipe": "qwen35-unsloth-moe-q4-k-s",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -20398,6 +20683,7 @@
       "recipe": "qwen35-unsloth-moe-q5-k-m",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -20424,6 +20710,7 @@
       "recipe": "qwen35-unsloth-moe-q5-k-s",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -20450,6 +20737,7 @@
       "recipe": "qwen35-unsloth-moe-q6-k",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -20476,6 +20764,7 @@
       "recipe": "qwen35-unsloth-moe-q8-0",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -20502,6 +20791,7 @@
       "recipe": "qwen35-unsloth-moe-ud-iq2-m",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -20528,6 +20818,7 @@
       "recipe": "qwen35-unsloth-moe-ud-iq2-xxs",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -20554,6 +20845,7 @@
       "recipe": "qwen35-unsloth-moe-ud-iq3-s",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -20580,6 +20872,7 @@
       "recipe": "qwen35-unsloth-moe-ud-iq3-xxs",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -20606,6 +20899,7 @@
       "recipe": "qwen35-unsloth-moe-ud-iq4-nl",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -20632,6 +20926,7 @@
       "recipe": "qwen35-unsloth-moe-ud-iq4-xs",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -20658,6 +20953,7 @@
       "recipe": "qwen35-unsloth-moe-ud-q2-k-xl",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -20684,6 +20980,7 @@
       "recipe": "qwen35-unsloth-moe-ud-q3-k-xl",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -20710,6 +21007,7 @@
       "recipe": "qwen35-unsloth-moe-ud-q4-k-l",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -20736,6 +21034,7 @@
       "recipe": "qwen35-unsloth-moe-ud-q4-k-xl",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -20762,6 +21061,7 @@
       "recipe": "qwen35-unsloth-moe-ud-q5-k-xl",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -20788,6 +21088,7 @@
       "recipe": "qwen35-unsloth-moe-ud-q6-k-s",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -20814,6 +21115,7 @@
       "recipe": "qwen35-unsloth-moe-ud-q6-k-xl",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -20840,6 +21142,7 @@
       "recipe": "qwen35-unsloth-moe-ud-q8-k-xl",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -20866,6 +21169,7 @@
       "recipe": "qwen35-moe-mlx-optiq4",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -21333,6 +21637,7 @@
       "recipe": "gemma4-26b-a4b-media-mlx-base-mxfp8",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-single-eos",
         "gemma4-checkpoint",
         "image-video"
@@ -21359,6 +21664,7 @@
       "recipe": "gemma4-26b-a4b-media-mlx-base-nvfp4",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-single-eos",
         "gemma4-checkpoint",
         "image-video"
@@ -21385,6 +21691,7 @@
       "recipe": "gemma4-26b-a4b-media-mlx-mxfp8",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -21410,6 +21717,7 @@
       "recipe": "gemma4-26b-a4b-media-mlx-nvfp4",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -21435,6 +21743,7 @@
       "recipe": "gemma4-26b-a4b-media-mlx-optiq4",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -21460,6 +21769,7 @@
       "recipe": "gemma4-26b-a4b-media-mlx-qat-affine4",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-multiple-eos",
         "gemma4-checkpoint",
         "image-video"
@@ -21486,6 +21796,7 @@
       "recipe": "gemma4-26b-a4b-media-mlx-qat-affine4-g32",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -21510,6 +21821,7 @@
       "recipe": "gemma4-26b-a4b-media-mlx-qat-affine5",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-multiple-eos",
         "gemma4-checkpoint",
         "image-video"
@@ -21536,6 +21848,7 @@
       "recipe": "gemma4-26b-a4b-media-mlx-qat-affine6",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-multiple-eos",
         "gemma4-checkpoint",
         "image-video"
@@ -21562,6 +21875,7 @@
       "recipe": "gemma4-26b-a4b-media-mlx-qat-affine8",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-multiple-eos",
         "gemma4-checkpoint",
         "image-video"
@@ -21588,6 +21902,7 @@
       "recipe": "gemma4-26b-a4b-media-mlx-qat-mxfp4",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-multiple-eos",
         "gemma4-checkpoint",
         "image-video"
@@ -21614,6 +21929,7 @@
       "recipe": "gemma4-26b-a4b-media-mlx-qat-mxfp8",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-multiple-eos",
         "gemma4-checkpoint",
         "image-video"
@@ -21640,6 +21956,7 @@
       "recipe": "gemma4-26b-a4b-media-mlx-qat-nvfp4",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-multiple-eos",
         "gemma4-checkpoint",
         "image-video"
@@ -21666,6 +21983,7 @@
       "recipe": "gemma4-31b-media-mlx-mxfp8",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -21701,6 +22019,7 @@
       "recipe": "gemma4-31b-media-mlx-nvfp4",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -21736,6 +22055,7 @@
       "recipe": "gemma4-31b-media-mlx-optiq4",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -21761,6 +22081,7 @@
       "recipe": "gemma4-31b-media-mlx-qat-affine4",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -21786,6 +22107,7 @@
       "recipe": "gemma4-31b-media-mlx-qat-affine5",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -21811,6 +22133,7 @@
       "recipe": "gemma4-31b-media-mlx-qat-affine6",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -21836,6 +22159,7 @@
       "recipe": "gemma4-31b-media-mlx-qat-affine8",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -21861,6 +22185,7 @@
       "recipe": "gemma4-31b-media-mlx-qat-mxfp4",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -21886,6 +22211,7 @@
       "recipe": "gemma4-31b-media-mlx-qat-mxfp8",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -21911,6 +22237,7 @@
       "recipe": "gemma4-31b-media-mlx-qat-nvfp4",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -21961,6 +22288,7 @@
       "recipe": "gemma4-e2b-media-mlx-base-mxfp8",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -21988,6 +22316,7 @@
       "recipe": "gemma4-e2b-media-mlx-base-nvfp4",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -22015,6 +22344,7 @@
       "recipe": "gemma4-e2b-media-mlx-mxfp8",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -22042,6 +22372,7 @@
       "recipe": "gemma4-e2b-media-mlx-nvfp4",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -22069,6 +22400,7 @@
       "recipe": "gemma4-e2b-media-mlx-optiq4",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -22106,6 +22438,7 @@
       "recipe": "gemma4-e2b-media-mlx-qat-affine4",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -22133,6 +22466,7 @@
       "recipe": "gemma4-e2b-media-mlx-qat-affine5",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -22160,6 +22494,7 @@
       "recipe": "gemma4-e2b-media-mlx-qat-affine6",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -22187,6 +22522,7 @@
       "recipe": "gemma4-e2b-media-mlx-qat-affine8",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -22214,6 +22550,7 @@
       "recipe": "gemma4-e2b-media-mlx-qat-mxfp8",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -22266,6 +22603,7 @@
       "recipe": "gemma4-e4b-media-mlx-base-mxfp8",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -22293,6 +22631,7 @@
       "recipe": "gemma4-e4b-media-mlx-mxfp8",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -22320,6 +22659,7 @@
       "recipe": "gemma4-e4b-media-mlx-nvfp4",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -22347,6 +22687,7 @@
       "recipe": "gemma4-e4b-media-mlx-optiq4",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -22374,6 +22715,7 @@
       "recipe": "gemma4-e4b-media-mlx-qat-affine4",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -22401,6 +22743,7 @@
       "recipe": "gemma4-e4b-media-mlx-qat-affine5",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -22428,6 +22771,7 @@
       "recipe": "gemma4-e4b-media-mlx-qat-affine6",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -22455,6 +22799,7 @@
       "recipe": "gemma4-e4b-media-mlx-qat-affine8",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -22482,6 +22827,7 @@
       "recipe": "gemma4-e4b-media-mlx-qat-mxfp4",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -22509,6 +22855,7 @@
       "recipe": "gemma4-e4b-media-mlx-qat-mxfp8",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -22536,6 +22883,7 @@
       "recipe": "gemma4-e4b-media-mlx-qat-nvfp4",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -22563,6 +22911,7 @@
       "recipe": "gemma4-unified-media-mlx-base-mxfp8",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-single-eos",
@@ -22591,6 +22940,7 @@
       "recipe": "gemma4-unified-media-mlx-base-nvfp4",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-single-eos",
@@ -22619,6 +22969,7 @@
       "recipe": "gemma4-unified-media-mlx-mxfp8",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -22646,6 +22997,7 @@
       "recipe": "gemma4-unified-media-mlx-nvfp4",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -22673,6 +23025,7 @@
       "recipe": "gemma4-unified-media-mlx-optiq4",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -22700,6 +23053,7 @@
       "recipe": "gemma4-unified-media-mlx-qat-affine4",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-multiple-eos",
@@ -23504,6 +23858,7 @@
       "recipe": "gemma4-unified-media-mlx-qat-affine5",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-multiple-eos",
@@ -23533,6 +23888,7 @@
       "recipe": "gemma4-unified-media-mlx-qat-affine6",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-multiple-eos",
@@ -23562,6 +23918,7 @@
       "recipe": "gemma4-unified-media-mlx-qat-affine8",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-multiple-eos",
@@ -23591,6 +23948,7 @@
       "recipe": "gemma4-unified-media-mlx-qat-mxfp4",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-multiple-eos",
@@ -23620,6 +23978,7 @@
       "recipe": "gemma4-unified-media-mlx-qat-mxfp8",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-multiple-eos",
@@ -23649,6 +24008,7 @@
       "recipe": "gemma4-unified-media-mlx-qat-nvfp4",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-multiple-eos",
@@ -23678,6 +24038,7 @@
       "recipe": "gemma4-26b-a4b-media-mlx-unsloth-affine8",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -23704,6 +24065,7 @@
       "recipe": "gemma4-31b-media-mlx-unsloth-affine8",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -23730,6 +24092,7 @@
       "recipe": "gemma4-e2b-media-mlx-unsloth-affine8",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -23759,6 +24122,7 @@
       "recipe": "gemma4-e4b-media-mlx-unsloth-affine8",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -23787,6 +24151,7 @@
       "recipe": "gemma4-26b-a4b-media-mlx-unsloth-ud3",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -23813,6 +24178,7 @@
       "recipe": "gemma4-26b-a4b-media-mlx-unsloth-ud4",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -23839,6 +24205,7 @@
       "recipe": "gemma4-31b-media-mlx-unsloth-ud3",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -23865,6 +24232,7 @@
       "recipe": "gemma4-31b-media-mlx-unsloth-ud4",
       "reference_inputs": ["image", "video"],
       "tags": [
+        "visual-processor",
         "gemma4-checkpoint",
         "image-video"
       ],
@@ -23891,6 +24259,7 @@
       "recipe": "gemma4-e2b-media-mlx-unsloth-ud4",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -23918,6 +24287,7 @@
       "recipe": "gemma4-e4b-media-mlx-unsloth-ud4",
       "reference_inputs": ["image", "video", "audio", "audio-tail"],
       "tags": [
+        "visual-processor",
         "audio-processor",
         "audio",
         "gemma4-checkpoint",
@@ -24108,6 +24478,7 @@
       "recipe": "muse-spark-mlx-4bit",
       "reference_inputs": ["image", "video", "text"],
       "tags": [
+        "visual-processor",
         "muse-checkpoint",
         "image-video"
       ],
@@ -24132,6 +24503,7 @@
       "recipe": "muse-spark-mlx-3bit",
       "reference_inputs": ["image", "video", "text"],
       "tags": [
+        "visual-processor",
         "muse-checkpoint",
         "image-video"
       ],
@@ -24156,6 +24528,7 @@
       "recipe": "muse-spark-mlx-oq4e",
       "reference_inputs": ["image", "video", "text"],
       "tags": [
+        "visual-processor",
         "muse-checkpoint",
         "image-video"
       ],
@@ -24180,6 +24553,7 @@
       "recipe": "muse-spark-mlx-oq3e",
       "reference_inputs": ["image", "video", "text"],
       "tags": [
+        "visual-processor",
         "muse-checkpoint",
         "image-video"
       ],
