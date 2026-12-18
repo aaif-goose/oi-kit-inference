@@ -3,7 +3,9 @@
 pub mod ordered_f32;
 mod paired_f32_tanh;
 mod residual_depthwise;
+mod window;
 pub use residual_depthwise::{ResidualDepthwiseFilter, ResidualScale, TapModulation};
+pub use window::periodic_hann;
 
 use crate::{Error, Index, NeuralBackend, PadMode, Tensor, TensorElementType};
 

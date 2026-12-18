@@ -523,7 +523,12 @@ impl StreamingLogMelWindow {
                 config.min_frequency,
                 config.max_frequency,
             );
-            Self::with_coefficients(config, window, filters)
+            if !filters.valid() {
+                return Err(AudioStreamError::Invalid(
+                    "invalid centered log-mel coefficients".into(),
+                ));
+            }
+            Ok(Self::with_filters(config, window, filters))
         }
     }
 
@@ -555,23 +560,32 @@ impl StreamingLogMelWindow {
         }
         #[cfg(feature = "audio")]
         {
-            let mut padded_window = vec![0.0; config.fft_length];
-            let offset = (config.fft_length - config.window_length) / 2;
-            padded_window[offset..offset + window.len()].copy_from_slice(&window);
-            let fft = FftPlanner::<f32>::new().plan_fft_forward(config.fft_length);
             let filters =
                 super::mel_filters::MelFilters::from_dense(filters, config.fft_length / 2 + 1);
-            Ok(Self {
-                config,
-                samples: VecDeque::new(),
-                start_sample: 0,
-                tables: Arc::new(MelTables {
-                    window: padded_window,
-                    filters,
-                    fft,
-                }),
-                cache: BTreeMap::new(),
-            })
+            Ok(Self::with_filters(config, window, filters))
+        }
+    }
+
+    #[cfg(feature = "audio")]
+    fn with_filters(
+        config: CenteredSlaneyLogMelConfig,
+        window: Vec<f32>,
+        filters: super::mel_filters::MelFilters,
+    ) -> Self {
+        let mut padded_window = vec![0.0; config.fft_length];
+        let offset = (config.fft_length - config.window_length) / 2;
+        padded_window[offset..offset + window.len()].copy_from_slice(&window);
+        let fft = FftPlanner::<f32>::new().plan_fft_forward(config.fft_length);
+        Self {
+            config,
+            samples: VecDeque::new(),
+            start_sample: 0,
+            tables: Arc::new(MelTables {
+                window: padded_window,
+                filters,
+                fft,
+            }),
+            cache: BTreeMap::new(),
         }
     }
     /// Appends PCM without implicit eviction; rejection preserves all state.

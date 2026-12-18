@@ -53,8 +53,12 @@ fn cosine(mut angle: f32) -> f32 {
     square * (polynomial * angle) + angle
 }
 
-pub(super) fn hann(length: i32) -> Vec<f32> {
-    let step = (std::f64::consts::TAU / f64::from(length)) as f32;
+/// Evaluates a periodic Hann window with explicit FP32 operation order.
+pub fn periodic_hann(length: usize) -> Vec<f32> {
+    if length == 1 {
+        return vec![1.0];
+    }
+    let step = (std::f64::consts::TAU / length as f64) as f32;
     (0..length)
         .map(|i| -0.5 * cosine(i as f32 * step) + 0.5)
         .collect()

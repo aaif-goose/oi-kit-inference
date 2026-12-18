@@ -2,7 +2,7 @@
 
 use super::{mel_filters::MelFilters, slaney_mel_filters, AudioWaveform, LogMelFeatures};
 use crate::MediaError;
-use rustfft::{num_complex::Complex32, Fft, FftPlannerScalar};
+use oi_kit_inference_nn::host_fft::RealFftPlan;
 use std::{borrow::Cow, sync::Arc};
 
 /// Host processing geometry for uncentered Slaney power-mel features.
@@ -30,7 +30,7 @@ pub struct PowerMel {
     config: PowerMelConfig,
     window: Arc<[f32]>,
     filters: Arc<MelFilters>,
-    fft: Arc<dyn Fft<f32>>,
+    fft: RealFftPlan,
 }
 
 /// Mono stream continuation with fewer than one window of retained samples.
@@ -59,7 +59,7 @@ impl std::fmt::Debug for PowerMel {
 
 impl PowerMel {
     /// Precomputes the window, mel filter bank and host FFT plan.
-    /// Use the same scalar FFT order on every host, including streamed calls.
+    /// Full clips and streams use the same coefficient and butterfly order.
     pub fn new(config: PowerMelConfig) -> Result<Self, MediaError> {
         let bins = config.fft_length / 2 + 1;
         if config.sample_rate == 0
@@ -79,10 +79,7 @@ impl PowerMel {
                 "invalid uncentered power-mel configuration",
             ));
         }
-        let step = (std::f64::consts::TAU / config.fft_length as f64) as f32;
-        let window = (0..config.fft_length)
-            .map(|index| 0.5 - 0.5 * libm::cosf(index as f32 * step))
-            .collect();
+        let window = oi_kit_inference_nn::arithmetic::periodic_hann(config.fft_length).into();
         let filters = slaney_mel_filters(
             config.sample_rate,
             config.fft_length,
@@ -90,11 +87,12 @@ impl PowerMel {
             0.0,
             config.sample_rate as f32 / 2.0,
         );
-        let fft = FftPlannerScalar::new().plan_fft_forward(config.fft_length);
+        let fft =
+            RealFftPlan::new(config.fft_length).map_err(|e| MediaError::invalid(e.to_string()))?;
         Ok(Self {
             config,
             window,
-            filters: Arc::new(MelFilters::from_dense(filters, bins)),
+            filters: Arc::new(filters),
             fft,
         })
     }
@@ -216,14 +214,14 @@ impl PowerMel {
         })?;
         if frames > 0 {
             let transform = self;
-            let mut spectrum = vec![Complex32::default(); config.fft_length];
-            let mut scratch = vec![Complex32::default(); transform.fft.get_inplace_scratch_len()];
+            let mut fft = transform.fft.workspace();
+            let mut windowed = vec![0.0; config.fft_length];
             let bins = config.fft_length / 2 + 1;
             let mut power = vec![0.0; bins];
             for frame in 0..frames {
                 let start = frame * config.hop_length;
                 for (tap, (value, window)) in
-                    spectrum.iter_mut().zip(transform.window.iter()).enumerate()
+                    windowed.iter_mut().zip(transform.window.iter()).enumerate()
                 {
                     let index = start + tap;
                     let sample = if index < state.carry.len() {
@@ -234,12 +232,12 @@ impl PowerMel {
                             .copied()
                             .unwrap_or(0.0)
                     };
-                    *value = Complex32::new(sample * window, 0.0);
+                    *value = sample * window;
                 }
-                transform
-                    .fft
-                    .process_with_scratch(&mut spectrum, &mut scratch);
-                for (energy, bin) in power.iter_mut().zip(&spectrum) {
+                let spectrum = fft
+                    .forward(&windowed)
+                    .map_err(|e| MediaError::invalid(e.to_string()))?;
+                for (energy, bin) in power.iter_mut().zip(spectrum) {
                     *energy = bin.norm_sqr();
                 }
                 for energy in transform.filters.energies(&power) {

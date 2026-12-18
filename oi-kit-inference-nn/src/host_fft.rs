@@ -1,17 +1,89 @@
-//! Host F32 real FFT over row-major tensor values.
+//! Host F32 real FFT over sample slices and row-major tensor values.
 //!
-//! Values cross to the host through [`Tensor::to_f32_vec`] and return through
+//! Tensor values cross to the host through [`Tensor::to_f32_vec`] and return through
 //! [`Tensor::from_f32_slice`], so the caller's tensor backend owns placement
 //! and completion. Each lane along the selected axis transforms independently.
 
 mod real;
 
 use rustfft::{num_complex::Complex32, FftPlanner};
+use std::sync::Arc;
 
 use crate::{
     operation_geometry::{InverseRealFftGeometry, RealFftGeometry},
     Error, Tensor, TensorElementType,
 };
+
+/// Reusable one-sided, unnormalized FP32 transform of real host samples.
+/// The plan shares coefficients across streams. Each worker owns a workspace.
+#[derive(Clone)]
+pub struct RealFftPlan {
+    length: usize,
+    algorithm: Algorithm,
+}
+
+#[derive(Clone)]
+enum Algorithm {
+    Real(Arc<[Complex32]>),
+    Complex(Arc<dyn rustfft::Fft<f32>>),
+}
+
+/// Working storage for a single stream of independent real frames.
+pub struct RealFft<'a> {
+    plan: &'a RealFftPlan,
+    spectrum: Vec<Complex32>,
+    scratch: Vec<Complex32>,
+}
+
+impl RealFftPlan {
+    /// Uses real butterflies with explicit FP32 rotations for lengths
+    /// `b * 4^k` with `b` in `{1, 2, 3, 5, 25}`. Other lengths use RustFFT's
+    /// host planner, which can select a target-specific SIMD factorization.
+    pub fn new(length: usize) -> Result<Self, Error> {
+        if length == 0 || length > isize::MAX as usize / size_of::<Complex32>() {
+            return Err(Error::backend("invalid real FFT length"));
+        }
+        let algorithm = match real::roots(length) {
+            Some(roots) => Algorithm::Real(roots),
+            None => Algorithm::Complex(FftPlanner::new().plan_fft_forward(length)),
+        };
+        Ok(Self { length, algorithm })
+    }
+
+    /// Allocates reusable storage once, independently of the frame count.
+    pub fn workspace(&self) -> RealFft<'_> {
+        let scratch = match &self.algorithm {
+            Algorithm::Real(_) => self.length,
+            Algorithm::Complex(plan) => plan.get_inplace_scratch_len(),
+        };
+        RealFft {
+            plan: self,
+            spectrum: vec![Complex32::default(); self.length],
+            scratch: vec![Complex32::default(); scratch],
+        }
+    }
+}
+
+impl RealFft<'_> {
+    /// Transforms one frame. Returns the first `length / 2 + 1` frequency bins.
+    pub fn forward(&mut self, input: &[f32]) -> Result<&[Complex32], Error> {
+        if input.len() != self.plan.length {
+            return Err(Error::backend("input length differs from FFT plan"));
+        }
+        match &self.plan.algorithm {
+            Algorithm::Real(roots) => {
+                real::transform(input, 1, &mut self.spectrum, &mut self.scratch, roots)
+            }
+            Algorithm::Complex(plan) => {
+                for (value, &sample) in self.spectrum.iter_mut().zip(input) {
+                    *value = Complex32::new(sample, 0.0);
+                }
+                plan.process_with_scratch(&mut self.spectrum, &mut self.scratch);
+            }
+        }
+        Ok(&self.spectrum[..self.plan.length / 2 + 1])
+    }
+}
 
 /// Unnormalized one-sided real FFT with the contract of [`Tensor::host_rfft`].
 pub fn rfft<T: Tensor>(
@@ -27,28 +99,14 @@ pub fn rfft<T: Tensor>(
     let input = f32_lanes(input, axis, last, context)?;
     let length = length as usize;
     let bins = length / 2 + 1;
-    let mut lane = vec![Complex32::default(); length];
+    let plan = RealFftPlan::new(length)?;
+    let mut fft = plan.workspace();
     let count = input.len() / length * bins;
     let (mut real, mut imaginary) = (Vec::with_capacity(count), Vec::with_capacity(count));
-    let mut save = |lane: &[Complex32]| {
-        real.extend(lane[..bins].iter().map(|value| value.re));
-        imaginary.extend(lane[..bins].iter().map(|value| value.im));
-    };
-    if let Some(mut plan) = real::RadixFour::plan(length) {
-        for row in input.chunks_exact(length) {
-            plan.transform(row, &mut lane);
-            save(&lane);
-        }
-    } else {
-        let plan = FftPlanner::new().plan_fft_forward(length);
-        let mut scratch = vec![Complex32::default(); plan.get_inplace_scratch_len()];
-        for row in input.chunks_exact(length) {
-            for (value, &sample) in lane.iter_mut().zip(row) {
-                *value = Complex32::new(sample, 0.0);
-            }
-            plan.process_with_scratch(&mut lane, &mut scratch);
-            save(&lane);
-        }
+    for row in input.chunks_exact(length) {
+        let lane = fft.forward(row)?;
+        real.extend(lane.iter().map(|value| value.re));
+        imaginary.extend(lane.iter().map(|value| value.im));
     }
     Ok((
         restore_axis(&real, shape, axis, last, bins as i32, context)?,

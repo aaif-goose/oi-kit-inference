@@ -3,8 +3,6 @@
 use crate::Error;
 use oi_kit_inference_nn::{Index, NeuralOperatorCapabilities, PadMode, Tensor, TensorElementType};
 
-mod window;
-
 /// Periodic Hann coefficient arithmetic, independent of endpoint padding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowArithmetic {
@@ -80,9 +78,11 @@ impl<T: Tensor> PeriodicHannStft<T> {
             hop_length,
             window: match window {
                 WindowArithmetic::Native => periodic_hann::<T>(fft_size, context)?,
-                WindowArithmetic::Float32Polynomial => {
-                    T::from_f32_slice(&window::hann(fft_size), &[fft_size], context)?
-                }
+                WindowArithmetic::Float32Polynomial => T::from_f32_slice(
+                    &oi_kit_inference_nn::arithmetic::periodic_hann(fft_size as usize),
+                    &[fft_size],
+                    context,
+                )?,
             }
             .reshape(&[1, 1, fft_size], context)?,
             endpoints,

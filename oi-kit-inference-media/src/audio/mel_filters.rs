@@ -13,15 +13,39 @@ struct Band {
 }
 
 impl MelFilters {
-    pub(super) fn from_dense(weights: Vec<f32>, bins: usize) -> Self {
-        Self::compact(weights, bins, 1)
+    /// Walk sorted frequencies and mel edges once. The support of each
+    /// triangle includes its complete reduction groups at both ends.
+    pub(super) fn triangles<T: Copy + PartialOrd>(
+        edges: &[T],
+        bins: usize,
+        group: usize,
+        frequency: impl Fn(usize) -> T,
+        weight: impl Fn([T; 3], T) -> f32,
+    ) -> Self {
+        let mut bands = Vec::with_capacity(edges.len() - 2);
+        let mut weights = Vec::with_capacity(bins * 2);
+        let (mut first, mut end) = (0, 0);
+        for &edges in edges.array_windows::<3>() {
+            while first < bins && frequency(first) <= edges[0] {
+                first += 1;
+            }
+            end = end.max(first);
+            while end < bins && frequency(end) < edges[2] {
+                end += 1;
+            }
+            let first_bin = first / group * group;
+            let last = end.next_multiple_of(group).min(bins);
+            let start = weights.len();
+            weights.extend((first_bin..last).map(|i| weight(edges, frequency(i))));
+            bands.push(Band {
+                first_bin,
+                weights: start..weights.len(),
+            });
+        }
+        Self { bands, weights }
     }
 
-    pub(super) fn from_groups_of_four(weights: Vec<f32>, bins: usize) -> Self {
-        Self::compact(weights, bins, 4)
-    }
-
-    fn compact(mut weights: Vec<f32>, bins: usize, group: usize) -> Self {
+    pub(super) fn from_dense(mut weights: Vec<f32>, bins: usize) -> Self {
         let mut bands = Vec::with_capacity(weights.len() / bins);
         let mut write = 0;
         for offset in (0..weights.len()).step_by(bins) {
@@ -31,10 +55,6 @@ impl MelFilters {
                 .iter()
                 .rposition(|&w| w != 0.0)
                 .map_or(0, |i| i + 1);
-            // Keep the dense reduction's group boundaries at both ends.
-            let end = (first_bin + len).next_multiple_of(group).min(bins);
-            let first_bin = first_bin / group * group;
-            let len = end - first_bin;
             let start = offset + first_bin;
             weights.copy_within(start..start + len, write);
             bands.push(Band {
@@ -46,6 +66,12 @@ impl MelFilters {
         weights.truncate(write);
         weights.shrink_to_fit();
         Self { bands, weights }
+    }
+
+    pub(super) fn valid(&self) -> bool {
+        self.weights
+            .iter()
+            .all(|weight| weight.is_finite() && *weight >= 0.0)
     }
 
     pub(super) fn energies<'a>(&'a self, spectrum: &'a [f32]) -> impl Iterator<Item = f32> + 'a {
