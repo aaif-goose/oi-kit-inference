@@ -1196,7 +1196,8 @@
     {
       "path": "oi-kit-inference-architectures/src/deepseek/v4.rs",
       "tags": [
-        "deepseek-v4-checkpoint"
+        "deepseek-v4-checkpoint",
+        "deepseek-v4-gguf-draft"
       ]
     },
     {
@@ -1319,7 +1320,8 @@
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/deepseek_draft.rs",
       "tags": [
-        "deepseek-v4-checkpoint"
+        "deepseek-v4-checkpoint",
+        "deepseek-v4-gguf-draft"
       ]
     },
     {

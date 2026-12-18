@@ -2392,12 +2392,7 @@ fn exercise(args: &crate::Args) -> Result<()> {
             Encoding::V4Mlx("mixed-2bit" | "optiq-2bit")
         )
     {
-        if crate::selected_ring_rank().is_none() {
-            check("publisher_fp32", "confidence", || {
-                deepseek_draft::safetensors_confidence(&fixture.checkpoint)
-            });
-        }
-        speculative::compare_embedded(&fixture.checkpoint, 4)?;
+        deepseek_draft::safetensors_dspark(&fixture.checkpoint)?;
     } else if matches!(
         recipe,
         "qwen3-next-bf16"

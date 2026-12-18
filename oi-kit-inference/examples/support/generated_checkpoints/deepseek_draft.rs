@@ -96,20 +96,6 @@ pub(super) fn exercise_deepseek_gguf_draft(
             .map_err(anyhow::Error::msg)?;
         super::backend::materialize_recipe(&recipe, draft.source().as_ref(), &context)
     })?;
-    if dspark && crate::selected_ring_rank().is_none() {
-        super::check("publisher_fp32", "confidence", || {
-            confidence(
-                &base.checkpoint,
-                &args,
-                model
-                    .static_modules_mut()
-                    .dspark
-                    .as_mut()
-                    .context("missing DSpark heads")?,
-                &context,
-            )
-        });
-    }
     let mut units = (0..depth)
         .map(|local| {
             let mut unit = model.construct_unit(local + 1, 0, &context)?;
@@ -178,7 +164,20 @@ pub(super) fn exercise_deepseek_gguf_draft(
     }
     let anchor_id = u32::try_from(anchor.to_i32_vec(&context)?[0])?;
     let accepted = verify_target(&base, anchor_id, &proposals)?;
-    super::speculative::compare_embedded(&base.checkpoint, if dspark { 4 } else { 1 })?;
+    if dspark {
+        compare_dspark(
+            &base.checkpoint,
+            &args,
+            model
+                .static_modules_mut()
+                .dspark
+                .as_mut()
+                .context("missing DSpark heads")?,
+            &context,
+        )?;
+    } else {
+        super::speculative::compare_embedded(&base.checkpoint, 1)?;
+    }
     println!(
         "bound {} GGUF companion tensors, evaluated {} draft scores and checked a verification batch of {} proposals ({} accepted)",
         admitted.checkpoint().physical_tensor_count(),
@@ -189,51 +188,182 @@ pub(super) fn exercise_deepseek_gguf_draft(
     Ok(())
 }
 
-/// Confidence has its own learned projection. Ordinary greedy drafting
-/// consumes the proposal scores only, so drive the auxiliary head directly.
-fn confidence(
+/// These two inputs come from separate invocations. The block produces all
+/// residuals at once. Each readout then embeds its actual predecessor.
+#[derive(Default)]
+pub(super) struct Proposal {
+    hidden: Vec<f32>,
+    markov: Vec<f32>,
+    pub(super) request: Option<serde_json::Value>,
+}
+
+#[cfg(feature = "tensor-capture")]
+impl Proposal {
+    const RESIDUAL: &'static str = "dspark.proposal.readout.residual";
+    const MARKOV: &'static str = "dspark.proposal.markov.input";
+
+    pub(super) fn plan() -> oi_kit_inference::api::SpeculativeActivationPlan {
+        use oi_kit_inference::api::{
+            SpeculativeActivationPlan, SPECULATIVE_ACTIVATION_SCHEMA_VERSION,
+        };
+        use oi_kit_inference_core::{capture::*, intervention::InterventionPlan};
+        let usage = CaptureUsage {
+            captures: 64,
+            retained_bytes: 4 << 20,
+            host_bytes: 4 << 20,
+            encoded_bytes: 8 << 20,
+        };
+        SpeculativeActivationPlan {
+            schema_version: SPECULATIVE_ACTIVATION_SCHEMA_VERSION,
+            captures: CapturePlan {
+                schema_version: CAPTURE_SCHEMA_VERSION,
+                provenance: Default::default(),
+                selections: [Self::RESIDUAL, Self::MARKOV]
+                    .into_iter()
+                    .map(|path| CaptureSelection {
+                        id: path.into(),
+                        path: path.into(),
+                        schedule: Default::default(),
+                        slices: vec![],
+                        transform: CaptureTransform::FullTensor,
+                    })
+                    .collect(),
+                limits: CaptureLimits {
+                    per_step: usage,
+                    cumulative: usage,
+                    physical_native_bytes: None,
+                    on_limit: CaptureLimitPolicy::Fail,
+                },
+            },
+            interventions: InterventionPlan::none(),
+            bounds: CaptureInvocationBounds {
+                batch: 1,
+                max_sequence: 32,
+                max_context: None,
+                max_predictions: 8,
+            },
+        }
+    }
+
+    pub(super) fn record(
+        &mut self,
+        capture: oi_kit_inference_core::speculative::SpeculativeActivationCapture,
+    ) -> Result<()> {
+        use oi_kit_inference_core::{
+            capture::CapturePayload, speculative::SpeculativeActivationPhase as Phase,
+            TensorObservationData,
+        };
+        for record in capture.captures.records {
+            let Some(CapturePayload::Tensor(tensor)) = record.payload else {
+                continue;
+            };
+            let TensorObservationData::F32(values) = tensor.data() else {
+                anyhow::bail!("expected FP32 proposal activation")
+            };
+            match (record.path.as_str(), capture.phase) {
+                (Self::RESIDUAL, Phase::FusedProposal) => {
+                    ensure!(
+                        self.hidden.is_empty() && matches!(tensor.shape(), [1, 4, _]),
+                        "unexpected DSpark residual shape {:?}",
+                        tensor.shape()
+                    );
+                    self.hidden.extend_from_slice(values);
+                }
+                (Self::MARKOV, Phase::FusedReadout { row }) => {
+                    ensure!(
+                        matches!(tensor.shape(), [1, 1, _])
+                            && self.markov.len() == row * values.len(),
+                        "invalid DSpark predecessor at {row}"
+                    );
+                    self.markov.extend_from_slice(values);
+                }
+                _ => anyhow::bail!(
+                    "unexpected DSpark observation {} at {:?}",
+                    record.path,
+                    capture.phase
+                ),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn compare_dspark(
     checkpoint: &Path,
     args: &oi_kit_inference_architectures::deepseek::V4Args,
     heads: &mut oi_kit_inference_architectures::deepseek::v4::DsparkStatic<super::backend::Neural>,
     context: &super::backend::Context,
 ) -> Result<()> {
     use super::backend::NativeTensor;
-    use oi_kit_inference_nn::{LinearOperator, Tensor};
-
+    use oi_kit_inference_nn::Tensor;
+    let mut proposal = Proposal::default();
+    super::speculative::compare_dspark(checkpoint, &mut proposal)?;
+    if crate::selected_ring_rank().is_some() {
+        return Ok(());
+    }
     let rank = args
         .dspark
         .as_ref()
         .context("missing DSpark configuration")?
         .markov_rank;
-    let input = |width: i32, phase: f32| -> Result<_> {
-        let values = (0..8 * width)
-            .map(|i| libm::sinf(i as f32 * 0.13 + phase) + libm::cosf(i as f32 * 0.37 - phase))
-            .collect::<Vec<_>>();
-        let tensor = NativeTensor::from_f32_slice(&values, &[1, 8, width], context)?;
-        Ok((tensor, values))
+    let mut compare = |role: &str,
+                       steps: i32,
+                       hidden: &[f32],
+                       markov: &[f32],
+                       mut request: serde_json::Value|
+     -> Result<()> {
+        let hidden = NativeTensor::from_f32_slice(hidden, &[1, steps, args.hidden_size], context)?;
+        let markov = NativeTensor::from_f32_slice(markov, &[1, steps, rank], context)?;
+        let scores = heads.confidence(&hidden, &markov, context)?;
+        request["measurement"] = "tensor".into();
+        super::publisher_request(
+            checkpoint,
+            "deepseek_v4",
+            role,
+            &[scores.to_f32_vec(context)?],
+            request,
+        )
     };
-    let (hidden, hidden_values) = input(args.hidden_size, 0.3)?;
-    let (markov, markov_values) = input(rank, 1.7)?;
-    let features = NativeTensor::concatenate(&[hidden, markov], 2, context)?;
-    let scores = heads
-        .confidence_projection_mut()
-        .forward(&features, context)?;
-    super::publisher_request(
-        checkpoint,
-        "deepseek_v4",
-        "confidence",
-        &[scores.to_f32_vec(context)?],
-        serde_json::json!({"measurement": "tensor", "hidden": hidden_values, "markov": markov_values}),
-    )
+    super::check("publisher_fp32", "confidence-live", || {
+        let request = proposal.request.context("missing DSpark proposal replay")?;
+        compare(
+            "confidence-live",
+            4,
+            &proposal.hidden,
+            &proposal.markov,
+            request,
+        )
+    });
+    // Retain the independent isolated head comparison on the original inputs.
+    super::check("publisher_fp32", "confidence", || {
+        let input = |width: i32, phase: f32| {
+            (0..8 * width)
+                .map(|i| libm::sinf(i as f32 * 0.13 + phase) + libm::cosf(i as f32 * 0.37 - phase))
+                .collect::<Vec<_>>()
+        };
+        let hidden = input(args.hidden_size, 0.3);
+        let markov = input(rank, 1.7);
+        compare(
+            "confidence",
+            8,
+            &hidden,
+            &markov,
+            serde_json::json!({"hidden":hidden,"markov":markov}),
+        )
+    });
+    Ok(())
 }
 
-pub(super) fn safetensors_confidence(path: &Path) -> Result<()> {
+pub(super) fn safetensors_dspark(path: &Path) -> Result<()> {
     use super::backend::{self, Neural};
     use oi_kit_inference_architectures::{configuration::SafetensorsModelConfig, deepseek::v4};
     use oi_kit_inference_checkpoint::{
         recipe::DerivedWeightRecipe,
         store::{SafetensorsWeightStore, TensorSelection},
     };
+    if crate::selected_ring_rank().is_some() {
+        return super::speculative::compare_embedded(path, 4);
+    }
     let artifact =
         oi_kit_inference::api::inspect_artifact(&oi_kit_inference::api::ArtifactSource::new(path))?;
     let (_, extension) = artifact
@@ -249,16 +379,20 @@ pub(super) fn safetensors_confidence(path: &Path) -> Result<()> {
         .construct_dspark::<Neural>(&context)?
         .context("missing DSpark heads")?;
     let source = SafetensorsWeightStore::open(path)?;
-    super::reference::bind_parameters(heads.confidence_projection_mut(), &context, |name, _| {
-        // The publisher's block FP8 checkpoints store inverse scales
-        // under the admitted .scale alias. MLX keeps its own companions.
-        let physical = name
-            .strip_suffix(".weight_scale_inv")
-            .map_or_else(|| name.to_owned(), |module| format!("{module}.scale"));
+    super::reference::bind_parameters(&mut heads, &context, |name, _| {
+        // The publisher stores inverse block scales under .scale. MLX
+        // exports the hyper-connection head as a nested module.
+        let physical = if artifact.tensors().get(name).is_some() {
+            name.to_owned()
+        } else if let Some(module) = name.strip_suffix(".weight_scale_inv") {
+            format!("{module}.scale")
+        } else {
+            name.replace(".hc_head_", ".hc_head.")
+        };
         let recipe = DerivedWeightRecipe::source(physical, TensorSelection::Full);
         super::reference::component_parameter(recipe, &source, &context)
     })?;
-    confidence(path, args, &mut heads, &context)
+    compare_dspark(path, args, &mut heads, &context)
 }
 
 fn greedy_last_token(
