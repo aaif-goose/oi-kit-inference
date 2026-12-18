@@ -2977,12 +2977,6 @@ where
 }
 
 impl<B: HyperNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> DsparkStatic<B> {
-    /// Auxiliary score for the concatenated pre-normalization hidden state
-    /// and Markov embedding. This projection is independent of the logits.
-    pub fn confidence_projection_mut(&mut self) -> &mut B::Linear {
-        &mut self.confidence_head
-    }
-
     /// Scores proposal rows using the collapsed residual before normalization
     /// and the Markov embedding of each actual predecessor. Both tensors have
     /// axes [batch, rows, features]. The score has one feature per row.
