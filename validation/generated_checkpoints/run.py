@@ -199,7 +199,7 @@ FIXED_ROWS = {
     "feedback": 1,
     "codec": 1,
     "codec-control": 2,
-    "codec-encode": 2,
+    "codec-encode": 3,
     "frontend": 1,
     "function": 2,
     "rnnt": 4,
@@ -209,7 +209,7 @@ EXACT_ROWS = {"codec-control": 0, "codec-encode": 1, "tts": 16}
 COMPARED = {"numerical_failure", "passed"}
 
 
-def verify_calls(role: str, modules: dict[str, int]) -> None:
+def verify_calls(family: str, role: str, modules: dict[str, int]) -> None:
     """Check that the pinned implementation executed the subject of this probe.
 
     A language model can produce a correctly shaped vocabulary row even if it
@@ -274,6 +274,14 @@ def verify_calls(role: str, modules: dict[str, int]) -> None:
         require("Gemma4MultimodalEmbedder")
     if role == "speech":
         require("ConformerEncoder", "Lfm3AudioEncoder")
+    if role in {"codec", "codec-control", "codec-encode"}:
+        encoder, decoder = {
+            "lfm3_audio": ("LiquidCodecFrontEnd", "LiquidCodecDecoder"),
+            "nemotron_voicechat": ("Wav2Latent", "Latent2Wav"),
+        }[family]
+        require(decoder)
+        if role == "codec-encode":
+            require(encoder)
     if role == "rnnt":
         # NeMo exposes joint() separately from RNNTJoint.forward().
         require("Linear")
@@ -288,9 +296,6 @@ def verify_calls(role: str, modules: dict[str, int]) -> None:
         "speech": ("AudioPerceptionModule", "Lfm3AudioProjector"),
         "depth": ("Lfm3AudioDepthDecoder",),
         "confidence": ("DSparkConfidenceHead",),
-        "codec": ("Latent2Wav", "LiquidCodecDecoder"),
-        "codec-control": ("Latent2Wav",),
-        "codec-encode": ("Wav2Latent", "LiquidCodecFrontEnd"),
         "rnnt": ("LSTMDropout",),
         "masked": ("Ministral3Model",),
         "categorical": ("MoshiDepthDecoder", "StreamingTransformer"),
@@ -392,7 +397,7 @@ def measurement(data: dict, row: dict, family: str) -> dict:
         or any(not isinstance(execution[k], str) or not execution[k] for k in ("torch", "transformers"))
     ):
         raise ValueError("invalid publisher execution evidence")
-    verify_calls(role, modules)
+    verify_calls(family, role, modules)
     preprocessing = data["preprocessing"]
     validate_processor(family, role, execution.get("processor"), preprocessing)
     if preprocessing and family == "gemma4":
@@ -457,6 +462,11 @@ def measurement(data: dict, row: dict, family: str) -> dict:
         raise ValueError("invalid publisher measurements")
     if role in FIXED_ROWS and total != FIXED_ROWS[role]:
         raise ValueError(f"{role} requires {FIXED_ROWS[role]} observations")
+    if role == "codec-encode":
+        # Four 12-codebook Liquid frames or three 31-codebook EAR frames.
+        widths = {"lfm3_audio": [128, 48, 7680], "nemotron_voicechat": [1536, 93, 5292]}
+        if [score["width"] for score in scores] != widths[family]:
+            raise ValueError(f"{family}: incomplete codec round trip")
     if role in CAUSAL and len({score["width"] for score in scores}) != 1:
         raise ValueError("prefill and cached vocabulary widths differ")
     for index, score in enumerate(scores):

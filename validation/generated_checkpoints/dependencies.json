@@ -571,7 +571,7 @@
     },
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/liquid.rs",
-      "tags": ["lfm3-audio", "lfm3-omni", "liquidcodec"]
+      "tags": ["lfm3-audio", "lfm3-omni", "liquidcodec", "codec-roundtrip"]
     },
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/suite.rs",
@@ -1210,7 +1210,7 @@
     },
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/voice_observations.rs",
-      "tags": ["voicechat-checkpoint"]
+      "tags": ["voicechat-checkpoint", "codec-roundtrip"]
     },
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/voicechat.rs",

@@ -235,8 +235,11 @@ outside the supported real factorizations use RustFFT's host planner.
   FP32 math implementation.
 - LFM3 Audio compares speech encoder and projection outputs, depth logits,
   feedback embeddings and decoded PCM with LiquidAI's implementation.
-  The compact artifact also includes the codec encoder. Its phase
-  normalization amplifies differences in nearly silent frequency bins.
+  The SafeTensors artifact also includes the codec encoder. Both implementations
+  encode the same 7,250 samples and decode their own 48 codes to 7,680 samples
+  including final-frame padding. The GGUF codec companions contain only the
+  decoder. The encoder's phase normalization amplifies differences in nearly
+  silent frequency bins.
   The reference uses PyTorch's non-MKL FP32 operator choices for this
   analysis. On Linux x86-64 the CPU wheel selects MKL by default. A
   [scoped CPU registration](generated_checkpoints/pytorch_spectral.py)
@@ -251,6 +254,9 @@ outside the supported real factorizations use RustFFT's host planner.
   mixture draws and noise. They compare the logits before sampling and
   require all 31 final code IDs to match. The full geometries include
   frontend and codec encoder observations, even for admission workloads.
+  As with LiquidCodec, the `codec-encode` comparison observes the encoder
+  latents, exact codes and reconstructed waveform without sharing intermediate
+  tensors. Each EAR decoder receives its own 93 codes and emits 5,292 samples.
   Their separate `codec-control` probe sends three frames through the
   publisher's control-code replacement and the waveform decoder. All 93
   codes must match exactly, and the 5,292 PCM samples must pass the waveform

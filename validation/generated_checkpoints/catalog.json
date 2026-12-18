@@ -14551,6 +14551,7 @@
       "recipe": "lfm3-audio-bf16",
       "reference_inputs": ["text", "speech", "speech-prepared", "depth", "feedback", "codec", "codec-encode"],
       "tags": [
+        "codec-roundtrip",
         "audio-processor",
         "lfm3-checkpoint",
         "lfm3-audio",
@@ -21268,6 +21269,7 @@
       "recipe": "voicechat-facade-affine4",
       "reference_inputs": ["voicechat", "frontend", "speech", "rnnt", "function", "tts", "codec", "codec-control", "codec-encode"],
       "tags": [
+        "codec-roundtrip",
         "voicechat-checkpoint",
         "voicechat-rank-pcm",
         "voicechat-aria-conditioning",
@@ -21305,6 +21307,7 @@
       "recipe": "voicechat-facade-affine4-host",
       "reference_inputs": ["voicechat", "frontend", "speech", "rnnt", "function", "tts", "codec", "codec-control", "codec-encode"],
       "tags": [
+        "codec-roundtrip",
         "voicechat-checkpoint",
         "voicechat-rank-pcm",
         "voicechat-aria-conditioning",
@@ -21342,6 +21345,7 @@
       "recipe": "voicechat-facade-affine8",
       "reference_inputs": ["voicechat", "frontend", "speech", "rnnt", "function", "tts", "codec", "codec-control", "codec-encode"],
       "tags": [
+        "codec-roundtrip",
         "voicechat-checkpoint",
         "voicechat-rank-pcm",
         "voicechat-aria-conditioning",
@@ -21388,6 +21392,7 @@
       "recipe": "voicechat-facade-f32",
       "reference_inputs": ["voicechat", "frontend", "speech", "rnnt", "function", "tts", "codec", "codec-control", "codec-encode"],
       "tags": [
+        "codec-roundtrip",
         "voicechat-checkpoint",
         "voicechat-rank-pcm",
         "voicechat-aria-conditioning",
@@ -21415,6 +21420,7 @@
       "recipe": "voicechat-facade-gguf-f16",
       "reference_inputs": ["voicechat", "frontend", "speech", "rnnt", "function", "tts", "codec", "codec-control", "codec-encode"],
       "tags": [
+        "codec-roundtrip",
         "voicechat-checkpoint",
         "voicechat-rank-pcm",
         "voicechat-aria-conditioning",
@@ -21442,6 +21448,7 @@
       "recipe": "voicechat-facade-split-gguf-q4-0",
       "reference_inputs": ["voicechat", "frontend", "speech", "rnnt", "function", "tts", "codec", "codec-control", "codec-encode"],
       "tags": [
+        "codec-roundtrip",
         "voicechat-checkpoint",
         "voicechat-rank-pcm",
         "voicechat-aria-conditioning",
@@ -21471,6 +21478,7 @@
       "exclusive": true,
       "reference_inputs": ["voicechat", "frontend", "speech", "rnnt", "function", "tts", "codec", "codec-control", "codec-encode"],
       "tags": [
+        "codec-roundtrip",
         "voicechat-checkpoint"
       ],
       "sources": [
@@ -21496,6 +21504,7 @@
       "exclusive": true,
       "reference_inputs": ["voicechat", "frontend", "speech", "rnnt", "function", "tts", "codec", "codec-control", "codec-encode"],
       "tags": [
+        "codec-roundtrip",
         "voicechat-checkpoint"
       ],
       "sources": [
@@ -21530,6 +21539,7 @@
       "exclusive": true,
       "reference_inputs": ["voicechat", "frontend", "speech", "rnnt", "function", "tts", "codec", "codec-control", "codec-encode"],
       "tags": [
+        "codec-roundtrip",
         "voicechat-checkpoint"
       ],
       "sources": [

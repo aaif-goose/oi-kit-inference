@@ -356,33 +356,35 @@ pub(super) fn full(
                 json!({"measurement":"tensor","exact_row":0,"codes":codes}),
             )
         });
+        check("publisher_fp32", "codec-encode", || {
+            let settings = waveform_encoder_config(&config.codec)?;
+            let mut quantizer = ResidualQuantizer::<Neural>::new(
+                settings.quantizer,
+                "tts_model.audio_codec.prvq",
+                ctx,
+            )?;
+            let mut encoder = AudioEncoder::<Neural>::new(settings, "tts_model.audio_codec", ctx)?;
+            bind(retained, &mut quantizer, ctx)?;
+            bind(retained, &mut encoder, ctx)?;
+            let pcm = wave(3 * 1764);
+            let x = NativeTensor::from_f32_slice(&pcm, &[1, 1, pcm.len() as i32], ctx)?;
+            let latent = encoder.latent(&x, ctx)?;
+            let ids = encoder.encode(&x, &mut quantizer, ctx)?;
+            let decoded = decoder.forward(&ids, true, ctx)?.to_f32_vec(ctx)?;
+            probe.compare(
+                "codec-encode",
+                &[
+                    latent.to_f32_vec(ctx)?,
+                    ids.to_i32_vec(ctx)?
+                        .into_iter()
+                        .map(|id| id as f32)
+                        .collect(),
+                    decoded,
+                ],
+                json!({"measurement":"tensor","exact_row":1,"pcm":pcm}),
+            )
+        });
     }
-    check("publisher_fp32", "codec-encode", || {
-        let settings = waveform_encoder_config(&config.codec)?;
-        let mut quantizer = ResidualQuantizer::<Neural>::new(
-            settings.quantizer,
-            "tts_model.audio_codec.prvq",
-            ctx,
-        )?;
-        let mut encoder = AudioEncoder::<Neural>::new(settings, "tts_model.audio_codec", ctx)?;
-        bind(retained, &mut quantizer, ctx)?;
-        bind(retained, &mut encoder, ctx)?;
-        let pcm = wave(3 * 1764);
-        let x = NativeTensor::from_f32_slice(&pcm, &[1, 1, pcm.len() as i32], ctx)?;
-        let latent = encoder.latent(&x, ctx)?;
-        let ids = encoder.encode(&x, &mut quantizer, ctx)?;
-        probe.compare(
-            "codec-encode",
-            &[
-                latent.to_f32_vec(ctx)?,
-                ids.to_i32_vec(ctx)?
-                    .into_iter()
-                    .map(|id| id as f32)
-                    .collect(),
-            ],
-            json!({"measurement":"tensor","exact_row":1,"pcm":pcm}),
-        )
-    });
     {
         let mut generator = TtsGenerator::<Neural>::new(&config.tts, 256, 37, ctx)?;
         bind(retained, &mut generator, ctx)?;
