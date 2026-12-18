@@ -1402,8 +1402,11 @@ pub(super) fn pcm_round_trip(root: &Path, affine_bits: Option<usize>) -> Result<
                     &context,
                 )?
                 .to_f32_vec(&context)?;
-            ensure!(scores.len() >= vocabulary && scores.len() % vocabulary == 0);
-            rows.push(scores[scores.len() - vocabulary..].to_vec());
+            ensure!(
+                scores.len() == ids.len() * vocabulary,
+                "incomplete VoiceChat scores"
+            );
+            rows.extend(scores.chunks_exact(vocabulary).map(<[f32]>::to_vec));
         }
         super::publisher(
             root,

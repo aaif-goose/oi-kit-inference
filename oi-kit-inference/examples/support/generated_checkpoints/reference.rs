@@ -114,7 +114,7 @@ pub(super) fn publisher<T: serde::Serialize>(
     let mut request = json!({"prompt": prefix, "continuation": continuation});
     if matches!(
         modality,
-        "text" | "target" | "target-accept" | "pool-transition"
+        "text" | "target" | "target-accept" | "pool-transition" | "voicechat"
     ) {
         ensure!(
             observed.len() == prefix.len() + continuation.len(),
@@ -574,6 +574,7 @@ fn reference_rows(
     for field in [
         "prompt",
         "continuation",
+        "prefill_positions",
         "positions",
         "capacity",
         "selector_top_k",

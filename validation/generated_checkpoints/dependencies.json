@@ -1223,7 +1223,7 @@
     },
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/voice_observations.rs",
-      "tags": ["voicechat-checkpoint", "codec-roundtrip", "tts-codec"]
+      "tags": ["voicechat-checkpoint", "voicechat-rank-pcm", "codec-roundtrip", "tts-codec"]
     },
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/voice_recognition.rs",
@@ -1231,9 +1231,7 @@
     },
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/voicechat.rs",
-      "tags": [
-        "voicechat-checkpoint"
-      ]
+      "tags": ["voicechat-checkpoint", "voicechat-rank-pcm"]
     },
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/multimodal.rs",

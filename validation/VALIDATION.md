@@ -159,14 +159,15 @@ This keeps low-power bins reproducible during dMel quantization. The
 clamped HTK transform uses explicit radix-2 butterflies. Other lengths
 outside the supported real factorizations use RustFFT's host planner.
 
-- Causal inputs compare the last full-vocabulary prefill row and four
-  teacher-forced cached decode rows, or six for VoiceChat. Text, speculative target and pool
-  transition probes also compare every earlier prompt position. A separate
-  observed native prefill supplies the earlier rows. The final row and
-  cached steps exercise the ordinary production route. One full publisher
-  forward supplies the entire prompt. The publisher runs the same continuation
-  IDs even after a greedy disagreement. The adapter checks the publisher
-  cache length after prefill and each decode step. PyTorch selects the publisher
+- Causal inputs compare full-vocabulary rows at every prompt position and
+  four teacher-forced cached decode steps, or six for VoiceChat. This includes
+  media slots, framing tokens and timestamp text. For sessions that ordinarily
+  project only the final position, a separate native prefill on fresh state
+  supplies earlier rows. The final row and cached steps use the ordinary
+  production route. One full publisher forward supplies the entire prompt.
+  The publisher runs the same continuation IDs even after a greedy
+  disagreement. The adapter checks the publisher cache length after prefill
+  and each decode step. PyTorch selects the publisher
   greedy ID from each FP32 row. Each row requires exact greedy ID agreement
   and the checkpoint parity policy, including relative L2 at most
   0.02, cosine similarity at least 0.999 and at least four shared top-five IDs.

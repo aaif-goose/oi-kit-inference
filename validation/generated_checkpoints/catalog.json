@@ -1,7 +1,10 @@
 {
   "schema": 1,
   "numerical_reference": "publisher-fp32-same-artifact",
-  "full_prefill_inputs": ["text", "pool-transition", "target", "target-accept"],
+  "full_prefill_inputs": [
+    "text", "pool-transition", "target", "target-accept", "voicechat",
+    "image", "video", "video-sampled", "audio", "audio-tail", "audio-prepared"
+  ],
   "inventory_complete": true,
   "cases": [
     {
