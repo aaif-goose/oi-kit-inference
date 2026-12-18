@@ -812,11 +812,10 @@ fn bind_facade_artifact(
     host_layerwise: bool,
 ) -> Result<()> {
     use oi_kit_inference::api::realtime::{
-        bind_realtime, prepare_realtime, RealtimeLoadOptions, RealtimeSession,
-        SpeechSessionOptions, VoiceChatAdvance, VoiceChatInputConfig, VoiceChatPhrasePolicy,
-        VoiceChatPublicationCapacity, VoiceChatPublicationLimits, VoiceChatSessionStatus,
-        VoiceChatSpeechOptions, VoiceChatStartOptions, VoiceChatTextLimits, VoiceChatToolLimits,
-        VoiceChatTurnLimits,
+        RealtimeLoadOptions, SpeechSessionOptions, VoiceChatAdvance, VoiceChatInputConfig,
+        VoiceChatPhrasePolicy, VoiceChatPublicationCapacity, VoiceChatPublicationLimits,
+        VoiceChatSessionStatus, VoiceChatSpeechOptions, VoiceChatStartOptions, VoiceChatTextLimits,
+        VoiceChatToolLimits, VoiceChatTurnLimits,
     };
     use oi_kit_inference_architectures::voicechat::{
         agent_sampling::AgentSamplingPolicy,
@@ -959,21 +958,7 @@ fn bind_facade_artifact(
             },
         },
     });
-    let bind_local = || -> Result<_> {
-        let (device, factory) = super::backend::selection()?;
-        let selected = prepare_realtime(&factory, artifact, &options)?;
-        let report = selected
-            .speech_residency_report()
-            .context("missing VoiceChat residency report")?;
-        println!(
-            "selected VoiceChat facade resources, {} device bytes",
-            report.device_parameter_bytes
-        );
-        let RealtimeSession::Speech(session) = bind_realtime(selected, &device)? else {
-            anyhow::bail!("VoiceChat facade did not bind a speech session");
-        };
-        Ok(session)
-    };
+    let bind_local = || super::bind_speech(artifact, &options);
     #[cfg(all(feature = "mlx", feature = "distributed"))]
     let mut session = if let Some(rank) = crate::selected_ring_rank() {
         let RealtimeLoadOptions::Speech(options) = &options else {
