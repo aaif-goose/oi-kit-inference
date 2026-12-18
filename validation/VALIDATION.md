@@ -119,8 +119,8 @@ images. For Unified projectors the reference converts both planar patch
 weights and affine vectors back to RGB and feeds interleaved pixels to
 Transformers. Only the pixel observation uses the stored planar order.
 
-Audio and LFM3 speech probes start from mono PCM. The native process keeps
-its prepared tensors private. The publisher runs its own feature extractor
+Raw audio and LFM3 speech probes start from mono PCM. The native process keeps
+its prepared tensors private during these probes. The publisher runs its own feature extractor
 and feeds those results into its model. Acceptance requires both the
 processor tensors and the model outputs. Shapes, masks, waveform blocks
 and discrete Inkling IDs must match exactly. Continuous spectral features
@@ -128,12 +128,17 @@ use the checkpoint relative L2 and cosine limits. The component report
 records the processor class, tensor shapes and metrics separately from
 vocabulary and activation rows.
 
+The additional `audio-prepared` (Gemma 4) and `speech-prepared` (LFM3)
+probes replay native features through the same independent learned towers.
+These isolate projection and model errors from small spectral differences.
+Each requires its own measurements alongside the mandatory raw PCM probes.
+
 Gemma 4 and Inkling use 4,096 samples at 16 kHz. A second 4,097-sample
 `audio-tail` probe checks the final partially padded window. The Inkling
 tail clip attenuates the signal by a factor of 4,096 to exercise quiet bins.
 Inkling floors spectral power before taking the magnitude and floors mel
-energy again before the logarithm. Its reference uses the same non-MKL
-PyTorch spectral operators as LiquidCodec. Gemma 4 uses Google's additive mel
+energy again before the logarithm. Inkling and LFM3 speech use the same
+non-MKL PyTorch spectral operators as LiquidCodec. Gemma 4 uses Google's additive mel
 floor and pads the waveform to a multiple of 128 samples for both GGUF
 and SafeTensors. Gemma 4 Unified packs waveform blocks directly. Muse
 Spark uses 3,841 samples at 24 kHz. LFM3 compares Liquid's published
@@ -756,7 +761,7 @@ python3 validation/generated_checkpoints/report.py "$scores/results/results.json
 test "$status" -eq 0
 ```
 
-CI uses Python 3.12. Linux x86-64 codec analysis requires AVX2, FMA and
+CI uses Python 3.12. Linux x86-64 audio analysis requires AVX2, FMA and
 `clang++` with C++17 support. Setup downloads the pinned CPU packages and
 hash-checked publisher sources into the virtual environment. The reference
 checks package versions before model execution. Case execution uses local files. When running the

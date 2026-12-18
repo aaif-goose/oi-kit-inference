@@ -139,8 +139,8 @@ pub(super) fn publisher_request(
     )
 }
 
-/// Only the raw media is part of the replay. Keep the native processor's
-/// observations private, like the model scores.
+/// The processor comparison receives only raw media. The separate prepared
+/// replay isolates the learned Gemma and Liquid towers on identical inputs.
 pub(super) fn publisher_media(
     checkpoint: &Path,
     family: &str,
@@ -154,6 +154,18 @@ pub(super) fn publisher_media(
         raw.is_object() && !tensors.is_empty() && tensors.values().all(ProcessorTensor::valid),
         "invalid native processor observations"
     );
+    let isolated = match (family, input) {
+        ("gemma4", "audio") => Some("audio-prepared"),
+        ("lfm3_audio", "speech") => Some("speech-prepared"),
+        _ => None,
+    };
+    if let Some(role) = isolated {
+        check("publisher_fp32", role, || {
+            let mut replay = request.clone();
+            replay["prepared_features"] = serde_json::to_value(&tensors)?;
+            publisher_request(checkpoint, family, role, observed, replay)
+        });
+    }
     request["raw_media"] = raw;
     compare(checkpoint, family, input, observed, request, tensors)
 }
@@ -190,7 +202,7 @@ impl MediaObservation {
     }
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, serde::Serialize)]
 struct ProcessorTensor {
     shape: Vec<usize>,
     values: Vec<f32>,
@@ -198,7 +210,7 @@ struct ProcessorTensor {
 
 impl ProcessorTensor {
     // Keep cross-placement input identity separate from numerical parity.
-    // Only the digest of the native model input leaves this process.
+    // The raw-media comparison records only a digest of the native input.
     fn digest(&self) -> String {
         use sha2::{Digest, Sha256};
         use std::fmt::Write;

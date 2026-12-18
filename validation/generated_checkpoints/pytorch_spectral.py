@@ -1,9 +1,10 @@
-"""Select the non-MKL PyTorch FP32 spectral operators for discrete audio codes.
+"""Select the non-MKL PyTorch FP32 spectral operators for audio analysis.
 
 The x86 Linux CPU wheel uses MKL for real FFTs. Quiet-bin phase normalization
-and log-mel binning are sensitive to FFT summation order. Use the same PocketFFT revision and
-SLEEF cosine as the non-MKL CPU build. PyTorch still constructs the periodic
-window and performs STFT framing. The publisher computes the codes.
+and log-mel features are sensitive to FFT summation order. Use the same
+PocketFFT revision and SLEEF cosine as the non-MKL CPU build. PyTorch still
+constructs the periodic window and performs STFT framing. The publisher
+computes the features and codes.
 """
 
 from contextlib import contextmanager

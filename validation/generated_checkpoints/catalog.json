@@ -5822,7 +5822,7 @@
       "format": "gguf",
       "quantization": "Q8_0",
       "recipe": "gemma4-projector-q8-0-e4b",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -5899,7 +5899,7 @@
       "format": "gguf",
       "quantization": "BF16",
       "recipe": "gemma4-unified-projector-qat",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -5926,7 +5926,7 @@
       "format": "gguf",
       "quantization": "BF16",
       "recipe": "gemma4-unified-projector-bf16",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -5961,7 +5961,7 @@
       "format": "gguf",
       "quantization": "Q8_0",
       "recipe": "gemma4-unified-projector-q8-0",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -5988,7 +5988,7 @@
       "format": "gguf",
       "quantization": "F16",
       "recipe": "gemma4-unified-projector-f16",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -6014,7 +6014,7 @@
       "format": "gguf",
       "quantization": "F32",
       "recipe": "gemma4-unified-projector-f32",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -6040,7 +6040,7 @@
       "format": "gguf",
       "quantization": "BF16",
       "recipe": "gemma4-projector-bf16-e4b",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -6141,7 +6141,7 @@
       "format": "gguf",
       "quantization": "F16",
       "recipe": "gemma4-projector-f16-e4b",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -6167,7 +6167,7 @@
       "format": "gguf",
       "quantization": "F32",
       "recipe": "gemma4-projector-f32-e4b",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -6379,7 +6379,7 @@
       "format": "gguf",
       "quantization": "Q4_0-Q6_K",
       "recipe": "gemma4-qat-e2b",
-      "reference_inputs": ["image", "video", "audio", "audio-tail", "text"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared", "text"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -6406,7 +6406,7 @@
       "format": "gguf",
       "quantization": "Q4_0-Q6_K",
       "recipe": "gemma4-qat-e4b",
-      "reference_inputs": ["image", "video", "audio", "audio-tail", "text"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared", "text"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -6641,7 +6641,7 @@
       "format": "gguf",
       "quantization": "BF16",
       "recipe": "gemma4-e2b-projector-gguf-bf16",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -6675,7 +6675,7 @@
       "format": "gguf",
       "quantization": "Q8_0",
       "recipe": "gemma4-e2b-projector-gguf-q8-0",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -6701,7 +6701,7 @@
       "format": "gguf",
       "quantization": "F16",
       "recipe": "gemma4-e2b-projector-gguf-f16",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -6727,7 +6727,7 @@
       "format": "gguf",
       "quantization": "F32",
       "recipe": "gemma4-e2b-projector-gguf-f32",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -6753,7 +6753,7 @@
       "format": "safetensors",
       "quantization": "BF16",
       "recipe": "gemma4-e2b-media-safetensors-bf16",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -6784,7 +6784,7 @@
       "format": "safetensors",
       "quantization": "BF16",
       "recipe": "gemma4-e4b-media-safetensors-bf16",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -10113,7 +10113,7 @@
       "format": "safetensors",
       "quantization": "BF16",
       "recipe": "gemma4-unified-media-safetensors-bf16",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -10141,7 +10141,7 @@
       "format": "safetensors",
       "quantization": "BF16",
       "recipe": "gemma4-unified-media-mlx-bf16",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -10180,7 +10180,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE4-G64",
       "recipe": "gemma4-unified-media-mlx-affine4",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -10208,7 +10208,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE5-G64",
       "recipe": "gemma4-unified-media-mlx-affine5",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -10236,7 +10236,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE6-G64",
       "recipe": "gemma4-unified-media-mlx-affine6",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -10264,7 +10264,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE8-G64",
       "recipe": "gemma4-unified-media-mlx-affine8",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -10432,7 +10432,7 @@
       "format": "safetensors",
       "quantization": "BF16",
       "recipe": "gemma4-unified-media-mlx-base-bf16",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -10461,7 +10461,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE4-G64",
       "recipe": "gemma4-unified-media-mlx-base-affine4",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -10490,7 +10490,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE5-G64",
       "recipe": "gemma4-unified-media-mlx-base-affine5",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -10519,7 +10519,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE6-G64",
       "recipe": "gemma4-unified-media-mlx-base-affine6",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -10548,7 +10548,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE8-G64",
       "recipe": "gemma4-unified-media-mlx-base-affine8",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -10979,7 +10979,7 @@
       "format": "safetensors",
       "quantization": "BF16",
       "recipe": "gemma4-e2b-media-mlx-bf16",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -11017,7 +11017,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE4-G64",
       "recipe": "gemma4-e2b-media-mlx-affine4",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -11045,7 +11045,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE5-G64",
       "recipe": "gemma4-e2b-media-mlx-affine5",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -11073,7 +11073,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE6-G64",
       "recipe": "gemma4-e2b-media-mlx-affine6",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -11101,7 +11101,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE8-G64",
       "recipe": "gemma4-e2b-media-mlx-affine8",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -11129,7 +11129,7 @@
       "format": "safetensors",
       "quantization": "BF16",
       "recipe": "gemma4-e4b-media-mlx-bf16",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -11167,7 +11167,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE4-G64",
       "recipe": "gemma4-e4b-media-mlx-affine4",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -11195,7 +11195,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE5-G64",
       "recipe": "gemma4-e4b-media-mlx-affine5",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -11223,7 +11223,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE6-G64",
       "recipe": "gemma4-e4b-media-mlx-affine6",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -11251,7 +11251,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE8-G64",
       "recipe": "gemma4-e4b-media-mlx-affine8",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -11455,7 +11455,7 @@
       "format": "safetensors",
       "quantization": "BF16",
       "recipe": "gemma4-e2b-media-mlx-base-bf16",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -11483,7 +11483,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE4-G64",
       "recipe": "gemma4-e2b-media-mlx-base-affine4",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -11511,7 +11511,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE5-G64",
       "recipe": "gemma4-e2b-media-mlx-base-affine5",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -11539,7 +11539,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE6-G64",
       "recipe": "gemma4-e2b-media-mlx-base-affine6",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -11567,7 +11567,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE8-G64",
       "recipe": "gemma4-e2b-media-mlx-base-affine8",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -11595,7 +11595,7 @@
       "format": "safetensors",
       "quantization": "BF16",
       "recipe": "gemma4-e4b-media-mlx-base-bf16",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -11623,7 +11623,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE4-G64",
       "recipe": "gemma4-e4b-media-mlx-base-affine4",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -11651,7 +11651,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE5-G64",
       "recipe": "gemma4-e4b-media-mlx-base-affine5",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -11679,7 +11679,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE6-G64",
       "recipe": "gemma4-e4b-media-mlx-base-affine6",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -11707,7 +11707,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE8-G64",
       "recipe": "gemma4-e4b-media-mlx-base-affine8",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -11735,7 +11735,7 @@
       "format": "safetensors",
       "quantization": "MXFP4",
       "recipe": "gemma4-e2b-media-mlx-mxfp4",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -11763,7 +11763,7 @@
       "format": "safetensors",
       "quantization": "MXFP4",
       "recipe": "gemma4-e2b-media-mlx-base-mxfp4",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -11791,7 +11791,7 @@
       "format": "safetensors",
       "quantization": "MXFP4",
       "recipe": "gemma4-e4b-media-mlx-mxfp4",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -11819,7 +11819,7 @@
       "format": "safetensors",
       "quantization": "MXFP4",
       "recipe": "gemma4-unified-media-mlx-mxfp4",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -11847,7 +11847,7 @@
       "format": "safetensors",
       "quantization": "MXFP4",
       "recipe": "gemma4-unified-media-mlx-base-mxfp4",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -14505,7 +14505,7 @@
       "format": "safetensors",
       "quantization": "BF16",
       "recipe": "lfm3-audio-bf16",
-      "reference_inputs": ["text", "speech", "depth", "feedback", "codec", "codec-encode"],
+      "reference_inputs": ["text", "speech", "speech-prepared", "depth", "feedback", "codec", "codec-encode"],
       "tags": [
         "audio-processor",
         "lfm3-checkpoint",
@@ -14535,7 +14535,7 @@
       "quantization": "BF16",
       "recipe": "lfm3-audio-gguf-bf16",
       "exclusive": true,
-      "reference_inputs": ["text", "speech", "depth", "feedback", "codec"],
+      "reference_inputs": ["text", "speech", "speech-prepared", "depth", "feedback", "codec"],
       "tags": [
         "audio-processor",
         "lfm3-checkpoint",
@@ -14562,7 +14562,7 @@
       "quantization": "F16",
       "recipe": "lfm3-audio-gguf-f16",
       "exclusive": true,
-      "reference_inputs": ["text", "speech", "depth", "feedback", "codec"],
+      "reference_inputs": ["text", "speech", "speech-prepared", "depth", "feedback", "codec"],
       "tags": [
         "audio-processor",
         "lfm3-checkpoint",
@@ -14589,7 +14589,7 @@
       "quantization": "Q4_0",
       "recipe": "lfm3-audio-gguf-q4-0",
       "exclusive": true,
-      "reference_inputs": ["text", "speech", "depth", "feedback", "codec"],
+      "reference_inputs": ["text", "speech", "speech-prepared", "depth", "feedback", "codec"],
       "tags": [
         "audio-processor",
         "lfm3-checkpoint",
@@ -14616,7 +14616,7 @@
       "quantization": "Q4_K_M",
       "recipe": "lfm3-audio-gguf-q4-k-m",
       "exclusive": true,
-      "reference_inputs": ["text", "speech", "depth", "feedback", "codec"],
+      "reference_inputs": ["text", "speech", "speech-prepared", "depth", "feedback", "codec"],
       "tags": [
         "audio-processor",
         "lfm3-checkpoint",
@@ -14643,7 +14643,7 @@
       "quantization": "Q8_0",
       "recipe": "lfm3-audio-gguf-q8-0",
       "exclusive": true,
-      "reference_inputs": ["text", "speech", "depth", "feedback", "codec"],
+      "reference_inputs": ["text", "speech", "speech-prepared", "depth", "feedback", "codec"],
       "tags": [
         "audio-processor",
         "lfm3-checkpoint",
@@ -14670,7 +14670,7 @@
       "quantization": "BF16",
       "recipe": "lfm3-omni-gguf-bf16",
       "exclusive": true,
-      "reference_inputs": ["text", "speech", "depth", "feedback", "codec", "vision-image", "vision-video", "omni-image", "omni-video"],
+      "reference_inputs": ["text", "speech", "speech-prepared", "depth", "feedback", "codec", "vision-image", "vision-video", "omni-image", "omni-video"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -14701,7 +14701,7 @@
       "quantization": "F16",
       "recipe": "lfm3-omni-gguf-f16",
       "exclusive": true,
-      "reference_inputs": ["text", "speech", "depth", "feedback", "codec", "vision-image", "vision-video", "omni-image", "omni-video"],
+      "reference_inputs": ["text", "speech", "speech-prepared", "depth", "feedback", "codec", "vision-image", "vision-video", "omni-image", "omni-video"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -14732,7 +14732,7 @@
       "quantization": "Q4_0",
       "recipe": "lfm3-omni-gguf-q4-0",
       "exclusive": true,
-      "reference_inputs": ["text", "speech", "depth", "feedback", "codec", "vision-image", "vision-video", "omni-image", "omni-video"],
+      "reference_inputs": ["text", "speech", "speech-prepared", "depth", "feedback", "codec", "vision-image", "vision-video", "omni-image", "omni-video"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -14763,7 +14763,7 @@
       "quantization": "Q4_K_M",
       "recipe": "lfm3-omni-gguf-q4-k-m",
       "exclusive": true,
-      "reference_inputs": ["text", "speech", "depth", "feedback", "codec", "vision-image", "vision-video", "omni-image", "omni-video"],
+      "reference_inputs": ["text", "speech", "speech-prepared", "depth", "feedback", "codec", "vision-image", "vision-video", "omni-image", "omni-video"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -14794,7 +14794,7 @@
       "quantization": "Q8_0",
       "recipe": "lfm3-omni-gguf-q8-0",
       "exclusive": true,
-      "reference_inputs": ["text", "speech", "depth", "feedback", "codec", "vision-image", "vision-video", "omni-image", "omni-video"],
+      "reference_inputs": ["text", "speech", "speech-prepared", "depth", "feedback", "codec", "vision-image", "vision-video", "omni-image", "omni-video"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -22286,7 +22286,7 @@
       "format": "safetensors",
       "quantization": "MXFP8",
       "recipe": "gemma4-e2b-media-mlx-base-mxfp8",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -22314,7 +22314,7 @@
       "format": "safetensors",
       "quantization": "NVFP4",
       "recipe": "gemma4-e2b-media-mlx-base-nvfp4",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -22342,7 +22342,7 @@
       "format": "safetensors",
       "quantization": "MXFP8",
       "recipe": "gemma4-e2b-media-mlx-mxfp8",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -22370,7 +22370,7 @@
       "format": "safetensors",
       "quantization": "NVFP4",
       "recipe": "gemma4-e2b-media-mlx-nvfp4",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -22398,7 +22398,7 @@
       "format": "safetensors",
       "quantization": "MLX-OPTIQ4-G64",
       "recipe": "gemma4-e2b-media-mlx-optiq4",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -22436,7 +22436,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE4-G64",
       "recipe": "gemma4-e2b-media-mlx-qat-affine4",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -22464,7 +22464,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE5-G64",
       "recipe": "gemma4-e2b-media-mlx-qat-affine5",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -22492,7 +22492,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE6-G64",
       "recipe": "gemma4-e2b-media-mlx-qat-affine6",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -22520,7 +22520,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE8-G64",
       "recipe": "gemma4-e2b-media-mlx-qat-affine8",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -22548,7 +22548,7 @@
       "format": "safetensors",
       "quantization": "MXFP8",
       "recipe": "gemma4-e2b-media-mlx-qat-mxfp8",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -22601,7 +22601,7 @@
       "format": "safetensors",
       "quantization": "MXFP8",
       "recipe": "gemma4-e4b-media-mlx-base-mxfp8",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -22629,7 +22629,7 @@
       "format": "safetensors",
       "quantization": "MXFP8",
       "recipe": "gemma4-e4b-media-mlx-mxfp8",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -22657,7 +22657,7 @@
       "format": "safetensors",
       "quantization": "NVFP4",
       "recipe": "gemma4-e4b-media-mlx-nvfp4",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -22685,7 +22685,7 @@
       "format": "safetensors",
       "quantization": "MLX-OPTIQ4-G64",
       "recipe": "gemma4-e4b-media-mlx-optiq4",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -22713,7 +22713,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE4-G64",
       "recipe": "gemma4-e4b-media-mlx-qat-affine4",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -22741,7 +22741,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE5-G64",
       "recipe": "gemma4-e4b-media-mlx-qat-affine5",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -22769,7 +22769,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE6-G64",
       "recipe": "gemma4-e4b-media-mlx-qat-affine6",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -22797,7 +22797,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE8-G64",
       "recipe": "gemma4-e4b-media-mlx-qat-affine8",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -22825,7 +22825,7 @@
       "format": "safetensors",
       "quantization": "MXFP4",
       "recipe": "gemma4-e4b-media-mlx-qat-mxfp4",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -22853,7 +22853,7 @@
       "format": "safetensors",
       "quantization": "MXFP8",
       "recipe": "gemma4-e4b-media-mlx-qat-mxfp8",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -22881,7 +22881,7 @@
       "format": "safetensors",
       "quantization": "NVFP4",
       "recipe": "gemma4-e4b-media-mlx-qat-nvfp4",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -22909,7 +22909,7 @@
       "format": "safetensors",
       "quantization": "MXFP8",
       "recipe": "gemma4-unified-media-mlx-base-mxfp8",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -22938,7 +22938,7 @@
       "format": "safetensors",
       "quantization": "NVFP4",
       "recipe": "gemma4-unified-media-mlx-base-nvfp4",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -22967,7 +22967,7 @@
       "format": "safetensors",
       "quantization": "MXFP8",
       "recipe": "gemma4-unified-media-mlx-mxfp8",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -22995,7 +22995,7 @@
       "format": "safetensors",
       "quantization": "NVFP4",
       "recipe": "gemma4-unified-media-mlx-nvfp4",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -23023,7 +23023,7 @@
       "format": "safetensors",
       "quantization": "MLX-OPTIQ4-G64",
       "recipe": "gemma4-unified-media-mlx-optiq4",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -23051,7 +23051,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE4-G64",
       "recipe": "gemma4-unified-media-mlx-qat-affine4",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -23856,7 +23856,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE5-G64",
       "recipe": "gemma4-unified-media-mlx-qat-affine5",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -23886,7 +23886,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE6-G64",
       "recipe": "gemma4-unified-media-mlx-qat-affine6",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -23916,7 +23916,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE8-G64",
       "recipe": "gemma4-unified-media-mlx-qat-affine8",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -23946,7 +23946,7 @@
       "format": "safetensors",
       "quantization": "MXFP4",
       "recipe": "gemma4-unified-media-mlx-qat-mxfp4",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -23976,7 +23976,7 @@
       "format": "safetensors",
       "quantization": "MXFP8",
       "recipe": "gemma4-unified-media-mlx-qat-mxfp8",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -24006,7 +24006,7 @@
       "format": "safetensors",
       "quantization": "NVFP4",
       "recipe": "gemma4-unified-media-mlx-qat-nvfp4",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -24090,7 +24090,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE8-G64",
       "recipe": "gemma4-e2b-media-mlx-unsloth-affine8",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -24120,7 +24120,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE8-G64",
       "recipe": "gemma4-e4b-media-mlx-unsloth-affine8",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -24257,7 +24257,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE4-G64",
       "recipe": "gemma4-e2b-media-mlx-unsloth-ud4",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",
@@ -24285,7 +24285,7 @@
       "format": "safetensors",
       "quantization": "MLX-AFFINE4-G64",
       "recipe": "gemma4-e4b-media-mlx-unsloth-ud4",
-      "reference_inputs": ["image", "video", "audio", "audio-tail"],
+      "reference_inputs": ["image", "video", "audio", "audio-tail", "audio-prepared"],
       "tags": [
         "visual-processor",
         "audio-processor",

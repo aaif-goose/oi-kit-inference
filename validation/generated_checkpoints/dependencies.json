@@ -98,7 +98,7 @@
     },
     {
       "path": "oi-kit-inference-media/src/audio/power_mel.rs",
-      "tags": ["lfm3-audio", "lfm3-omni"]
+      "tags": ["audio-processor", "lfm3-audio", "lfm3-omni"]
     },
     {
       "path": "oi-kit-inference-media/src/audio/mel_filters.rs",

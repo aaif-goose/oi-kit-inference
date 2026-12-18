@@ -9,6 +9,15 @@ import publisher_sources
 import torch
 
 
+def spectral_analysis(width):
+    """Keep PyTorch's FP32 window and transform choice consistent across CPU wheels."""
+    if not publisher_sources.LINUX_X86_64:
+        return nullcontext()
+    import pytorch_spectral
+
+    return pytorch_spectral.analysis(width)
+
+
 def marker_tokenizer():
     """Give the publisher named markers for expansion. No prompt text is tokenized."""
     from tokenizers import Tokenizer, models
@@ -58,6 +67,36 @@ def prompt_processor(family, config, **components):
         cls = tr.Lfm3VlProcessor if family == "lfm3_vl" else tr.Qwen3VLProcessor
         return bind(cls, image_processor=tr.Qwen2VLImageProcessor, video_processor=tr.Qwen3VLVideoProcessor)
     raise publisher_sources.MissingReference(f"placeholder processor for {family}")
+
+
+class PreparedFeatures:
+    """Isolate a learned audio tower with an already prepared feature batch."""
+
+    def __init__(self, tensors, family):
+        names = {"features", "mask"} if family == "gemma4" else {"features"}
+        if set(tensors) != names:
+            raise ValueError(f"{family}: expected {names} for prepared replay")
+        self.features = self.tensor(tensors["features"])
+        if self.features.ndim != 3 or self.features.shape[0] != 1:
+            raise ValueError("expected one prepared feature sequence")
+        if "mask" in names:
+            mask = self.tensor(tensors["mask"])
+            if mask.shape != self.features.shape[:2] or not torch.equal(mask, mask.bool()):
+                raise ValueError("invalid prepared feature mask")
+            self.mask = mask.bool()
+
+    @staticmethod
+    def tensor(item):
+        x = torch.tensor(item["values"], dtype=torch.float32).reshape(item["shape"])
+        if not x.numel() or not x.isfinite().all():
+            raise ValueError("invalid prepared input")
+        return x
+
+    def audio(self, family, config):
+        return {"input_features": self.features, "input_features_mask": self.mask}
+
+    def speech(self):
+        return self.features.mT.contiguous()
 
 
 class Media:
@@ -127,12 +166,7 @@ class Media:
         if family == "inkling":
             from transformers import InklingFeatureExtractor, InklingImageProcessor, InklingProcessor
 
-            spectral = nullcontext()
-            if publisher_sources.LINUX_X86_64:
-                import pytorch_spectral
-
-                spectral = pytorch_spectral.analysis(1600)
-            with spectral:
+            with spectral_analysis(1600):
                 processor = InklingProcessor(
                     InklingFeatureExtractor(),
                     InklingImageProcessor(),
@@ -177,7 +211,8 @@ class Media:
             json.loads(publisher_sources.verified("preprocessor_config.json"))
         )
         samples, kwargs = self.waveform()
-        features = processor(samples, **kwargs)["input_features"].float()
+        with spectral_analysis(processor.n_fft):
+            features = processor(samples, **kwargs)["input_features"].float()
         self.observe(processor, features=features.mT.contiguous())
         return features
 

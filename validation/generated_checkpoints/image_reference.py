@@ -5,6 +5,7 @@ from pathlib import Path
 
 import publisher_weights as bindings
 import torch
+from processors import Media
 from transformers import AutoConfig, AutoModelForImageTextToText
 
 
@@ -199,7 +200,8 @@ def inputs(model, family, prompt, modality, media, path, projector=None):
 
     if modality == "audio":
         audio = media.audio(family, model.config)
-        media.check_prompt(family, model.config, modality, prompt)
+        if isinstance(media, Media):
+            media.check_prompt(family, model.config, modality, prompt)
         if family == "gemma4":
             return {**audio, "mm_token_type_ids": slots.long() * 3}
         if family == "muse_spark":
