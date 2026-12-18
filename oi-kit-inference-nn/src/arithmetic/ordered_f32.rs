@@ -375,7 +375,9 @@ pub const fn attention_value_lanes(query_rows: u64) -> usize {
 
 /// Fused dot with a fixed lane count and a fixed pairwise merge.
 /// The caller selects whether the tail occupies its original lanes.
-#[inline]
+// Keep mul_add under the caller's runtime-selected FMA target features.
+#[cfg_attr(target_arch = "x86_64", inline(always))]
+#[cfg_attr(not(target_arch = "x86_64"), inline)]
 pub fn dot<const N: usize>(a: &[f32], b: &[f32], pad: bool) -> f32 {
     let mut lanes = [0.; N];
     let aligned = a.len() / N * N;
