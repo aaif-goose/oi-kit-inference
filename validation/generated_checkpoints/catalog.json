@@ -21270,6 +21270,7 @@
       "reference_inputs": ["voicechat", "frontend", "speech", "rnnt", "frontend-rnnt", "function", "tts", "codec", "codec-control", "codec-encode"],
       "tags": [
         "codec-roundtrip",
+        "tts-codec",
         "voicechat-checkpoint",
         "voicechat-rank-pcm",
         "voicechat-aria-conditioning",
@@ -21308,6 +21309,7 @@
       "reference_inputs": ["voicechat", "frontend", "speech", "rnnt", "frontend-rnnt", "function", "tts", "codec", "codec-control", "codec-encode"],
       "tags": [
         "codec-roundtrip",
+        "tts-codec",
         "voicechat-checkpoint",
         "voicechat-rank-pcm",
         "voicechat-aria-conditioning",
@@ -21346,6 +21348,7 @@
       "reference_inputs": ["voicechat", "frontend", "speech", "rnnt", "frontend-rnnt", "function", "tts", "codec", "codec-control", "codec-encode"],
       "tags": [
         "codec-roundtrip",
+        "tts-codec",
         "voicechat-checkpoint",
         "voicechat-rank-pcm",
         "voicechat-aria-conditioning",
@@ -21393,6 +21396,7 @@
       "reference_inputs": ["voicechat", "frontend", "speech", "rnnt", "frontend-rnnt", "function", "tts", "codec", "codec-control", "codec-encode"],
       "tags": [
         "codec-roundtrip",
+        "tts-codec",
         "voicechat-checkpoint",
         "voicechat-rank-pcm",
         "voicechat-aria-conditioning",
@@ -21421,6 +21425,7 @@
       "reference_inputs": ["voicechat", "frontend", "speech", "rnnt", "frontend-rnnt", "function", "tts", "codec", "codec-control", "codec-encode"],
       "tags": [
         "codec-roundtrip",
+        "tts-codec",
         "voicechat-checkpoint",
         "voicechat-rank-pcm",
         "voicechat-aria-conditioning",
@@ -21449,6 +21454,7 @@
       "reference_inputs": ["voicechat", "frontend", "speech", "rnnt", "frontend-rnnt", "function", "tts", "codec", "codec-control", "codec-encode"],
       "tags": [
         "codec-roundtrip",
+        "tts-codec",
         "voicechat-checkpoint",
         "voicechat-rank-pcm",
         "voicechat-aria-conditioning",
@@ -21479,6 +21485,7 @@
       "reference_inputs": ["voicechat", "frontend", "speech", "rnnt", "frontend-rnnt", "function", "tts", "codec", "codec-control", "codec-encode"],
       "tags": [
         "codec-roundtrip",
+        "tts-codec",
         "voicechat-checkpoint"
       ],
       "sources": [
@@ -21505,6 +21512,7 @@
       "reference_inputs": ["voicechat", "frontend", "speech", "rnnt", "frontend-rnnt", "function", "tts", "codec", "codec-control", "codec-encode"],
       "tags": [
         "codec-roundtrip",
+        "tts-codec",
         "voicechat-checkpoint"
       ],
       "sources": [
@@ -21540,6 +21548,7 @@
       "reference_inputs": ["voicechat", "frontend", "speech", "rnnt", "frontend-rnnt", "function", "tts", "codec", "codec-control", "codec-encode"],
       "tags": [
         "codec-roundtrip",
+        "tts-codec",
         "voicechat-checkpoint"
       ],
       "sources": [
@@ -21564,6 +21573,7 @@
       "workload": "execution",
       "reference_inputs": ["voicechat", "speech", "rnnt", "speech-rnnt", "function", "tts", "codec"],
       "tags": [
+        "tts-codec",
         "voicechat-checkpoint",
         "nemotron-h-checkpoint"
       ],
@@ -21589,6 +21599,7 @@
       "workload": "execution",
       "reference_inputs": ["voicechat", "speech", "rnnt", "speech-rnnt", "function", "tts", "codec"],
       "tags": [
+        "tts-codec",
         "voicechat-checkpoint",
         "nemotron-h-checkpoint"
       ],
@@ -21614,6 +21625,7 @@
       "workload": "execution",
       "reference_inputs": ["voicechat", "speech", "rnnt", "speech-rnnt", "function", "tts", "codec"],
       "tags": [
+        "tts-codec",
         "voicechat-checkpoint",
         "nemotron-h-checkpoint"
       ],

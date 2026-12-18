@@ -108,6 +108,7 @@ impl<'a> VoiceProbe<'a> {
     pub(super) fn tts(
         &self,
         generator: &mut TtsGenerator<Neural>,
+        decoder: &mut AudioDecoder<Neural>,
         characters: &CharacterMapping,
         frames: i32,
         state: &StateLayout,
@@ -197,12 +198,17 @@ impl<'a> VoiceProbe<'a> {
                             .map(|x| x as f32)
                             .collect(),
                     );
+                    rows.push(
+                        decoder
+                            .forward(chosen, true, self.ctx)?
+                            .to_f32_vec(self.ctx)?,
+                    );
                 }
             }
             self.compare(
                 "tts",
                 &rows,
-                json!({"measurement":"tensor","exact_row":rows.len()-1, "mask":mask,
+                json!({"measurement":"tensor","exact_row":rows.len()-2, "mask":mask,
                 "codes":codes,"text":text,"mixtures":mixtures,"noise":noises}),
             )
         });
@@ -391,14 +397,13 @@ pub(super) fn full(
                 json!({"measurement":"tensor","exact_row":1,"pcm":pcm}),
             )
         });
-    }
-    {
         let mut generator = TtsGenerator::<Neural>::new(&config.tts, 256, 37, ctx)?;
         bind(retained, &mut generator, ctx)?;
         let declaration =
             TransformerDeclaration::new(TransformerConfig::new(&config.tts.backbone)?)?;
         probe.tts(
             &mut generator,
+            &mut decoder,
             &construction.host_conditioning().characters,
             37,
             declaration.definition().state_layout(),

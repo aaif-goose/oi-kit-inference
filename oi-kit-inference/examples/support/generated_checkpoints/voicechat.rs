@@ -1521,7 +1521,13 @@ pub(super) fn pcm_round_trip(root: &Path, affine_bits: Option<usize>) -> Result<
             special_pad: vocabulary as i32 - 1,
         },
     )?;
-    probe.tts(&mut generator, &characters, prompt_frames, &tts_layout);
+    probe.tts(
+        &mut generator,
+        &mut decoder,
+        &characters,
+        prompt_frames,
+        &tts_layout,
+    );
     super::conformance("controlled_session", "voicechat", || {
         let fusion = ChannelFusion::from_config(&profile.channels)?;
         let prompt = NativeTensor::from_i32_slice(

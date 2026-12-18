@@ -23,21 +23,25 @@ def rows(*results):
     return values
 
 
-def codec(weights, config, request):
+def codec_model(weights, config, request):
     state = group(weights, "waveform." if request["compact"] else "tts_model.audio_codec.")
     model = nemo.ear().RVQVAEModel(OmegaConf.create(config))
+    if request["input"] != "codec-encode":
+        model.register_module("encoder", None)
+    if request["compact"]:
+        # The compact synthesis artifact contains only the codebook centroids.
+        model.prvq.register_module("_variance_list", None)
+    return nemo.bind(model, state)
+
+
+def codec(weights, config, request):
+    model = codec_model(weights, config, request)
     if request["input"] == "codec-encode":
-        nemo.bind(model, state)
         pcm = torch.tensor(request["pcm"])[None, None]
         latents = model.ae_encode(pcm)
         codes, _ = model.encode(pcm, torch.tensor([pcm.shape[-1]]))
         decoded, _ = model.decode(codes)
         return rows(latents, codes, decoded)
-    model.register_module("encoder", None)
-    if request["compact"]:
-        # The compact synthesis artifact contains only the codebook centroids.
-        model.prvq.register_module("_variance_list", None)
-    nemo.bind(model, state)
     codes = torch.tensor(request["codes"]).reshape(1, -1, config["num_quantizers"])
     if request["input"] == "codec-control":
         codes = nemo.ear().replace_control_speech_codes(
@@ -135,7 +139,14 @@ def reference(publisher, path, request):
     if kind in {"codec", "codec-control", "codec-encode"}:
         return codec(weights, audio, request)
     if kind == "tts":
-        return synthesis(weights, synthesizer, request, text, path, {} if compact else store.tables)
+        values, chosen = synthesis(weights, synthesizer, request, text, path, {} if compact else store.tables)
+        if compact:
+            _, waveform = publisher.safetensors(path / "voicechat-codec")
+        else:
+            waveform = store.component("codec")
+        decoder = codec_model(waveform, audio, request)
+        pcm, _ = decoder.decode(chosen.reshape(1, 1, audio["num_quantizers"]))
+        return rows(*values, chosen, pcm)
     raise ValueError(kind)
 
 
@@ -255,4 +266,4 @@ def synthesis(weights, settings, request, text, path, tables):
         )
     if forced.mixtures or forced.noise:
         raise ValueError("unconsumed NeMo mixture draws")
-    return rows(*values, chosen)
+    return values, chosen

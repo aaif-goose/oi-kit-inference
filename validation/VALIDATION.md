@@ -262,7 +262,9 @@ outside the supported real factorizations use RustFFT's host planner.
   blank alone. All nine vocabulary rows and greedy IDs are compared.
   Both TTS runs use the same
   mixture draws and noise. They compare the logits before sampling and
-  require all 31 final code IDs to match. The full geometries include
+  require all 31 final code IDs to match. Each side decodes its own generated
+  frame with EAR's finite-sequence decoder. The 1,764 reconstructed samples
+  must pass the same waveform limits as the standalone codec. Full geometries include
   frontend and codec encoder observations, even for admission workloads.
   As with LiquidCodec, the `codec-encode` comparison observes the encoder
   latents, exact codes and reconstructed waveform without sharing intermediate
