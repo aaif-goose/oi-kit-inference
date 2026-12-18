@@ -2617,6 +2617,7 @@ dependencies = [
  "oi-kit-inference-core",
  "oi-kit-inference-gguf",
  "oi-kit-inference-nn",
+ "pulp",
  "rayon",
  "ref-cast",
  "safemlx",

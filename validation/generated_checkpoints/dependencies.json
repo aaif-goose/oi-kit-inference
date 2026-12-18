@@ -255,6 +255,14 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/native_quantization.rs",
+      "all": true
+    },
+    {
+      "prefix": "oi-kit-inference-backend-mlx/src/backend/nn/native_quantization/",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-backend-mlx/src/backend/nn/normalization.rs",
       "all": true
     },

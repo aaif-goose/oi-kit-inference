@@ -24,6 +24,13 @@ pub(super) fn project(
         .div_ceil(LANES)
         .min(MAX_GROUPS)
         .min(STAGING_BYTES / size_of::<Group>() / (columns + rows));
+    // Avoid padded lanes when each FMA is a library call.
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "fma")))]
+    let groups = if pulp::x86::V3::try_new().is_some() {
+        groups
+    } else {
+        0
+    };
     if tokens < 4 || groups == 0 {
         for (x, y) in inputs
             .chunks_exact(columns)
@@ -55,15 +62,12 @@ pub(super) fn project(
                 |scratch, (row, sums)| {
                     sums.fill([0.0; LANES]);
                     weights.visit_row_blocks(first + row, scratch, |column, block| {
-                        for (sum, tile) in sums.iter_mut().zip(x.chunks_exact(columns)) {
-                            let mut acc = *sum;
-                            for (&w, values) in block.iter().zip(&tile[column..]) {
-                                for lane in 0..LANES {
-                                    acc[lane] = values[lane].mul_add(w, acc[lane]);
-                                }
-                            }
-                            *sum = acc;
+                        #[cfg(all(target_arch = "x86_64", not(target_feature = "fma")))]
+                        if let Some(simd) = pulp::x86::V3::try_new() {
+                            return simd
+                                .vectorize(|| add_to_batch(sums, &x, columns, column, block));
                         }
+                        add_to_batch(sums, &x, columns, column, block);
                     })
                 },
             )?;
@@ -96,7 +100,14 @@ fn project_one(
                 let row = first + group * 4;
                 if dest.len() < 4 {
                     for (offset, value) in dest.iter_mut().enumerate() {
-                        *value = weights.dot_row(row + offset, input, &mut scratch[0])?;
+                        *value = 0.0;
+                        weights.visit_row_blocks(
+                            row + offset,
+                            &mut scratch[0],
+                            |column, block| {
+                                add_to_row(std::array::from_mut(value), &input[column..], [block])
+                            },
+                        )?;
                     }
                     return Ok(());
                 }
@@ -105,17 +116,46 @@ fn project_one(
                     row,
                     scratch.each_mut().map(|w| w.as_mut_slice()),
                     |column, blocks| {
-                        let width = blocks[0].len();
-                        let lanes = blocks.map(|w| &w[..width]);
-                        for (i, &x) in input[column..column + width].iter().enumerate() {
-                            for lane in 0..4 {
-                                sums[lane] = x.mul_add(lanes[lane][i], sums[lane]);
-                            }
-                        }
+                        add_to_row(&mut sums, &input[column..], blocks);
                     },
                 )?;
                 dest.copy_from_slice(&sums);
                 Ok(())
             },
         )
+}
+
+// Keep the arithmetic inline at the dispatch site. Generic x86 binaries
+// otherwise call fmaf for each product even on CPUs with hardware FMA.
+#[inline(always)]
+fn add_to_batch(sums: &mut [Group], x: &[Group], columns: usize, column: usize, block: &[f32]) {
+    for (sum, tile) in sums.iter_mut().zip(x.chunks_exact(columns)) {
+        let mut acc = *sum;
+        for (&w, values) in block.iter().zip(&tile[column..]) {
+            for lane in 0..LANES {
+                acc[lane] = values[lane].mul_add(w, acc[lane]);
+            }
+        }
+        *sum = acc;
+    }
+}
+
+#[inline]
+fn add_to_row<const N: usize>(sums: &mut [f32; N], input: &[f32], blocks: [&[f32]; N]) {
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "fma")))]
+    if let Some(simd) = pulp::x86::V3::try_new() {
+        return simd.vectorize(|| accumulate_rows(sums, input, blocks));
+    }
+    accumulate_rows(sums, input, blocks);
+}
+
+#[inline(always)]
+fn accumulate_rows<const N: usize>(sums: &mut [f32; N], input: &[f32], blocks: [&[f32]; N]) {
+    let width = blocks[0].len();
+    let lanes = blocks.map(|w| &w[..width]);
+    for (i, &x) in input[..width].iter().enumerate() {
+        for lane in 0..N {
+            sums[lane] = x.mul_add(lanes[lane][i], sums[lane]);
+        }
+    }
 }
