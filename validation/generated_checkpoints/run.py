@@ -160,10 +160,11 @@ def compact_batch(cases, executable, placement, directory, timeout, supervisor, 
     return results
 
 
-CAUSAL = {"text", "image", "video", "audio", "audio-tail", "voicechat", "target", "target-accept"}
+CAUSAL = {"text", "image", "video", "audio", "audio-tail", "audio-prepared", "voicechat", "target", "target-accept"}
 ACTIVATIONS = {
     "confidence",
     "speech",
+    "speech-prepared",
     "codec",
     "feedback",
     "tts",
@@ -184,6 +185,7 @@ FIXED_ROWS = {
     "masked": 4,
     "confidence": 1,
     "speech": 2,
+    "speech-prepared": 2,
     "vision-image": 2,
     "vision-video": 2,
     "omni-image": 2,
@@ -258,8 +260,7 @@ def verify_calls(role: str, modules: dict[str, int]) -> None:
         require("DiffusionGemmaEncoderModel")
         require("DiffusionGemmaDecoderModel")
         require("DiffusionGemmaSelfConditioning")
-    if role == "audio-tail":
-        role = "audio"
+    role = role.removesuffix("-prepared").removesuffix("-tail")
     if role == "audio" and count("Gemma4AudioModel"):
         require("Gemma4MultimodalEmbedder")
     if role == "speech":

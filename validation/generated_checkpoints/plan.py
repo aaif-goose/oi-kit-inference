@@ -30,6 +30,7 @@ REFERENCE_INPUTS = {
     "video",
     "audio",
     "audio-tail",
+    "audio-prepared",
     "draft",
     "categorical",
     "confidence",
@@ -39,6 +40,7 @@ REFERENCE_INPUTS = {
     "masked",
     "voicechat",
     "speech",
+    "speech-prepared",
     "depth",
     "codec",
     "feedback",
@@ -202,6 +204,8 @@ def read_catalog(data: dict) -> dict:
         required = tags & {"image", "video", "audio"}
         if "audio" in required and case["family"] in {"gemma4", "inkling"}:
             required.add("audio-tail")
+        if case["family"] == "gemma4" and "audio" in required:
+            required.add("audio-prepared")
         if tags & {"embedded-prediction", "gemma4-assistant", "speculative", "deepseek-v4-gguf-draft"}:
             required.add("draft")
         if "cached-mtp" in tags:
@@ -230,7 +234,7 @@ def read_catalog(data: dict) -> dict:
             if case.get("exclusive"):
                 required.update({"frontend", "codec-control", "codec-encode"})
         if case["family"] == "lfm3_audio":
-            required.update({"text", "speech", "depth", "feedback", "codec"})
+            required.update({"text", "speech", "speech-prepared", "depth", "feedback", "codec"})
             if case["format"] == "safetensors":
                 required.add("codec-encode")
             if "lfm3-omni" in tags:

@@ -1000,6 +1000,9 @@ def load_media(path, family, prompt, modality, media, companion=None):
 def reference(request):
     path = Path(request["checkpoint"])
     family, modality = request["family"], request["input"]
+    if modality.endswith("-prepared"):
+        modality = modality.removesuffix("-prepared")
+        request = {**request, "input": modality}
     if modality == "audio-tail":
         modality = "audio"
     prompt, continuation = request.get("prompt", []), request.get("continuation", [])
@@ -1173,11 +1176,19 @@ def checked_reference(request):
         raise ValueError("publisher requires FP32 inference with autocast disabled")
     replay = replay_inputs(request)
     processor = None
-    if "raw_media" in request:
+    if "media" in request:
+        raise ValueError("only the publisher may construct model media inputs")
+    if "prepared_features" in request or request["input"].endswith("-prepared"):
+        from processors import PreparedFeatures
+
+        isolated = {("gemma4", "audio-prepared"), ("lfm3_audio", "speech-prepared")}
+        if "raw_media" in request or (request["family"], request["input"]) not in isolated:
+            raise ValueError("prepared features require a separate learned-tower replay")
+        media = PreparedFeatures(request["prepared_features"], request["family"])
+        request = {**request, "media": media}
+    elif "raw_media" in request:
         from processors import Media
 
-        if "media" in request:
-            raise ValueError("ambiguous raw and prepared media")
         processor = Media(request["raw_media"])
         request = {**request, "media": processor}
     bindings.reset()
