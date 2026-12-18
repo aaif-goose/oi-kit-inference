@@ -1153,6 +1153,8 @@ def replay_inputs(request):
     fields = {k: v for k, v in request.items() if k not in ("checkpoint", "companion") and v is not None}
     encoded = json.dumps(fields, allow_nan=False, sort_keys=True, separators=(",", ":")).encode()
     keys = ("prompt", "continuation", "prefill_positions", "positions", "capacity", "selector_top_k")
+    if request["input"] in {"speech-rnnt", "frontend-rnnt"}:
+        keys += ("labels",)
     return {"sha256": hashlib.sha256(encoded).hexdigest(), **{k: fields[k] for k in keys if k in fields}}
 
 

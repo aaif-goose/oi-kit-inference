@@ -124,19 +124,23 @@ def bind(model, weights):
     return model
 
 
+def conformer(config):
+    encoder = config["encoder"].copy()
+    encoder.pop("_target_")
+    return asr().ConformerEncoder(**encoder)
+
+
 def speech(weights, config, mel):
     lib = asr()
     # Wire NeMo's identity connector explicitly. Inputs are already the
     # publisher's frame-major feature windows, with no augmentation.
     model = lib.AudioPerceptionModule.__new__(lib.AudioPerceptionModule)
     nn.Module.__init__(model)
-    encoder = config["encoder"].copy()
-    encoder.pop("_target_")
-    model.encoder = lib.ConformerEncoder(**encoder)
+    model.encoder = conformer(config)
     model.modality_adapter = lib.IdentityConnector()
     model.modality_adapter_quantizer_levels = None
     model.spec_augmentation = None
-    model.proj = nn.Linear(encoder["d_model"], config["output_dim"])
+    model.proj = nn.Linear(config["encoder"]["d_model"], config["output_dim"])
     bind(model, weights)
     projected, lengths, hidden = model(
         processed_signal=mel.mT, processed_signal_length=torch.tensor([mel.shape[1]]), return_encoder_emb=True
@@ -146,7 +150,38 @@ def speech(weights, config, mel):
     return hidden, projected
 
 
-def rnnt(decoder_weights, joint_weights, config, frames, labels):
+def streaming_encoder(weights, config, mel):
+    """Feed consecutive windows to NeMo with its own cached attention and convolution state."""
+    encoder = bind(conformer(config), weights)
+    cache = encoder.get_initial_cache_state()
+    stream = encoder.streaming_cfg
+    first, step = stream.chunk_size
+    context = stream.pre_encode_cache_size[1]
+    drop = stream.drop_extra_pre_encoded
+    if first + 4 * step != mel.shape[1] or stream.shift_size != stream.chunk_size:
+        raise ValueError(f"unexpected NeMo streaming schedule {stream}")
+    outputs = []
+    for end in range(first, mel.shape[1] + 1, step):
+        # The first window has no overlap. Left-pad incomplete context
+        # on subsequent windows before the causal subsampler.
+        width = first if end == first else context + step
+        window = mel[:, max(0, end - width) : end].mT
+        window = torch.nn.functional.pad(window, (width - window.shape[-1], 0))
+        stream.drop_extra_pre_encoded = 0 if end == first else drop
+        hidden, length, *cache = encoder(
+            audio_signal=window,
+            length=torch.tensor([width]),
+            cache_last_channel=cache[0],
+            cache_last_time=cache[1],
+            cache_last_channel_len=cache[2],
+        )
+        if length.item() != 1 or hidden.shape[-1] != 1:
+            raise ValueError("expected one streaming Conformer output")
+        outputs.append(hidden)
+    return torch.cat(outputs, dim=-1).mT
+
+
+def rnnt(decoder_weights, joint_weights, config, frames, labels, *, score_after_label=False):
     lib = asr()
     decoder = config["decoder_config"].copy()
     decoder.pop("_target_")
@@ -162,6 +197,9 @@ def rnnt(decoder_weights, joint_weights, config, frames, labels):
         rows.append(projection.joint(frame[:, None], prediction[:, -1:]).flatten())
         if index < len(labels):
             prediction, state = predictor.predict(torch.tensor([[labels[index]]]), state=state, add_sos=False)
+            if score_after_label:
+                # The next decision is blank, on the same acoustic frame.
+                rows.append(projection.joint(frame[:, None], prediction[:, -1:]).flatten())
     return torch.stack(rows)
 
 
@@ -224,7 +262,7 @@ def frontend(weights, config, pcm):
     model = bind(scope["FilterbankFeatures"](**cfg), weights)
     features, lengths = model(torch.tensor([pcm]), torch.tensor([len(pcm)]))
     # Centered STFT includes the frame exactly at the right boundary.
-    # The first streaming window consumes only the preceding eight hops.
-    if lengths.item() != 9:
+    frames = len(pcm) // cfg["n_window_stride"] + 1
+    if lengths.item() != frames or features.shape[2] < frames:
         raise ValueError(f"wrong mel frontend length {lengths}")
-    return features[0, :, :8].mT
+    return features[0, :, :frames].mT

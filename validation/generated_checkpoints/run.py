@@ -164,6 +164,8 @@ CAUSAL = {
     "text", "pool-transition", "image", "video", "audio", "audio-tail",
     "audio-prepared", "voicechat", "target", "target-accept",
 }
+RNNT_STREAMS = {"speech-rnnt", "frontend-rnnt"}
+CAUSAL_STEPS = {role: 6 if role == "voicechat" else 4 for role in CAUSAL}
 ACTIVATIONS = {
     "confidence",
     "confidence-live",
@@ -184,7 +186,8 @@ ACTIVATIONS = {
 # causal prefill and decode sequence does. Draft lengths depend on EOS and
 # acceptance, and the categorical stream count comes from the artifact.
 FIXED_ROWS = {
-    **dict.fromkeys(CAUSAL - FULL_PREFILL_INPUTS, 5),
+    **{role: 1 + CAUSAL_STEPS[role] for role in CAUSAL - FULL_PREFILL_INPUTS},
+    **dict.fromkeys(RNNT_STREAMS, 9),
     **dict.fromkeys(("diffusion", "diffusion-image", "diffusion-video"), 8),
     "masked": 4,
     "confidence": 1,
@@ -231,7 +234,7 @@ def verify_calls(family: str, role: str, modules: dict[str, int]) -> None:
         raise ValueError(f"{role}: expected a standalone {single[role]} call")
     if role in CAUSAL:
         # Nemotron-Labs exposes its causal pass through the encoder directly.
-        if count("ForCausalLM", "ForConditionalGeneration", "Ministral3Model") != 5:
+        if count("ForCausalLM", "ForConditionalGeneration", "Ministral3Model") != 1 + CAUSAL_STEPS[role]:
             raise ValueError(f"{role}: incomplete publisher prefill and decode")
     if "image" in role or "video" in role:
         require("VisionModel", "VisionEmbedder")
@@ -282,9 +285,16 @@ def verify_calls(family: str, role: str, modules: dict[str, int]) -> None:
         require(decoder)
         if role == "codec-encode":
             require(encoder)
-    if role == "rnnt":
+    if role in RNNT_STREAMS:
+        if count("ConformerEncoder") != 5:
+            raise ValueError(f"{role}: incomplete streaming encoder history")
+        if role == "frontend-rnnt":
+            require("FilterbankFeatures")
+    if role == "rnnt" or role in RNNT_STREAMS:
         # NeMo exposes joint() separately from RNNTJoint.forward().
         require("Linear")
+        if count("LSTMDropout") != (4 if role == "rnnt" else 5):
+            raise ValueError(f"{role}: incomplete RNNT predictor history")
     if role == "tts":
         require("T5GemmaEncoder")
         require("Gemma3TextModel")
@@ -296,7 +306,6 @@ def verify_calls(family: str, role: str, modules: dict[str, int]) -> None:
         "speech": ("AudioPerceptionModule", "Lfm3AudioProjector"),
         "depth": ("Lfm3AudioDepthDecoder",),
         "confidence": ("DSparkConfidenceHead",),
-        "rnnt": ("LSTMDropout",),
         "masked": ("Ministral3Model",),
         "categorical": ("MoshiDepthDecoder", "StreamingTransformer"),
     }
@@ -418,7 +427,13 @@ def measurement(data: dict, row: dict, family: str) -> dict:
         ids = replay.get(field, [])
         if not isinstance(ids, list) or any(type(i) is not int or i < 0 for i in ids):
             raise ValueError(f"{role}: invalid replay {field}")
-    if role in CAUSAL and (not replay.get("prompt") or len(replay.get("continuation", [])) != 4):
+    if role in RNNT_STREAMS and replay.get("labels") != [1, 3, 2, 4]:
+        raise ValueError(f"{role}: incomplete teacher-forced RNNT transcript")
+    if role == "voicechat" and replay.get("continuation") != [21, 12, 31, 4, 32, 31]:
+        raise ValueError("incomplete VoiceChat sparse embedding boundary")
+    if role in CAUSAL and (
+        not replay.get("prompt") or len(replay.get("continuation", [])) != CAUSAL_STEPS[role]
+    ):
         raise ValueError(f"{role}: missing prefill or cached decode IDs")
     if role in FULL_PREFILL_INPUTS:
         count = {
@@ -467,6 +482,10 @@ def measurement(data: dict, row: dict, family: str) -> dict:
         widths = {"lfm3_audio": [128, 48, 7680], "nemotron_voicechat": [1536, 93, 5292]}
         if [score["width"] for score in scores] != widths[family]:
             raise ValueError(f"{family}: incomplete codec round trip")
+    if role in RNNT_STREAMS:
+        width = 1025 if role == "frontend-rnnt" else 9
+        if any(score["width"] != width for score in scores):
+            raise ValueError(f"{role}: incomplete RNNT vocabulary")
     if role in CAUSAL and len({score["width"] for score in scores}) != 1:
         raise ValueError("prefill and cached vocabulary widths differ")
     for index, score in enumerate(scores):

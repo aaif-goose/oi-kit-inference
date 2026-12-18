@@ -1213,6 +1213,10 @@
       "tags": ["voicechat-checkpoint", "codec-roundtrip"]
     },
     {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/voice_recognition.rs",
+      "tags": ["voicechat-checkpoint"]
+    },
+    {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/voicechat.rs",
       "tags": [
         "voicechat-checkpoint"

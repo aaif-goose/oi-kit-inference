@@ -48,6 +48,8 @@ REFERENCE_INPUTS = {
     "feedback",
     "function",
     "rnnt",
+    "speech-rnnt",
+    "frontend-rnnt",
     "frontend",
     "tts",
     "codec-control",
@@ -249,7 +251,9 @@ def read_catalog(data: dict) -> dict:
         if case["family"] == "nemotron_voicechat":
             required.update({"voicechat", "speech", "rnnt", "function", "tts", "codec"})
             if case.get("exclusive"):
-                required.update({"frontend", "codec-control", "codec-encode"})
+                required.update({"frontend", "frontend-rnnt", "codec-control", "codec-encode"})
+            else:
+                required.add("speech-rnnt")
         if case["family"] == "lfm3_audio":
             required.update({"text", "speech", "speech-prepared", "depth", "feedback", "codec"})
             if case["format"] == "safetensors":
