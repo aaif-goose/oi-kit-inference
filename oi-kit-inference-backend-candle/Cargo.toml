@@ -33,6 +33,9 @@ thiserror.workspace = true
 half.workspace = true
 rayon = "1"
 
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+pulp = "0.22"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 candle-metal-kernels = { version = "0.11", optional = true }
 objc2-metal = { version = "0.3", optional = true }

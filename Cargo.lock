@@ -2602,6 +2602,7 @@ dependencies = [
  "oi-kit-inference-core",
  "oi-kit-inference-gguf",
  "oi-kit-inference-nn",
+ "pulp",
  "rayon",
  "thiserror 2.0.21",
 ]

@@ -385,9 +385,20 @@ fn accumulate_block(
     weights: &[f32],
     outputs: &mut [f32],
 ) {
-    use oi_kit_inference_nn::arithmetic::ordered_f32::unpacked_dot;
+    // Generic x86 binaries otherwise call fmaf for every coefficient.
+    // Dispatch once per decoded block, outside the token loop.
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "fma")))]
+    if let Some(simd) = pulp::x86::V3::try_new() {
+        return simd.vectorize(|| dot_block(values, columns, column, weights, outputs));
+    }
+    dot_block(values, columns, column, weights, outputs)
+}
+
+#[inline(always)]
+fn dot_block(values: &[f32], columns: usize, column: usize, weights: &[f32], outputs: &mut [f32]) {
+    use oi_kit_inference_nn::arithmetic::ordered_f32::dot;
     for (output, token) in outputs.iter_mut().zip(values.chunks_exact(columns)) {
-        *output += unpacked_dot(&token[column..column + weights.len()], weights);
+        *output += dot::<16>(&token[column..column + weights.len()], weights, false);
     }
 }
 

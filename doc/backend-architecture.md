@@ -150,8 +150,10 @@ reduction boundary. Candle keeps its sixteen-lane dot. MLX accumulates in
 column order, grouping four output rows during decode or up to 64 tokens
 during prefill. Each worker uses at most four buffers. MLX stages at most
 4 MiB of transposed activations and results per projection and uses direct
-row contractions when a tile would exceed that limit. The weights remain
-packed. Direct Metal kernels operate on the packed weights.
+row contractions when a tile would exceed that limit. Both backends use
+hardware FMA for these ordered projections on x86-64-v3 CPUs, including
+in generic x86-64 builds. The weights remain packed. Direct Metal kernels
+operate on the packed weights.
 
 For FP32 activations and contiguous BF16 projection matrices on ARM CPUs,
 Candle widens coefficients during contraction. It preserves the dense FP32
