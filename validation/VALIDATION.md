@@ -269,8 +269,11 @@ following values.
 
 `cache_conformance` compares cached native execution with native full-prefix
 recomputation using the same arithmetic where supported. `storage_equivalence`
-compares native execution on equivalent encodings. Controlled sessions,
-speculation, residency, realtime and Ring checks have their own outcomes.
+compares native execution on equivalent encodings. A catalog tag such as
+`storage-text` requires exactly one such check for that input. For Qwen3
+K-quants this compares the packed GGUF with its decoded dense GGUF.
+Controlled sessions, speculation, residency, realtime and Ring checks have
+their own outcomes.
 A case fails on any unsuccessful check or incomplete run. The catalog
 inventory flag records family coverage only. The runner exits nonzero on
 numerical discrepancies as well as infrastructure failures. The TSV lists

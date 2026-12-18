@@ -563,15 +563,7 @@ pub(super) fn gguf_text(
     };
     let qwen = family == "qwen3";
     let checkpoint = root.join("model.gguf");
-    // Candle quantizes activations in these K-quant kernels. Use an encoded
-    // full-prefix run to isolate cache behavior from that arithmetic change.
-    let packed_reference =
-        qwen && matches!(encoding, Encoding::Q4Km | Encoding::Q5Km | Encoding::Q6K);
-    let reference_checkpoint = if packed_reference {
-        checkpoint.clone()
-    } else {
-        root.join("dense.gguf")
-    };
+    let reference_checkpoint = root.join("dense.gguf");
     let tied =
         !independent_output && (!qwen || !matches!(encoding, Encoding::Q5Km | Encoding::Q6K));
     let mut weights = weights(width, tied, false, qwen);
@@ -707,9 +699,7 @@ pub(super) fn gguf_text(
         .iter()
         .map(|weight| weight.shape.iter().rev().map(|&axis| axis as u64).collect())
         .collect();
-    for (path, encoded) in std::iter::once((&checkpoint, true))
-        .chain((!packed_reference).then_some((&reference_checkpoint, false)))
-    {
+    for (path, encoded) in [(&checkpoint, true), (&reference_checkpoint, false)] {
         metadata.insert(
             "general.file_type".into(),
             V::Uint32(if encoded { file_type } else { 0 }),
