@@ -259,6 +259,10 @@
       "all": true
     },
     {
+      "prefix": "oi-kit-inference-backend-candle/",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-backend-mlx/src/tensor.rs",
       "all": true
     },
@@ -543,10 +547,6 @@
     },
     {
       "path": "oi-kit-inference-architectures/src/preparation_selection.rs",
-      "all": true
-    },
-    {
-      "prefix": "oi-kit-inference-backend-candle/",
       "all": true
     },
     {
