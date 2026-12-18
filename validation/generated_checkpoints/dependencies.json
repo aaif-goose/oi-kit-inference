@@ -1210,7 +1210,7 @@
     },
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/voice_observations.rs",
-      "tags": ["voicechat-checkpoint", "codec-roundtrip"]
+      "tags": ["voicechat-checkpoint", "codec-roundtrip", "tts-codec"]
     },
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/voice_recognition.rs",

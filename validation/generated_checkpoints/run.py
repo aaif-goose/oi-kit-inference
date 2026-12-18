@@ -206,7 +206,7 @@ FIXED_ROWS = {
     "frontend": 1,
     "function": 2,
     "rnnt": 4,
-    "tts": 17,
+    "tts": 18,
 }
 EXACT_ROWS = {"codec-control": 0, "codec-encode": 1, "tts": 16}
 COMPARED = {"numerical_failure", "passed"}
@@ -300,6 +300,7 @@ def verify_calls(family: str, role: str, modules: dict[str, int]) -> None:
         require("Gemma3TextModel")
         require("CharAwareSubwordEncoder")
         require("RVQEARTTSModel")
+        require("Latent2Wav")
 
     components = {
         "audio": ("AudioModel", "UnifiedMultimodalEmbedder"),
@@ -477,6 +478,8 @@ def measurement(data: dict, row: dict, family: str) -> dict:
         raise ValueError("invalid publisher measurements")
     if role in FIXED_ROWS and total != FIXED_ROWS[role]:
         raise ValueError(f"{role} requires {FIXED_ROWS[role]} observations")
+    if role == "tts" and [score["width"] for score in scores[-2:]] != [31, 1764]:
+        raise ValueError("incomplete synthesized EAR frame")
     if role == "codec-encode":
         # Four 12-codebook Liquid frames or three 31-codebook EAR frames.
         widths = {"lfm3_audio": [128, 48, 7680], "nemotron_voicechat": [1536, 93, 5292]}

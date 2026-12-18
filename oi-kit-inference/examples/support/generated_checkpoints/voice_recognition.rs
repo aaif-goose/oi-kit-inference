@@ -67,7 +67,7 @@ impl RnntExecution<Neural> for ForcedJoint {
     fn select_symbol(&mut self, logits: &NativeTensor, _: &Context) -> Result<usize, RnntError> {
         let index = self.rows.len();
         self.rows.push(logits.clone());
-        if index < 2 * LABELS.len() && index % 2 == 0 {
+        if index < 2 * LABELS.len() && index.is_multiple_of(2) {
             Ok(LABELS[index / 2])
         } else {
             Ok(self.dimensions().vocab_size as usize)

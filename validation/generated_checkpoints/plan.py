@@ -270,6 +270,8 @@ def read_catalog(data: dict) -> dict:
             required.update({"text", "masked"})
         if "image-video" in tags and not set(inputs) & {"image", "vision-image", "diffusion-image"}:
             raise ValueError(f"{case_id} requires independent vision coverage")
+        if ("tts" in inputs) != ("tts-codec" in tags):
+            raise ValueError(f"{case_id} must declare the waveform handoff for TTS")
         if ("codec-encode" in inputs) != ("codec-roundtrip" in tags):
             raise ValueError(f"{case_id} must declare the encoder and codec round trip together")
         if missing := required - set(inputs):
