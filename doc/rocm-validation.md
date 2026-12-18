@@ -11,7 +11,7 @@ Every result below was measured with the code of the commit that adds
 this document (the chunk-boundary results and every BF16 result with the
 commit that adds the chunk-boundary test, the 300-token chunk-boundary
 results and every result of the matrix instruction order with the commit
-that adds that order), on two AMD Radeon AI PRO R9700 cards (gfx1201, wavefront
+that adds that order, except its speed table, see there), on two AMD Radeon AI PRO R9700 cards (gfx1201, wavefront
 size 32) under Linux 7.3.4 (Debian's 7.3.4-1~bpo13+1 source and
 configuration, built with `CONFIG_HSA_AMD_P2P` enabled), once with each
 of the ROCm SDK releases 10.2.0 and 7.14.0. Both cards are the same
@@ -424,6 +424,37 @@ cosine `0.9999983`), with BF16 values that differ from the default
 order's. The ROCm backend has no parameter access (discovery, queries,
 projections or overlays of parameters), in either order, so parameter
 interventions are not covered.
+
+Speed on card 1 with SDK 10.2.0, through `PreparedTextModel::generate_tokens`:
+a prompt of pseudo-random vocabulary ids (`1000 + (7919 i) mod 20000`) in
+one pass, then 128 greedy tokens; each value is the median over three
+interleaved passes of the median of runs 3 to 7 of seven; decode is the
+rate from the first to the last token. The build measured runs the same
+kernels with the same launches as this commit, and its score dumps of
+both orders are byte-identical to this commit's.
+Time to first token (TTFT) and decode rate in the matrix-vector order
+(the default, within 1% of the same code without the option) and
+the matrix instruction order:
+
+| Checkpoint | Decode at 1 token, matrix-vector | Matrix instruction | TTFT at 512, matrix-vector | Matrix instruction | TTFT at 2,048, matrix-vector | Matrix instruction |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| SmolLM2-135M BF16 | 484.0 tokens/s | 491.9 tokens/s | 31.1 ms | 13.9 ms | 180.4 ms | 114.2 ms |
+| MiniCPM5-1B BF16 | 231.8 tokens/s | 226.1 tokens/s | 105.7 ms | 36.1 ms | 564.3 ms | 283.0 ms |
+| MiniCPM5-2B BF16 | 101.7 tokens/s | 98.8 tokens/s | 272.7 ms | 77.9 ms | 1,346.9 ms | 556.0 ms |
+| Yi-1.5-6B-Chat BF16 | 48.9 tokens/s | 48.5 tokens/s | 701.4 ms | 160.3 ms | 3,200.4 ms | 1,040.9 ms |
+
+Decode runs 0.8% (Yi-1.5-6B-Chat) to 2.9% (MiniCPM5-2B) slower in the
+matrix instruction order and 1.6% faster for SmolLM2-135M; launches and
+host waits per token and launches per prompt are equal in both orders.
+The order changes only the projections; the other operators of a prompt,
+causal attention among them, keep their kernels.
+
+The CLI shows the same difference: with `--backend rocm --raw
+--temperature 0 --max-tokens 64 --verbose`, MiniCPM5-2B BF16 and a
+1,938-token text prompt report `time_to_first_token` 1.242 to 1.252 s
+and `decode_token_rate` 90.6 to 90.9 tokens/s with
+`--rocm-summation-order matrix-vector`, and 0.545 to 0.548 s and 88.5
+tokens/s with `matrix-instruction` (three runs each, card 1, SDK 10.2.0).
 
 ## Execution control
 
