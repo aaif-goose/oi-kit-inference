@@ -167,6 +167,12 @@ model row metrics and decisions match those at `8dedd4ab8`. A separate
 calculation using the recorded metrics and IDs reproduces each acceptance
 decision for model rows and processor tensors.
 
+A focused Candle CPU run at `069cad5f8` checks the ARM scheduling of small
+mixed BF16 projections. All 269 cases pass with the same input digests,
+20,359 model row results and 810 processor measurements as the full
+run. The selection includes all 152 cases naming BF16 in their catalog
+entries, all 144 draft cases and all 29 Inkling cases, with overlap.
+
 The catalog SHA-256 is
 `8fc6f63740de2289d805863fd9551ef548f119c6bc2456a45b96e906ffa1c698`.
 All four [input digests](VALIDATION.md#reading-results) agree at
