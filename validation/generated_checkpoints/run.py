@@ -161,7 +161,7 @@ def compact_batch(cases, executable, placement, directory, timeout, supervisor, 
 
 
 CAUSAL = {
-    "text", "pool-transition", "image", "video", "audio", "audio-tail",
+    "text", "pool-transition", "image", "video", "video-sampled", "audio", "audio-tail",
     "audio-prepared", "voicechat", "target", "target-accept",
 }
 RNNT_STREAMS = {"speech-rnnt", "frontend-rnnt"}
@@ -375,6 +375,9 @@ def validate_processor(family, role, processor, tensors):
             expected = {name: {"pixels", "grid"}}
         else:
             raise ValueError(f"{family}: no {role} processor declared")
+    if role in {"video", "video-sampled", "diffusion-video"}:
+        for outputs in expected.values():
+            outputs.add("video_text")
     if not isinstance(tensors, dict) or (processor is None and (expected or tensors)):
         raise ValueError(f"{role}: missing processor evidence")
     if processor is not None and (processor not in expected or set(tensors) != expected[processor]):
@@ -428,6 +431,10 @@ def measurement(data: dict, row: dict, family: str) -> dict:
         ids = replay.get(field, [])
         if not isinstance(ids, list) or any(type(i) is not int or i < 0 for i in ids):
             raise ValueError(f"{role}: invalid replay {field}")
+    if role in {"video", "video-sampled", "diffusion-video"}:
+        source, count, fps = (6, 4, 1.5) if role == "video-sampled" else (2, 2, 2.0)
+        if replay.get("video") != {"source_frames": source, "count": count, "fps": fps}:
+            raise ValueError(f"{role}: wrong frame sampling request")
     if role in RNNT_STREAMS and replay.get("labels") != [1, 3, 2, 4]:
         raise ValueError(f"{role}: incomplete teacher-forced RNNT transcript")
     if role == "voicechat" and replay.get("continuation") != [21, 12, 31, 4, 32, 31]:

@@ -472,7 +472,7 @@ impl QwenProcessorPlan {
             )?,
             VideoSampling::FrameCount(count) => count.clamp(1, total_frames),
         };
-        let mut indices = uniform_sample_indices(total_frames, sample_count)?;
+        let mut indices = FrameSpacing::RoundedEndpoints.indices(total_frames, sample_count)?;
         let factor = source
             .patch_size
             .checked_mul(source.merge_size)
@@ -2122,7 +2122,7 @@ impl Gemma4ProcessorPlan {
                 sampled_frame_count(total_frames, source_fps, target_fps, 1, *default_frames)?
             }
         };
-        let indices = uniform_sample_indices(total_frames, sample_count)?;
+        let indices = FrameSpacing::IntervalStarts.indices(total_frames, sample_count)?;
         let frames = indices
             .into_iter()
             .enumerate()
@@ -2487,24 +2487,58 @@ fn validate_fps(value: f64, field: &str) -> Result<(), ProcessorPlanError> {
     Ok(())
 }
 
-fn uniform_sample_indices(
-    total_frames: usize,
-    sample_count: usize,
-) -> Result<Vec<usize>, ProcessorPlanError> {
-    if total_frames == 0 || sample_count == 0 {
-        return Err(invalid(format!(
-            "video sampling requires positive frame counts, got {total_frames} source and {sample_count} requested"
-        )));
+/// Frame selection differs even when processors request the same number
+/// of frames. The source indices also determine the text timestamps.
+enum FrameSpacing {
+    /// Gemma uses the first frame of each equal-duration interval.
+    IntervalStarts,
+    /// Qwen and LFM use NumPy's inclusive FP64 linspace, rounded to even.
+    RoundedEndpoints,
+    /// Muse truncates the publisher's inclusive FP32 torch.linspace.
+    TruncatedEndpoints,
+}
+
+impl FrameSpacing {
+    fn indices(self, total: usize, requested: usize) -> Result<Vec<usize>, ProcessorPlanError> {
+        let count = requested.min(total);
+        if count == 0 {
+            return Err(invalid(format!(
+                "video sampling requires positive frame counts, got {total} source and {requested} requested"
+            )));
+        }
+        if count == 1 {
+            return Ok(vec![0]);
+        }
+        let last = total - 1;
+        let steps = count - 1;
+        Ok(match self {
+            Self::IntervalStarts => (0..count)
+                .map(|i| (i as u128 * total as u128 / count as u128) as usize)
+                .collect(),
+            Self::RoundedEndpoints => {
+                let step = last as f64 / steps as f64;
+                (0..steps)
+                    .map(|i| ((i as f64 * step).round_ties_even() as usize).min(last))
+                    .chain(std::iter::once(last))
+                    .collect()
+            }
+            Self::TruncatedEndpoints => {
+                // PyTorch evaluates from the nearer endpoint, with the
+                // middle point in the second half for odd sample counts.
+                let step = last as f32 / steps as f32;
+                (0..count)
+                    .map(|i| {
+                        let value = if i < count / 2 {
+                            i as f32 * step
+                        } else {
+                            (-((steps - i) as f32)).mul_add(step, last as f32)
+                        };
+                        (value as usize).min(last)
+                    })
+                    .collect()
+            }
+        })
     }
-    let sample_count = sample_count.min(total_frames);
-    if sample_count == 1 {
-        return Ok(vec![0]);
-    }
-    let last = (total_frames - 1) as f64;
-    let denominator = (sample_count - 1) as f64;
-    Ok((0..sample_count)
-        .map(|index| (index as f64 * last / denominator).round_ties_even() as usize)
-        .collect())
 }
 
 fn sampled_frame_count(
@@ -3216,7 +3250,8 @@ impl MuseProcessorPlan {
         let requested = requested.max(self.video.temporal_patch_size)
             / self.video.temporal_patch_size
             * self.video.temporal_patch_size;
-        let mut indices = uniform_sample_indices(total_frames, requested.min(total_frames).max(1))?;
+        let mut indices =
+            FrameSpacing::TruncatedEndpoints.indices(total_frames, requested.max(1))?;
         let unpadded = indices.clone();
         pad_frame_indices(&mut indices, self.video.temporal_patch_size)?;
         let group_count = indices.len() / self.video.temporal_patch_size;

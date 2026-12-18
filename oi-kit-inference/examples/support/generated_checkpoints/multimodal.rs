@@ -1626,13 +1626,15 @@ pub(super) fn write_gemma_video_processor(path: &Path, config: &serde_json::Valu
     Ok(())
 }
 
+fn patterned_image(side: u32, salt: usize) -> Result<RgbImage> {
+    let pixels = (0..side as usize * side as usize * 3)
+        .map(|offset| ((offset * 13 + salt * 31) % 256) as u8)
+        .collect();
+    Ok(RgbImage::new(pixels, side, side)?)
+}
+
 pub(super) fn vision_inputs(side: u32, include_video: bool) -> Result<Vec<ChatPart>> {
-    let image = |salt: usize| {
-        let pixels = (0..side as usize * side as usize * 3)
-            .map(|offset| ((offset * 13 + salt * 31) % 256) as u8)
-            .collect();
-        RgbImage::new(pixels, side, side)
-    };
+    let image = |salt| patterned_image(side, salt);
     let mut media = vec![ChatPart::Image(image(0)?)];
     if include_video {
         media.push(ChatPart::Video(Video::new(
@@ -1715,6 +1717,18 @@ fn media_outputs(
             samples, 16_000,
         )?));
     }
+    if probe && include_video && crate::selected_ring_rank().is_none() {
+        // Four requested frames from six distinguish interval sampling,
+        // nearest-index selection and truncated linspace selection.
+        let frames = (0..6)
+            .map(|i| patterned_image(side, i + 3))
+            .collect::<Result<Vec<_>>>()?;
+        media.push(ChatPart::Video(Video::new(
+            frames,
+            Some(1.5),
+            VideoSampling::FrameCount(4),
+        )?));
+    }
     let mut previous_media = None;
     let mut outputs = Vec::with_capacity(media.len());
     for (index, part) in media.into_iter().enumerate() {
@@ -1728,12 +1742,18 @@ fn media_outputs(
                 ChatPart::Image(image) => {
                     ("image", Media::Image(image.clone()), companions.vision())
                 }
-                ChatPart::Video(video) => {
-                    ("video", Media::Video(video.clone()), companions.vision())
-                }
+                ChatPart::Video(video) => (
+                    if index < ordinary {
+                        "video"
+                    } else {
+                        "video-sampled"
+                    },
+                    Media::Video(video.clone()),
+                    companions.vision(),
+                ),
                 #[cfg(feature = "audio")]
                 ChatPart::Audio(audio) => (
-                    if index == ordinary {
+                    if index >= ordinary {
                         "audio-tail"
                     } else {
                         "audio"
@@ -1749,7 +1769,11 @@ fn media_outputs(
                     Segment::Media(media),
                     Segment::TokenIds(vec![4]),
                 ])?;
-                let mut encode = |text: &str| session.model().encode(text, false);
+                let mut video_text = String::new();
+                let mut encode = |text: &str| {
+                    video_text.push_str(text);
+                    session.model().encode(text, false)
+                };
                 let tokenized = request.tokenize(&mut encode)?;
                 let inspected = inspect_artifact(&ArtifactSource::new(path))?;
                 let prepared = PreparedTextModel::from_artifact(inspected, Default::default())?;
@@ -1770,7 +1794,10 @@ fn media_outputs(
                 )
                 .map_err(|error| anyhow::anyhow!("{error:?}"))?;
                 let ids = super::TextDriver::prepared_input_token_ids(&runtime, &prompt)?;
-                let observation = observe_media(&runtime, &prompt, &part, family)?;
+                let mut observation = observe_media(&runtime, &prompt, &part, family)?;
+                if matches!(part, ChatPart::Video(_)) {
+                    observation.video_text(&video_text)?;
+                }
                 let continuation = [21, 12, 31, 4];
                 let scores = backend::logits(runtime.prefill(prompt)?.wait()?)
                     .context("missing image prefill scores")?;
@@ -1785,7 +1812,7 @@ fn media_outputs(
                 )
             });
         }
-        if index == ordinary {
+        if index >= ordinary {
             continue;
         }
         let mut run = || -> Result<()> {

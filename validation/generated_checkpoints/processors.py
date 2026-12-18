@@ -102,7 +102,8 @@ class PreparedFeatures:
 class Media:
     """One processor invocation. Native prepared tensors never enter the reference."""
 
-    def __init__(self, source):
+    def __init__(self, source, *, capture_video_text=False):
+        self.capture_video_text = capture_video_text
         self.source = source
         self.tensors = {}
         self.implementation = None
@@ -115,6 +116,14 @@ class Media:
         marker = getattr(processor, kind + "_token")
         runs = re.findall(f"(?:{re.escape(marker)})+", text)
         self.expansion = [len(run) // len(marker) for run in runs]
+        if kind == "video" and self.capture_video_text:
+            # Remove markers inserted as explicit token IDs. All remaining
+            # text, including timestamps and Muse separators, is tokenized.
+            text = text.replace(marker, "")
+            for name in ("boi_token", "eoi_token", "vision_start_token", "vision_end_token"):
+                if token := getattr(processor, name, None):
+                    text = text.replace(token, "")
+            self.observe(processor.video_processor, video_text=list(text.encode("utf-8")))
         if not self.expansion:
             raise ValueError(f"{kind}: publisher produced no placeholders")
 
@@ -281,7 +290,15 @@ class Media:
             return {key: pixels}
         grid_key = kind + "_grid_thw"
         grid = data[grid_key].long()
-        self.observe(processor, pixels=pixels, grid=grid)
+        observed_grid = grid
+        if video:
+            # Native prompts interleave timestamps and individual temporal
+            # groups. Keep the whole-video grid for the publisher forward.
+            if grid.shape != (1, 3) or (grid <= 0).any():
+                raise ValueError(f"invalid single-video patch grid {grid}")
+            observed_grid = grid.repeat(int(grid[0, 0]), 1)
+            observed_grid[:, 0] = 1
+        self.observe(processor, pixels=pixels, grid=observed_grid)
         return {key: pixels, grid_key: grid}
 
     def _processor(self, family, config, path, projector):
