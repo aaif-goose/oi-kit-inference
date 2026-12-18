@@ -18,12 +18,20 @@
 //! the `n mod 8` trailing elements, in ascending order from `+0`, followed
 //! by lanes 0 to 7. Every product and sum rounds to `float` on its own.
 //!
-//! One group of 32 threads normalizes one row: thread `8p + l` runs
-//! accumulator `(p, l)`, the group's first thread forms the sum and the
-//! inverse root, and every thread of the group writes outputs.
+//! The level-0 sums of the blocks of `c` steps, and of the steps after the
+//! last block, each start from `+0` and depend on nothing else, so one
+//! group of `32 w` threads normalizes one row and computes `w` of them per
+//! accumulator at a time, with thread `32k + 8p + l` summing the `k`-th of
+//! those `w` blocks of accumulator `(p, l)`; `w` follows from the row count
+//! and the device's resident threads. Thread `8p + l` then carries the
+//! block sums of its accumulator into the levels in ascending order, the
+//! group's first thread forms the row's sum and the inverse root, and every
+//! thread of the group writes outputs. The operations and their order are
+//! those above whatever `w` is.
 
 use std::sync::OnceLock;
 
+use crate::device::Device;
 use crate::dtype::DType;
 use crate::error::{mul, Error, Result};
 use crate::kernel::{
@@ -32,16 +40,13 @@ use crate::kernel::{
 use crate::kernels::{instantiated, SourceTable};
 use crate::stream::Stream;
 
-use super::{blocks_per_multiprocessor, Array, MAX_RANK};
+use super::{blocks_per_multiprocessor, eight_wavefronts, Array, MAX_RANK};
 
 /// The input dtypes of [`Array::rms_norm_cascaded`].
 pub const CASCADED_RMS_DTYPES: [DType; 4] = [DType::F32, DType::F16, DType::BF16, DType::F64];
 
-/// Threads normalizing one row: four chains of eight lanes.
-const ROW_THREADS: u32 = 32;
-
-/// Rows of one block.
-const BLOCK_ROWS: u32 = 8;
+/// Accumulators of one row: four chains of eight lanes.
+const ACCUMULATORS: u64 = 32;
 
 /// The kernel of [`Array::rms_norm_cascaded`] for one input dtype and
 /// weight dtype (the input dtype without a weight).
@@ -134,7 +139,8 @@ struct CascadeGeometry {
     rows: i64,
     n: i64,
     epsilon: f32,
-    padding: i32,
+    /// Threads normalizing one row, a multiple of 32.
+    row_threads: i32,
 }
 
 impl KernelValue for CascadeGeometry {}
@@ -166,6 +172,28 @@ typedef float R;
 #define SAFEROCM_LANES 8
 #define SAFEROCM_CHAINS 4
 #define SAFEROCM_ROW (SAFEROCM_LANES * SAFEROCM_CHAINS)
+/* Carries the level-0 sum of block `q` of an accumulator into its levels,
+   or takes it as level 0 when it is the steps after the last block. */
+__device__ inline void saferocm_carry(
+    long long q, float sum, long long blocks, long long chunk,
+    unsigned long long mask1, unsigned long long mask2,
+    float& l0, float& l1, float& l2, float& l3)
+{
+    if (q < blocks) {
+        l1 = l1 + sum;
+        const unsigned long long index = (unsigned long long)((q + 1) * chunk);
+        if ((index & mask1) == 0) {
+            l2 = l2 + l1;
+            l1 = 0.0f;
+            if ((index & mask2) == 0) {
+                l3 = l3 + l2;
+                l2 = 0.0f;
+            }
+        }
+    } else {
+        l0 = sum;
+    }
+}
 struct saferocm_cascade {
     long long dims[7];
     long long strides[7];
@@ -174,18 +202,22 @@ struct saferocm_cascade {
     long long rows;
     long long n;
     float epsilon;
-    int padding;
+    int row_threads;
 };
 extern "C" __global__ void ENTRY(
     T* out, const T* in, const W* weight, saferocm_cascade g)
 {
     extern __shared__ float saferocm_partial[];
-    float* inverses = saferocm_partial + blockDim.x;
-    const int tid = threadIdx.x;
-    const int c = tid % SAFEROCM_ROW;
+    const int threads = g.row_threads;
+    const int per_block = blockDim.x / threads;
+    const int slot = threadIdx.x / threads;
+    const int t = threadIdx.x % threads;
+    const int width = threads / SAFEROCM_ROW;
+    float* partial = saferocm_partial + slot * threads;
+    float* inverses = saferocm_partial + per_block * threads;
+    const int c = t % SAFEROCM_ROW;
     const int p = c / SAFEROCM_LANES;
     const int lane = c % SAFEROCM_LANES;
-    const long long per_block = blockDim.x / SAFEROCM_ROW;
     const long long vectors = g.n / SAFEROCM_LANES;
     const long long steps = vectors / SAFEROCM_CHAINS;
     int log = 0;
@@ -196,9 +228,11 @@ extern "C" __global__ void ENTRY(
     const long long chunk = 1ll << power;
     const unsigned long long mask1 = (unsigned long long)(chunk - 1) << power;
     const unsigned long long mask2 = (unsigned long long)(chunk - 1) << (2 * power);
+    const long long blocks = steps / chunk;
+    const long long sums = blocks + (blocks * chunk < steps ? 1 : 0);
     for (long long first = (long long)blockIdx.x * per_block; first < g.rows;
          first += (long long)gridDim.x * per_block) {
-        const long long v = first + tid / SAFEROCM_ROW;
+        const long long v = first + slot;
         const bool active = v < g.rows;
         long long base = 0;
         if (active) {
@@ -217,29 +251,36 @@ extern "C" __global__ void ENTRY(
         float l1 = 0.0f;
         float l2 = 0.0f;
         float l3 = 0.0f;
-        if (active) {
-            long long index = 0;
-            while (index + chunk <= steps) {
-                const long long end = index + chunk;
+        for (long long pass = 0; pass < sums; pass += width) {
+            const long long k = pass + t / SAFEROCM_ROW;
+            if (active && k < sums) {
+                long long index = k * chunk;
+                const long long end = index + chunk < steps ? index + chunk : steps;
+                float sum = 0.0f;
                 for (; index < end; ++index) {
                     const float x = LOAD(row[((index * SAFEROCM_CHAINS + p) * SAFEROCM_LANES + lane) * fs]);
-                    l0 = l0 + x * x;
+                    sum = sum + x * x;
                 }
-                l1 = l1 + l0;
-                l0 = 0.0f;
-                if (((unsigned long long)index & mask1) == 0) {
-                    l2 = l2 + l1;
-                    l1 = 0.0f;
-                    if (((unsigned long long)index & mask2) == 0) {
-                        l3 = l3 + l2;
-                        l2 = 0.0f;
-                    }
+                if (width == 1) {
+                    saferocm_carry(k, sum, blocks, chunk, mask1, mask2, l0, l1, l2, l3);
+                } else {
+                    partial[t] = sum;
                 }
             }
-            for (; index < steps; ++index) {
-                const float x = LOAD(row[((index * SAFEROCM_CHAINS + p) * SAFEROCM_LANES + lane) * fs]);
-                l0 = l0 + x * x;
+            if (width == 1) {
+                continue;
             }
+            __syncthreads();
+            if (active && t < SAFEROCM_ROW) {
+                const long long last = pass + width < sums ? pass + width : sums;
+                for (long long q = pass; q < last; ++q) {
+                    saferocm_carry(q, partial[(q - pass) * SAFEROCM_ROW + t], blocks, chunk,
+                                   mask1, mask2, l0, l1, l2, l3);
+                }
+            }
+            __syncthreads();
+        }
+        if (active && t < SAFEROCM_ROW) {
             l0 = l0 + l1;
             l0 = l0 + l2;
             l0 = l0 + l3;
@@ -249,29 +290,28 @@ extern "C" __global__ void ENTRY(
                     l0 = l0 + x * x;
                 }
             }
+            partial[t] = l0;
         }
-        saferocm_partial[tid] = l0;
         __syncthreads();
-        if (active && c == 0) {
-            const float* chains = saferocm_partial + (tid - c);
+        if (active && t == 0) {
             float sum = 0.0f;
             for (long long j = vectors * SAFEROCM_LANES; j < g.n; ++j) {
                 const float x = LOAD(row[j * fs]);
                 sum = sum + x * x;
             }
             for (int l = 0; l < SAFEROCM_LANES; ++l) {
-                float lane_sum = chains[l];
+                float lane_sum = partial[l];
                 for (int q = 1; q < SAFEROCM_CHAINS; ++q) {
-                    lane_sum = lane_sum + chains[q * SAFEROCM_LANES + l];
+                    lane_sum = lane_sum + partial[q * SAFEROCM_LANES + l];
                 }
                 sum = sum + lane_sum;
             }
-            inverses[tid / SAFEROCM_ROW] = 1.0f / sqrtf(sum / (float)g.n + g.epsilon);
+            inverses[slot] = 1.0f / sqrtf(sum / (float)g.n + g.epsilon);
         }
         __syncthreads();
         if (active) {
-            const float inverse = inverses[tid / SAFEROCM_ROW];
-            for (long long j = c; j < g.n; j += SAFEROCM_ROW) {
+            const float inverse = inverses[slot];
+            for (long long j = t; j < g.n; j += threads) {
                 const float y = LOAD(row[j * fs]) * inverse;
 #if SCALED
                 const R scaled = (R)ROUND(y) * WVAL(weight[j * g.weight_stride]);
@@ -285,6 +325,28 @@ extern "C" __global__ void ENTRY(
     }
 }
 "#;
+
+/// Block sums each accumulator of `rows` rows of `n` features computes at
+/// a time: all of them, while the rows' threads fit in what the device
+/// holds at once and each row's threads in one block.
+fn width(n: u64, rows: u64, device: &Device) -> u64 {
+    let steps = n / 8 / 4;
+    let log = u64::from(u64::BITS - steps.saturating_sub(1).leading_zeros());
+    let chunk = 1u64 << (log / 4).max(4);
+    let sums = steps.div_ceil(chunk);
+    let info = device.info();
+    let resident =
+        u64::from(info.multiprocessor_count) * u64::from(info.max_threads_per_multiprocessor);
+    let limit = (resident / rows.max(1)).min(u64::from(info.limits.max_threads_per_block));
+    sums.min(limit / ACCUMULATORS).max(1)
+}
+
+/// `value` as a launch parameter of type `T`.
+fn launch_extent<T: TryFrom<u64>>(value: u64, what: &str) -> Result<T> {
+    T::try_from(value).map_err(|_| {
+        Error::InvalidArgument(format!("rms_norm_cascaded: {value} {what} out of range"))
+    })
+}
 
 impl Array {
     /// RMS normalization over the last axis, as a new contiguous array of
@@ -340,13 +402,17 @@ impl Array {
         if out.element_count() == 0 {
             return Ok(out);
         }
+        let device = stream.device();
+        let rows = (out.element_count() / n) as u64;
+        let row_threads = ACCUMULATORS * width(n as u64, rows, device);
         let mut geometry = CascadeGeometry {
             dims: [1; MAX_RANK - 1],
             feature_stride: self.strides()[rank - 1],
             weight_stride: weight.map_or(0, |w| w.strides()[0]),
-            rows: (out.element_count() / n) as i64,
+            rows: rows as i64,
             n: n as i64,
             epsilon,
+            row_threads: launch_extent(row_threads, "threads per row")?,
             ..CascadeGeometry::default()
         };
         let lead = MAX_RANK - rank;
@@ -354,7 +420,6 @@ impl Array {
             geometry.dims[lead + d] = self.shape()[d] as i64;
             geometry.strides[lead + d] = self.strides()[d];
         }
-        let device = stream.device();
         let (function, _) = device.load_kernel(source, &KernelCompiler::global())?;
         let mut args = KernelArgs::new();
         args.buffer_at(&out.buffer, 0)?.input_at(
@@ -377,15 +442,15 @@ impl Array {
             None => args.value(0u64),
         };
         args.value(geometry);
-        let rows_per_block = (geometry.rows as u64).min(u64::from(BLOCK_ROWS)) as u32;
-        let block = rows_per_block * ROW_THREADS;
-        let blocks = (geometry.rows as u64)
-            .div_ceil(u64::from(rows_per_block))
+        let rows_per_block = (u64::from(eight_wavefronts(device)) / row_threads).clamp(1, rows);
+        let block = rows_per_block * row_threads;
+        let blocks = rows
+            .div_ceil(rows_per_block)
             .clamp(1, u64::from(blocks_per_multiprocessor(device, 32)));
         let config = LaunchConfig {
-            grid: [blocks as u32, 1, 1],
-            block: [block, 1, 1],
-            shared_memory_bytes: (block + rows_per_block) * 4,
+            grid: [launch_extent(blocks, "blocks")?, 1, 1],
+            block: [launch_extent(block, "threads per block")?, 1, 1],
+            shared_memory_bytes: launch_extent((block + rows_per_block) * 4, "shared memory")?,
         };
         // SAFETY: the kernel takes (out, in, weight, geometry). It writes
         // elements `0..rows * n` of `out`, a fresh contiguous array of that
@@ -394,7 +459,7 @@ impl Array {
         // buffer), and the weight, checked to have shape `[n]`, at
         // `f * stride` for `f < n`. The shared memory holds one partial sum
         // per thread of the block, then one inverse root per row of the
-        // block.
+        // block; `block` is a multiple of `row_threads`.
         unsafe { function.launch(stream, config, &args)? };
         Ok(out)
     }

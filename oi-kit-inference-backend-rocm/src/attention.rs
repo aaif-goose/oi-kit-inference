@@ -58,6 +58,10 @@ use crate::{
 /// copies, keep their F32 scratch within the same total. Attention over
 /// paged caches (the gathered decode context and blockwise scans) is a
 /// separate mechanism these bounds do not describe.
+/// The tests below check the input-score charge and, for the decode and
+/// prompt kernels, the fused bound against the scratch sizes `saferocm`
+/// allocates ([`saferocm::array::DecodeAttentionScratch`] and
+/// [`saferocm::array::PromptAttentionTiling`]).
 pub(crate) const INPUT_SCORE_WORKSPACE:
     oi_kit_inference_core::attention::InputScoreAttentionMechanism =
     oi_kit_inference_core::attention::InputScoreAttentionMechanism {
@@ -531,4 +535,250 @@ pub(crate) fn segmented(
         offset += length;
     }
     RocmTensor::concatenate(&outputs, 0, context)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::INPUT_SCORE_WORKSPACE;
+    use saferocm::array::{
+        select_form, AttentionForm, DecodeAttentionScratch, PromptAttentionTiling,
+    };
+
+    /// The portable input-score charge (`explicit_attention` in
+    /// `oi-kit-inference-runtime`'s workspace composer) for ROCm's facts:
+    /// one query tile, no full-key layout reuse.
+    fn charge(
+        [batch, heads, queries, keys]: [usize; 4],
+        [width, value_width]: [usize; 2],
+        scalar: usize,
+    ) -> u64 {
+        let facts = INPUT_SCORE_WORKSPACE;
+        assert!(facts.full_key_tiles.is_none());
+        assert!(queries as u64 * keys as u64 <= facts.score_tile_elements);
+        let [batch, heads, queries, keys] = [batch, heads, queries, keys].map(|n| n as u64);
+        let unit = batch * heads * width.max(value_width) as u64 * keys * scalar as u64;
+        facts.key_value_copies * unit + batch * heads * queries * keys * facts.score_bytes
+    }
+
+    /// The fused charge (`attention_scratch_bytes` in
+    /// `oi-kit-inference-runtime`'s workspace composer) for ROCm's facts.
+    fn fused_charge([batch, heads, queries, keys]: [usize; 4], value_width: usize) -> u64 {
+        let facts = INPUT_SCORE_WORKSPACE.fused.unwrap();
+        let [batch, heads, queries, keys, value_width] =
+            [batch, heads, queries, keys, value_width].map(|n| n as u64);
+        let partitions = keys.div_ceil(u64::from(facts.keys_per_partition.get()));
+        let partial = facts.partition_bytes + value_width * facts.value_element_bytes;
+        batch * heads * (queries * keys * facts.score_bytes + partitions * partial)
+    }
+
+    /// Live bytes of the composed path in [`super::attention_with_window`] at
+    /// its largest point, for an input dtype of `size` bytes computed in F32:
+    /// the F32 queries, their grouped copy, keys, values and value product,
+    /// six score-sized F32 arrays (the softcap chain) and four Bool
+    /// visibility bytes per query row and key.
+    fn composed(
+        [batch, heads, kv_heads, queries, keys]: [usize; 5],
+        [width, value_width]: [usize; 2],
+    ) -> u64 {
+        let [batch, heads, kv_heads, queries, keys, width, value_width] =
+            [batch, heads, kv_heads, queries, keys, width, value_width].map(|n| n as u64);
+        let operands = batch
+            * 4
+            * (2 * heads * queries * width
+                + kv_heads * keys * (width + value_width)
+                + heads * queries * value_width);
+        let scores = batch * heads * queries * keys * 4 * 6;
+        operands + scores + queries * keys * 4
+    }
+
+    const KEYS: [usize; 13] = [
+        1, 2, 127, 128, 129, 130, 512, 4096, 4097, 16384, 16385, 131073, 262144,
+    ];
+    const VALUE_WIDTHS: [usize; 4] = [64, 128, 256, 512];
+    const GROUPS: [usize; 4] = [1, 3, 8, 17];
+    const KV_HEADS: [usize; 3] = [1, 2, 4];
+
+    #[test]
+    fn decode_scratch_fits_the_forecast() {
+        for keys in KEYS {
+            for value_width in VALUE_WIDTHS {
+                for width in [64, value_width] {
+                    for group in GROUPS {
+                        for kv_heads in KV_HEADS {
+                            for batch in [1, 2] {
+                                for size in [4, 2] {
+                                    let heads = group * kv_heads;
+                                    let bound =
+                                        charge([batch, heads, 1, keys], [width, value_width], size);
+                                    for form in [AttentionForm::Rows, AttentionForm::Split] {
+                                        for local_scores in [false, true] {
+                                            let scratch = DecodeAttentionScratch::new(
+                                                form,
+                                                local_scores,
+                                                [batch, heads, kv_heads],
+                                                [keys, width, value_width],
+                                                size,
+                                            )
+                                            .unwrap();
+                                            assert!(
+                                                scratch.bytes() as u64 <= bound,
+                                                "{scratch:?} for {keys} keys, widths \
+                                                 {width}/{value_width}, {heads}/{kv_heads} \
+                                                 heads, batch {batch}, {size}-byte input: \
+                                                 {} bytes above {bound}",
+                                                scratch.bytes()
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prompt_and_composed_scratch_fit_the_forecast() {
+        for queries in [2, 3, 15, 16, 17, 128, 512, 2048] {
+            for past in [0, 100] {
+                let keys = queries + past;
+                for value_width in VALUE_WIDTHS {
+                    for width in [64, value_width] {
+                        for group in GROUPS {
+                            for kv_heads in KV_HEADS {
+                                for batch in [1, 2] {
+                                    let heads = group * kv_heads;
+                                    let geometry = [batch, heads, queries, keys];
+                                    let tiling = PromptAttentionTiling::new(
+                                        [batch, heads, kv_heads, queries],
+                                        width,
+                                        2,
+                                    );
+                                    let prompt =
+                                        tiling.scratch_rows(usize::MAX) as u64 * keys as u64 * 4;
+                                    let bound = charge(geometry, [width, value_width], 2);
+                                    assert!(
+                                        prompt <= bound,
+                                        "{tiling:?} over {keys} keys: {prompt} bytes above \
+                                         {bound}"
+                                    );
+                                    let composed = composed(
+                                        [batch, heads, kv_heads, queries, keys],
+                                        [width, value_width],
+                                    );
+                                    let bound = charge(geometry, [width, value_width], 4);
+                                    assert!(
+                                        composed <= bound,
+                                        "composed path of {geometry:?}, widths \
+                                         {width}/{value_width}, {kv_heads} key/value heads: \
+                                         {composed} bytes above {bound}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Rows may run wherever split is selected (when split's shared memory
+    /// does not fit the device), so it is checked at every geometry.
+    fn decode_forms(
+        keys: usize,
+        width: usize,
+        value_width: usize,
+        size: usize,
+    ) -> Vec<AttentionForm> {
+        match select_form(keys, width, value_width, size) {
+            AttentionForm::Rows => vec![AttentionForm::Rows],
+            AttentionForm::Split => vec![AttentionForm::Rows, AttentionForm::Split],
+        }
+    }
+
+    #[test]
+    fn decode_scratch_fits_the_fused_bound() {
+        for keys in (1..=600).chain(KEYS) {
+            for value_width in VALUE_WIDTHS {
+                for width in [64, value_width] {
+                    for group in GROUPS {
+                        for kv_heads in KV_HEADS {
+                            for batch in [1, 2] {
+                                for size in [4, 2] {
+                                    let heads = group * kv_heads;
+                                    let bound = fused_charge([batch, heads, 1, keys], value_width);
+                                    for form in decode_forms(keys, width, value_width, size) {
+                                        for local_scores in [false, true] {
+                                            let scratch = DecodeAttentionScratch::new(
+                                                form,
+                                                local_scores,
+                                                [batch, heads, kv_heads],
+                                                [keys, width, value_width],
+                                                size,
+                                            )
+                                            .unwrap();
+                                            assert!(
+                                                scratch.bytes() as u64 <= bound,
+                                                "{scratch:?} for {keys} keys, widths \
+                                                 {width}/{value_width}, {heads}/{kv_heads} \
+                                                 heads, batch {batch}, {size}-byte input: \
+                                                 {} bytes above the fused {bound}",
+                                                scratch.bytes()
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // One query over 129 keys of width 128 in F32, in either form.
+        let bound = fused_charge([1, 1, 1, 129], 128);
+        for form in [AttentionForm::Rows, AttentionForm::Split] {
+            let scratch =
+                DecodeAttentionScratch::new(form, false, [1, 1, 1], [129, 128, 128], 4).unwrap();
+            assert!(
+                scratch.bytes() as u64 <= bound,
+                "{scratch:?} above the fused {bound}"
+            );
+        }
+    }
+
+    #[test]
+    fn prompt_scratch_fits_the_fused_bound() {
+        for queries in [2, 3, 15, 16, 17, 31, 33, 128, 511, 512, 2048] {
+            for past in [0, 100] {
+                let keys = queries + past;
+                for value_width in VALUE_WIDTHS {
+                    for width in [64, value_width] {
+                        for group in GROUPS.into_iter().chain([16, 31, 33]) {
+                            for kv_heads in KV_HEADS {
+                                for batch in [1, 2] {
+                                    let heads = group * kv_heads;
+                                    let tiling = PromptAttentionTiling::new(
+                                        [batch, heads, kv_heads, queries],
+                                        width,
+                                        2,
+                                    );
+                                    let prompt =
+                                        tiling.scratch_rows(usize::MAX) as u64 * keys as u64 * 4;
+                                    let bound =
+                                        fused_charge([batch, heads, queries, keys], value_width);
+                                    assert!(
+                                        prompt <= bound,
+                                        "{tiling:?} over {keys} keys: {prompt} bytes above the \
+                                         fused {bound}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
