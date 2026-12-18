@@ -1044,10 +1044,17 @@ impl ArtifactArchitecturePlan {
                 };
                 (ArtifactFamilyPlan::Safetensors(family), extension)
             }
-            ArtifactFamilyPlan::Gguf(family) => {
-                let Some(draft) = &self.deepseek_gguf_draft else {
+            ArtifactFamilyPlan::Gguf(family) if self.deepseek_gguf_draft.is_none() => {
+                let Some((target, extension)) = family.prediction_target_projection()? else {
                     return Ok(None);
                 };
+                (ArtifactFamilyPlan::Gguf(target), extension)
+            }
+            ArtifactFamilyPlan::Gguf(family) => {
+                let draft = self
+                    .deepseek_gguf_draft
+                    .as_ref()
+                    .expect("selected split GGUF");
                 let extension = crate::configuration::PredictionExtensionPlan::split_deepseek(
                     family,
                     draft.clone(),
@@ -1058,11 +1065,17 @@ impl ArtifactArchitecturePlan {
                 (ArtifactFamilyPlan::Gguf(target), extension)
             }
         };
+        let mut media_projector = self.media_projector.clone();
+        if let (ArtifactFamilyPlan::Gguf(primary), Some(projector), Some(_)) =
+            (&family, &mut media_projector, extension.attached_gguf())
+        {
+            projector.project_prediction_target(primary);
+        }
         Ok(Some((
             Self {
                 validation: Default::default(),
                 family,
-                media_projector: self.media_projector.clone(),
+                media_projector,
                 processor: self.processor.clone(),
                 gguf_special_token_ids: self.gguf_special_token_ids,
                 prediction_extension: Some(extension.clone()),

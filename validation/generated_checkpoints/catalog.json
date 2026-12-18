@@ -19883,6 +19883,7 @@
       "tags": [
         "visual-processor",
         "cached-mtp",
+        "attached-gguf-mtp",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",
@@ -19939,6 +19940,7 @@
       "tags": [
         "visual-processor",
         "cached-mtp",
+        "attached-gguf-mtp",
         "qwen-checkpoint",
         "qwen-hybrid",
         "image-video",

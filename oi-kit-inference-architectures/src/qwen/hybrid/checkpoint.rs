@@ -140,14 +140,20 @@ pub fn static_recipes(
         );
     }
     if store.source_backend().map_err(|error| error.to_string())? == WeightStoreBackend::Gguf {
-        let name = "model.norm.weight";
-        if store.source_metadata(name).is_ok() {
-            recipes.insert(
-                name.into(),
-                DerivedWeightRecipe::SubtractOne {
-                    input: Box::new(DerivedWeightRecipe::source(name, TensorSelection::Full)),
-                },
-            );
+        for name in [
+            "model.norm.weight",
+            "mtp.norm.weight",
+            "mtp.pre_fc_norm_embedding.weight",
+            "mtp.pre_fc_norm_hidden.weight",
+        ] {
+            if store.source_metadata(name).is_ok() {
+                recipes.insert(
+                    name.into(),
+                    DerivedWeightRecipe::SubtractOne {
+                        input: Box::new(DerivedWeightRecipe::source(name, TensorSelection::Full)),
+                    },
+                );
+            }
         }
     }
     Ok(recipes)
@@ -464,13 +470,55 @@ pub fn expert_residency_catalog<C: RecipeCatalog + ?Sized>(
         .map_err(|error| error.to_string())
 }
 
-/// Maps the selected primary representations, excluding the opaque prediction tail.
+/// The dense NextN block reuses the full-attention layer layout. Its four
+/// additional slots share the same physical block index.
+fn gguf_prediction_name(config: &HybridConfig, name: &str) -> Result<String, String> {
+    let layer = config.num_hidden_layers;
+    let field = match name {
+        "mtp.fc.weight" => "nextn.eh_proj.weight",
+        "mtp.pre_fc_norm_embedding.weight" => "nextn.enorm.weight",
+        "mtp.pre_fc_norm_hidden.weight" => "nextn.hnorm.weight",
+        "mtp.norm.weight" => "nextn.shared_head_norm.weight",
+        _ => {
+            let field = name.strip_prefix("mtp.layers.0.").ok_or_else(|| {
+                format!("missing dense Qwen3.5 NextN storage declaration for {name}")
+            })?;
+            return gguf_parameter_name(&format!("model.layers.{layer}.{field}"));
+        }
+    };
+    Ok(format!("blk.{layer}.{field}"))
+}
+
+/// Translate prediction slots from the same declarations that own their
+/// physical constraints. The target translator only handles target layers.
 pub(crate) fn gguf_tensor_mapping(
     checkpoint: &oi_kit_inference_gguf::Checkpoint,
     plan: &GgufCheckpointPlan,
+    config: &HybridConfig,
 ) -> Result<Vec<oi_kit_inference_gguf::TranslatedTensorLayout>, String> {
+    let mut prediction = HashMap::new();
+    if let Some(shared) = config.prediction_shared() {
+        let mut members = shared.logical_parameters().map_err(|e| e.to_string())?;
+        members.extend(
+            config
+                .scopes()
+                .prediction
+                .as_slice()
+                .logical_parameters()
+                .map_err(|e| e.to_string())?,
+        );
+        for member in members {
+            let name = member.parameter.id.as_str();
+            prediction.insert(gguf_prediction_name(config, name)?, name);
+        }
+    }
     let mut mapping = checkpoint
-        .translated_outputs(translate_gguf_weight_name)
+        .translated_outputs(|name| {
+            prediction.get(name).map_or_else(
+                || translate_gguf_weight_name(name),
+                |logical| (*logical).to_owned(),
+            )
+        })
         .map_err(|error| error.to_string())?;
     mapping.retain(|entry| {
         !plan
@@ -1007,8 +1055,8 @@ pub fn gguf_plan(config: &HybridConfig) -> Result<GgufCheckpointPlan, String> {
         }
     }
     for group in declarations.groups() {
-        // Prediction-only storage has separate source admission. Shared pinned
-        // target resources retain their target authority and GGUF requirements.
+        // The attached block owns prediction-only storage. Target resources
+        // such as shared embeddings keep their ordinary GGUF requirements.
         let prediction_only = match group.owner() {
             oi_kit_inference_runtime::ParameterGroupOwner::ExecutionUnit { group, .. } => {
                 prediction_groups.contains(group.as_str())
@@ -1021,7 +1069,9 @@ pub fn gguf_plan(config: &HybridConfig) -> Result<GgufCheckpointPlan, String> {
                 .all(|(group, _)| prediction_groups.contains(group.as_str())),
             _ => false,
         };
-        if prediction_only {
+        if prediction_only
+            && !(config.variant == HybridVariant::Qwen35Dense && config.mtp_num_hidden_layers == 1)
+        {
             continue;
         }
         for parameter in group.members() {
@@ -1045,7 +1095,12 @@ pub fn gguf_plan(config: &HybridConfig) -> Result<GgufCheckpointPlan, String> {
             } else {
                 TensorOperation::Vector
             };
-            tensors.push(gguf_tensor(gguf_parameter_name(name)?, shape, operation));
+            let key = if prediction_only {
+                gguf_prediction_name(config, name)?
+            } else {
+                gguf_parameter_name(name)?
+            };
+            tensors.push(gguf_tensor(key, shape, operation));
         }
     }
     let mut catalog = CatalogPolicy::non_strict();

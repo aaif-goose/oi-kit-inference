@@ -1197,7 +1197,9 @@ pub struct GgufArchitecturePlan {
     model: GgufModelConfig,
     checkpoint: GgufCheckpointPlan,
     prepared: Option<std::sync::Arc<oi_kit_inference_gguf::Checkpoint>>,
-    tensor_mapping: Vec<oi_kit_inference_gguf::TranslatedTensorLayout>,
+    // The complete mapping is shared across projections of one admission.
+    // Selecting a different physical representation creates a new mapping.
+    tensor_mapping: std::sync::Arc<[oi_kit_inference_gguf::TranslatedTensorLayout]>,
     pub(crate) lfm2: Option<std::sync::Arc<crate::lfm2::Declaration>>,
     pub(crate) lfm3: Option<std::sync::Arc<crate::lfm3::Declaration>>,
     pub(crate) kimi: Option<std::sync::Arc<crate::kimi_linear::Declaration>>,
@@ -1209,6 +1211,78 @@ pub struct GgufArchitecturePlan {
 }
 
 impl GgufArchitecturePlan {
+    /// Partition an attached predictor after validation of the complete file.
+    /// Only the target view may omit the predictor's exact physical tensors.
+    pub(crate) fn prediction_target_projection(
+        &self,
+    ) -> Result<Option<(Self, PredictionExtensionPlan)>, ArtifactError> {
+        let GgufModelConfig::QwenHybrid(args) = &self.model else {
+            return Ok(None);
+        };
+        if args.text.mtp_num_hidden_layers == 0 {
+            return Ok(None);
+        }
+        let depth = usize::try_from(args.text.mtp_num_hidden_layers)
+            .map_err(|error| ArtifactError::InvalidArchitecturePlan(error.to_string()))?;
+        let definition = crate::qwen::hybrid::component_definition(&args.text, None)
+            .map_err(|error| ArtifactError::InvalidArchitecturePlan(error.to_string()))?;
+        let model = SafetensorsModelConfig::QwenHybrid(args.clone());
+        let owners = crate::prediction_extension::residency::parameter_residencies(
+            &model,
+            depth,
+            &definition,
+        )?;
+        let mut target = self.clone();
+        let GgufModelConfig::QwenHybrid(config) = &mut target.model else {
+            unreachable!("cloned Qwen hybrid architecture")
+        };
+        config.text = args.text.without_prediction();
+        let physical: BTreeSet<_> = self
+            .tensor_mapping
+            .iter()
+            .filter(|entry| owners.contains_key(&entry.layout.name))
+            .map(|entry| entry.physical_name.clone())
+            .collect();
+        target.tensor_mapping = self
+            .tensor_mapping
+            .iter()
+            .filter(|entry| !owners.contains_key(&entry.layout.name))
+            .cloned()
+            .collect();
+        if physical.len() != owners.len()
+            || target
+                .tensor_mapping
+                .iter()
+                .any(|entry| physical.contains(&entry.physical_name))
+        {
+            return Err(ArtifactError::InvalidArchitecturePlan(
+                "attached GGUF predictor requires distinct, complete physical parameters".into(),
+            ));
+        }
+        target
+            .checkpoint
+            .common_tensors
+            .retain(|tensor| !physical.contains(&tensor.key));
+        target
+            .checkpoint
+            .catalog_policy
+            .explicitly_allowed_keys
+            .extend(physical);
+        Ok(Some((
+            target,
+            PredictionExtensionPlan {
+                kind: PredictionExtensionKind::QwenHybridMtp,
+                depth,
+                source: PredictionSource::AttachedGguf {
+                    architecture: std::sync::Arc::new(self.clone()),
+                    model,
+                },
+                scopes: PredictionScopes::Component(std::sync::Arc::new(definition)),
+                parameter_residencies: std::sync::Arc::new(owners),
+            },
+        )))
+    }
+
     pub(crate) fn with_deepseek_capture(
         mut self,
         capture: Option<crate::deepseek::config::V4TargetCapturePolicy>,
@@ -1276,7 +1350,7 @@ impl GgufArchitecturePlan {
             model,
             checkpoint,
             prepared: None,
-            tensor_mapping,
+            tensor_mapping: tensor_mapping.into(),
             lfm2,
             lfm3,
             kimi,
@@ -1307,7 +1381,7 @@ impl GgufArchitecturePlan {
                 return Ok(None);
             };
             return Ok(Some(Self {
-                tensor_mapping: plan.text_plan().mapping().to_vec(),
+                tensor_mapping: plan.text_plan().mapping().into(),
                 model: GgufModelConfig::Qwen4Exp(std::sync::Arc::new(plan)),
                 ..self.clone()
             }));
@@ -1321,10 +1395,11 @@ impl GgufArchitecturePlan {
         else {
             return Ok(None);
         };
-        let mapping = crate::qwen::hybrid::gguf_tensor_mapping(&prepared, &self.checkpoint)?;
+        let mapping =
+            crate::qwen::hybrid::gguf_tensor_mapping(&prepared, &self.checkpoint, &args.text)?;
         Ok(Some(Self {
             prepared: Some(prepared),
-            tensor_mapping: mapping,
+            tensor_mapping: mapping.into(),
             ..self.clone()
         }))
     }
@@ -1945,6 +2020,10 @@ impl PredictionScopes {
 #[derive(Debug, Clone)]
 enum PredictionSource {
     Safetensors(SafetensorsArchitecturePlan),
+    AttachedGguf {
+        architecture: std::sync::Arc<GgufArchitecturePlan>,
+        model: SafetensorsModelConfig,
+    },
     DeepSeekMlx {
         draft: std::sync::Arc<crate::deepseek::draft_safetensors::AdmittedMlxDraft>,
         model: SafetensorsModelConfig,
@@ -2101,7 +2180,8 @@ impl PredictionExtensionPlan {
     pub const fn model(&self) -> &SafetensorsModelConfig {
         match &self.source {
             PredictionSource::Safetensors(plan) => plan.model(),
-            PredictionSource::DeepSeekGguf { model, .. }
+            PredictionSource::AttachedGguf { model, .. }
+            | PredictionSource::DeepSeekGguf { model, .. }
             | PredictionSource::DeepSeekMlx { model, .. } => model,
         }
     }
@@ -2110,21 +2190,28 @@ impl PredictionExtensionPlan {
     pub const fn safetensors_source(&self) -> Option<&SafetensorsArchitecturePlan> {
         match &self.source {
             PredictionSource::Safetensors(source) => Some(source),
-            PredictionSource::DeepSeekGguf { .. } | PredictionSource::DeepSeekMlx { .. } => None,
+            _ => None,
         }
     }
 
     pub(crate) fn gguf_source(&self) -> Option<&GgufArchitecturePlan> {
         match &self.source {
             PredictionSource::DeepSeekGguf { architecture, .. } => Some(architecture),
-            PredictionSource::Safetensors(_) | PredictionSource::DeepSeekMlx { .. } => None,
+            _ => self.attached_gguf(),
+        }
+    }
+
+    pub(crate) fn attached_gguf(&self) -> Option<&GgufArchitecturePlan> {
+        match &self.source {
+            PredictionSource::AttachedGguf { architecture, .. } => Some(architecture),
+            _ => None,
         }
     }
 
     pub(crate) fn deepseek_gguf(&self) -> Option<&crate::deepseek::draft_gguf::AdmittedGgufDraft> {
         match &self.source {
             PredictionSource::DeepSeekGguf { draft, .. } => Some(draft),
-            PredictionSource::Safetensors(_) | PredictionSource::DeepSeekMlx { .. } => None,
+            _ => None,
         }
     }
 
@@ -2176,6 +2263,15 @@ impl PredictionExtensionPlan {
                         && left.checkpoint() == right.checkpoint()
                         && left.checkpoint_resolution() == right.checkpoint_resolution()
                 }
+                (
+                    PredictionSource::AttachedGguf {
+                        architecture: left, ..
+                    },
+                    PredictionSource::AttachedGguf {
+                        architecture: right,
+                        ..
+                    },
+                ) => std::sync::Arc::ptr_eq(&left.tensor_mapping, &right.tensor_mapping),
                 (
                     PredictionSource::DeepSeekGguf { draft: left, .. },
                     PredictionSource::DeepSeekGguf { draft: right, .. },

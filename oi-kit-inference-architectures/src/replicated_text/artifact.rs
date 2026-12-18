@@ -1210,7 +1210,7 @@ fn gguf_parameter_geometry(
     Ok((shape.clone(), true))
 }
 
-fn gguf_parameters(
+pub(super) fn gguf_parameters(
     source_recipes: &mut BTreeMap<String, oi_kit_inference_checkpoint::recipe::DerivedWeightRecipe>,
     tensor_mapping: &[oi_kit_inference_gguf::TranslatedTensorLayout],
     plan: &oi_kit_inference_checkpoint::schema::GgufCheckpointPlan,
