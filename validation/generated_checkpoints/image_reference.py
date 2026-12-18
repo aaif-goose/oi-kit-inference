@@ -1,4 +1,4 @@
-"""Publisher towers consume the exact host-prepared inputs of each media probe."""
+"""Load generated weights and run the publisher's media and language towers."""
 
 import re
 from pathlib import Path
@@ -198,13 +198,21 @@ def host_tensor(value, dtype=torch.float32):
 def inputs(model, family, prompt, modality, media):
     if not media:
         raise ValueError(f"missing prepared {modality} inputs")
-    values = torch.cat([host_tensor(item["value"]) for item in media])
-    metadata = media[0]["metadata"]
     token = getattr(model.config, modality + "_token_id")
     ids = torch.tensor([prompt])
     slots = ids == token
     if not slots.any():
         raise ValueError(f"missing {modality} placeholders for token {token}")
+
+    if modality == "audio":
+        audio = media.audio(family, model.config)
+        if family == "gemma4":
+            return {**audio, "mm_token_type_ids": slots.long() * 3}
+        if family == "muse_spark":
+            return audio
+    else:
+        values = torch.cat([host_tensor(item["value"]) for item in media])
+        metadata = media[0]["metadata"]
 
     if family == "inkling":
         # The opening marker and payload share an ID. Keep the opening
@@ -212,10 +220,7 @@ def inputs(model, family, prompt, modality, media):
         if modality == "image":
             features = model.model.get_image_features(pixel_values=values).pooler_output
         else:
-            features = model.model.get_audio_features(
-                audio_input_ids=host_tensor(media[0]["value"], torch.long),
-                audio_input_ids_mask=host_tensor(metadata["AudioMask"], torch.bool),
-            ).last_hidden_state
+            features = model.model.get_audio_features(**audio).last_hidden_state
         slots[0, slots[0].nonzero()[0]] = False
         embedded = model.get_input_embeddings()(ids)
         features = features.reshape(-1, embedded.shape[-1])
@@ -223,16 +228,6 @@ def inputs(model, family, prompt, modality, media):
             raise ValueError("Inkling encoder length differs from the media span")
         embedded[slots] = features
         return {"inputs_embeds": embedded}
-
-    if modality == "audio":
-        if family == "muse_spark":
-            count = media[0]["extents"][0]["audio_valid_samples"]
-            return {"input_values": values, "input_values_mask": torch.arange(values.shape[-1])[None] < count}
-        return {
-            "input_features": values,
-            "input_features_mask": host_tensor(metadata["AudioMask"], torch.bool),
-            "mm_token_type_ids": slots.long() * 3,
-        }
 
     video = modality == "video"
     kwargs = {"pixel_values_videos" if video else "pixel_values": values}

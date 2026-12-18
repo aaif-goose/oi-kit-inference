@@ -967,6 +967,12 @@ at revision `2a8538c2e2d4687953a86c422c7c623cfd022880`. Both engines use
 The PCM clip and user message are the same as in the SafeTensors case.
 The published projector declares `gemma4a` audio and `gemma4v` vision.
 
+The interoperability measurements below use a clamped log-mel floor
+and unpadded input. The Gemma 4 processor uses Google's additive floor
+and padding to a multiple of 128 samples. The [generated publisher
+comparisons](../validation/VALIDATION.md) exercise this policy. The
+released GGUF needs a separate measurement with that processor.
+
 On macOS arm64, the shared driver and stock llama.cpp both process 19
 text positions and 18 audio positions. Ordinary Candle generation and
 controlled generation with a step, pause, and resume both match all eight

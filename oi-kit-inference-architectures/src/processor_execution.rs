@@ -7,8 +7,8 @@ use oi_kit_inference_core::{
 };
 use oi_kit_inference_core::{PreparedInputPart, PreparedInputPayload, PreparedModelInput};
 use oi_kit_inference_media::audio::{
-    extract_audio_features, AudioFeatureRequest, AudioWaveform, LeadingSlaneyLogMelConfig,
-    LogMelConfig,
+    extract_audio_features, extract_leading_slaney_log_mel_with_power_floor, AudioFeatureRequest,
+    AudioWaveform, LeadingSlaneyLogMelConfig, LogMelConfig,
 };
 use oi_kit_inference_media::image::{
     transform_rgb8, NormalizedImage, RgbImageView, RgbTransformPlan,
@@ -1154,7 +1154,7 @@ where
     M: ProcessorOperations,
     E: std::fmt::Display,
 {
-    let request = AudioFeatureRequest::LeadingSlaney(LeadingSlaneyLogMelConfig {
+    let config = LeadingSlaneyLogMelConfig {
         sample_rate: plan.sample_rate,
         fft_length: plan.fft_length,
         hop_length: plan.hop_length,
@@ -1163,9 +1163,14 @@ where
         min_frequency: plan.min_frequency,
         max_frequency: plan.max_frequency,
         energy_floor: plan.energy_floor,
-    });
+    };
     let waveform = AudioWaveform::new(audio.samples(), audio.sample_rate()).map_err(media_error)?;
-    let features = extract_audio_features(waveform, &request).map_err(media_error)?;
+    let features = extract_leading_slaney_log_mel_with_power_floor(
+        waveform,
+        &config,
+        InklingAudioPlan::POWER_FLOOR,
+    )
+    .map_err(media_error)?;
     if features.values.len() != features.frames.saturating_mul(features.mel_bins)
         || features.mel_bins != plan.mel_bins
     {
@@ -1173,22 +1178,28 @@ where
             "audio mechanism returned inconsistent Inkling feature geometry".into(),
         ));
     }
-    let span = f64::from(plan.dmel_max - plan.dmel_min);
+    // The publisher builds the centers in FP64, then compares FP32
+    // distances. Equal distances select the first (lower) bin.
+    let start = f64::from(plan.dmel_min);
+    let step = (f64::from(plan.dmel_max) - start) / (plan.dmel_bins - 1) as f64;
     let centers = (0..plan.dmel_bins)
-        .map(|index| f64::from(plan.dmel_min) + span * index as f64 / (plan.dmel_bins - 1) as f64)
+        .map(|index| (start + step * index as f64) as f32)
         .collect::<Vec<_>>();
     let ids = features
         .values
         .iter()
         .map(|value| {
-            let value = f64::from(*value).clamp(f64::from(plan.dmel_min), f64::from(plan.dmel_max));
-            centers
-                .iter()
-                .enumerate()
-                .min_by(|(_, left), (_, right)| {
-                    (value - **left).abs().total_cmp(&(value - **right).abs())
-                })
-                .map_or(0, |(index, _)| i32::try_from(index).unwrap_or(i32::MAX))
+            let value = value.clamp(plan.dmel_min, plan.dmel_max);
+            let upper = centers
+                .partition_point(|&center| center < value)
+                .min(centers.len() - 1);
+            let lower = upper.saturating_sub(1);
+            let bin = if centers[upper] - value < value - centers[lower] {
+                upper
+            } else {
+                lower
+            };
+            i32::try_from(bin).unwrap_or(i32::MAX)
         })
         .collect::<Vec<_>>();
     let payload = mechanisms

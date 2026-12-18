@@ -74,7 +74,7 @@ def speech(lib, config, weights, request):
             encoder["lfm." + name] = value
         else:
             raise ValueError(key)
-    features = torch.tensor(request["features"]).reshape(1, -1, 128).mT.contiguous()
+    features = request["media"].speech()
     model = loaded(lib.Lfm3AudioEncoder(config.audio_encoder_config), encoder)
     hidden, lengths = model(features, torch.tensor([features.shape[-1]]))
     if lengths.item() != hidden.shape[1]:

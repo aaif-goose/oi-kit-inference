@@ -29,6 +29,7 @@ REFERENCE_INPUTS = {
     "image",
     "video",
     "audio",
+    "audio-tail",
     "draft",
     "categorical",
     "confidence",
@@ -192,7 +193,11 @@ def read_catalog(data: dict) -> dict:
         # Component-bearing cases must execute their own publisher equations.
         # Prediction metadata alone is not evidence of stored prediction weights.
         tags = set(case["tags"])
+        if ("audio-processor" in tags) != ("audio" in inputs or case["family"] == "lfm3_audio"):
+            raise ValueError(f"{case_id} needs consistent raw audio processor coverage")
         required = tags & {"image", "video", "audio"}
+        if "audio" in required and case["family"] in {"gemma4", "inkling"}:
+            required.add("audio-tail")
         if tags & {"embedded-prediction", "gemma4-assistant", "speculative", "deepseek-v4-gguf-draft"}:
             required.add("draft")
         if "cached-mtp" in tags:

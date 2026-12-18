@@ -131,7 +131,7 @@ def run_case(
     }
     if ring:
         return {**result, "passed": error is None, "checks": [], "error": error}
-    return {**result, **assess(log, case["reference_inputs"], error)}
+    return {**result, **assess(log, case["reference_inputs"], error, case["family"])}
 
 
 def compact_batch(cases, executable, placement, directory, timeout, supervisor, fresh):
@@ -160,7 +160,7 @@ def compact_batch(cases, executable, placement, directory, timeout, supervisor, 
     return results
 
 
-CAUSAL = {"text", "image", "video", "audio", "voicechat", "target", "target-accept"}
+CAUSAL = {"text", "image", "video", "audio", "audio-tail", "voicechat", "target", "target-accept"}
 ACTIVATIONS = {
     "confidence",
     "speech",
@@ -254,6 +254,8 @@ def verify_calls(role: str, modules: dict[str, int]) -> None:
         require("DiffusionGemmaEncoderModel")
         require("DiffusionGemmaDecoderModel")
         require("DiffusionGemmaSelfConditioning")
+    if role == "audio-tail":
+        role = "audio"
     if role == "audio" and count("Gemma4AudioModel"):
         require("Gemma4MultimodalEmbedder")
     if role == "speech":
@@ -283,7 +285,69 @@ def verify_calls(role: str, modules: dict[str, int]) -> None:
         require(*components[role])
 
 
-def measurement(data: dict, row: dict) -> dict:
+def validate_metrics(score):
+    width, metrics = score["width"], score["metrics"]
+    if type(width) is not int or width < 1 or metrics["finite"] is not True:
+        raise ValueError("invalid publisher observation")
+    for name in ("relative_l2", "cosine_similarity", "max_absolute_error", "mean_absolute_error"):
+        if type(metrics[name]) not in (float, int) or not math.isfinite(metrics[name]):
+            raise ValueError("invalid numerical metrics")
+    return width
+
+
+def validate_tensor(score, width, exact):
+    if score["exact"] is not exact:
+        raise ValueError("incorrect tensor comparison policy")
+    if score["exact"] and not score["passed"]:
+        change = score["code_difference"]
+        if (
+            type(change["count"]) is not int
+            or not 1 <= change["count"] <= width
+            or type(change["index"]) is not int
+            or not 0 <= change["index"] <= width - change["count"]
+            or change["native"] == change["publisher"]
+            or any(
+                type(change[k]) not in (int, float) or not math.isfinite(change[k])
+                for k in ("native", "publisher")
+            )
+        ):
+            raise ValueError("invalid code mismatch")
+
+
+def validate_processor(family, role, processor, tensors):
+    expected = {}
+    if role in {"audio", "audio-tail"}:
+        expected = {
+            "inkling": {"InklingProcessor": {"codes", "mask"}},
+            "muse_spark": {"MuseSparkFeatureExtractor": {"waveform", "mask"}},
+            "gemma4": {
+                "Gemma4AudioFeatureExtractor": {"features", "mask"},
+                "Gemma4UnifiedAudioFeatureExtractor": {"features", "mask"},
+            },
+        }[family]
+    elif family == "lfm3_audio" and role == "speech":
+        expected = {"Lfm3AudioFeatureExtractor": {"features"}}
+    if not isinstance(tensors, dict) or (processor is None and (expected or tensors)):
+        raise ValueError(f"{role}: missing processor evidence")
+    if processor is not None and (processor not in expected or set(tensors) != expected[processor]):
+        raise ValueError(f"{role}: unexpected processor or tensor set")
+    for name, score in tensors.items():
+        width = validate_metrics(score)
+        shape = score["shape"]
+        if (
+            type(score["passed"]) is not bool
+            or not re.fullmatch(r"[a-f0-9]{64}", score["native_sha256"])
+            or not isinstance(shape, list)
+            or not shape
+            or any(type(n) is not int or n < 1 for n in shape)
+            or math.prod(shape) != width
+        ):
+            raise ValueError(f"{role}: invalid processor measurement")
+        exact = name not in {"features", "pixels"} or processor == "Gemma4UnifiedAudioFeatureExtractor"
+        validate_tensor(score, width, exact)
+
+
+def measurement(data: dict, row: dict, family: str) -> dict:
     total, failed, scores = data["rows"], data["failed_rows"], data["scores"]
     role = row["input"]
     execution = data["execution"]
@@ -296,6 +360,13 @@ def measurement(data: dict, row: dict) -> dict:
     ):
         raise ValueError("invalid publisher execution evidence")
     verify_calls(role, modules)
+    preprocessing = data["preprocessing"]
+    validate_processor(family, role, execution.get("processor"), preprocessing)
+    if role in {"audio", "audio-tail"} and family == "gemma4":
+        unified = "Gemma4UnifiedForConditionalGeneration" in modules
+        if unified != (execution["processor"] == "Gemma4UnifiedAudioFeatureExtractor"):
+            raise ValueError("Gemma audio processor does not match the model")
+    processor_failed = any(not t["passed"] for t in preprocessing.values())
     replay = execution["replay"]
     if not isinstance(replay, dict) or not re.fullmatch(r"[a-f0-9]{64}", replay["sha256"]):
         raise ValueError("invalid publisher input digest")
@@ -321,7 +392,7 @@ def measurement(data: dict, row: dict) -> dict:
         or len(scores) != total
         or any(type(score["passed"]) is not bool for score in scores)
         or sum(not score["passed"] for score in scores) != failed
-        or row["status"] != ("numerical_failure" if failed else "passed")
+        or row["status"] != ("numerical_failure" if failed or processor_failed else "passed")
     ):
         raise ValueError("invalid publisher measurements")
     if role in FIXED_ROWS and total != FIXED_ROWS[role]:
@@ -329,29 +400,9 @@ def measurement(data: dict, row: dict) -> dict:
     if role in CAUSAL and len({score["width"] for score in scores}) != 1:
         raise ValueError("prefill and cached vocabulary widths differ")
     for index, score in enumerate(scores):
-        width, metrics = score["width"], score["metrics"]
-        if type(width) is not int or width < 1 or metrics["finite"] is not True:
-            raise ValueError("invalid publisher observation")
-        for name in ("relative_l2", "cosine_similarity", "max_absolute_error", "mean_absolute_error"):
-            if type(metrics[name]) not in (float, int) or not math.isfinite(metrics[name]):
-                raise ValueError("invalid numerical metrics")
+        width = validate_metrics(score)
         if role in ACTIVATIONS:
-            if score["exact"] is not (index == EXACT_ROWS.get(role)):
-                raise ValueError("incorrect tensor comparison policy")
-            if score["exact"] and not score["passed"]:
-                change = score["code_difference"]
-                if (
-                    type(change["count"]) is not int
-                    or not 1 <= change["count"] <= width
-                    or type(change["index"]) is not int
-                    or not 0 <= change["index"] <= width - change["count"]
-                    or change["native"] == change["publisher"]
-                    or any(
-                        type(change[k]) not in (int, float) or not math.isfinite(change[k])
-                        for k in ("native", "publisher")
-                    )
-                ):
-                    raise ValueError("invalid code mismatch")
+            validate_tensor(score, width, index == EXACT_ROWS.get(role))
         elif (
             any(type(score[k]) is not int or not 0 <= score[k] < width for k in ("native_id", "publisher_id"))
             or type(score["support_matches"]) is not bool
@@ -377,10 +428,16 @@ def measurement(data: dict, row: dict) -> dict:
                 or len(left + right) > score["compared"]
             ):
                 raise ValueError("invalid selector difference")
-    return {"rows": total, "failed_rows": failed, "scores": scores, "execution": execution}
+    return {
+        "rows": total,
+        "failed_rows": failed,
+        "scores": scores,
+        "execution": execution,
+        "preprocessing": preprocessing,
+    }
 
 
-def assess(log: Path, required: list[str], error: str | None) -> dict:
+def assess(log: Path, required: list[str], error: str | None, family: str) -> dict:
     """Keep observation, publisher and native conformance outcomes independent."""
     checks, problems = [], []
     complete, active, measured = False, None, None
@@ -422,7 +479,7 @@ def assess(log: Path, required: list[str], error: str | None) -> dict:
                         active, measured = None, None
                         row["measured"] = payload is not None
                         if payload is not None:
-                            row.update(measurement(payload, row))
+                            row.update(measurement(payload, row, family))
                         elif status not in {"native_error", "reference_error", "missing_reference"}:
                             raise ValueError("missing publisher measurement")
                     elif active is not None or status not in {"passed", "conformance_failure"}:

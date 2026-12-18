@@ -48,6 +48,16 @@ SOURCES = {
 }
 
 FILES = {
+    "feature_extraction_lfm3_audio.py": (
+        "https://huggingface.co/LiquidAI/LFM3-Audio-2B/resolve/"
+        "2d6c1f99c129b3ef07a8d168bc0ff08e2bdb93f1/feature_extraction_lfm3_audio.py",
+        "494061ef2db58af5fe3d4964afd36e334225b7ca8db546e740272da38841f70d",
+    ),
+    "preprocessor_config.json": (
+        "https://huggingface.co/LiquidAI/LFM3-Audio-2B/resolve/"
+        "2d6c1f99c129b3ef07a8d168bc0ff08e2bdb93f1/preprocessor_config.json",
+        "6c991f650c2ec718ffe752c78ac2af66b2085b05b25bff3b8fef57310cc100ee",
+    ),
     "deepseek_mtp.py": (
         "https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/resolve/"
         "60d8d70770c6776ff598c94bb586a859a38244f1/inference/model.py",

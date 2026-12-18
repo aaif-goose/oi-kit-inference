@@ -86,7 +86,7 @@
     },
     {
       "path": "oi-kit-inference-media/src/audio.rs",
-      "tags": ["audio", "lfm3-audio", "voicechat-checkpoint"]
+      "tags": ["audio-processor", "audio", "lfm3-audio", "voicechat-checkpoint"]
     },
     {
       "path": "oi-kit-inference-media/src/audio/power_mel.rs",
@@ -1175,6 +1175,7 @@
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/multimodal.rs",
       "tags": [
+        "audio-processor",
         "muse-checkpoint",
         "draft-media",
         "draft-attachment-replacement",

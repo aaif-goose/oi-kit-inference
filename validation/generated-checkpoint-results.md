@@ -1,8 +1,9 @@
 # Generated checkpoint numerical results
 
 The [catalog](generated_checkpoints/catalog.json) covers **1,106 cases in 30
-families**. All 1,106 pass independent publisher FP32 acceptance on each
-of four placements. Each placement has **2,017 measured inputs** and
+families**. The four-placement measurement at `e67dc947a` covers the learned
+components with shared prepared media. All 1,106 pass independent publisher
+FP32 acceptance at that boundary. Each placement has **2,017 measured inputs** and
 **10,324 compared rows**. No case has a missing reference, reference error,
 native observation error, incomplete input or remaining conformance failure.
 
@@ -158,9 +159,8 @@ text and PersonaPlex BF16. Their generated comparisons run offline.
 
 The local measurements use catalog SHA-256
 `fc4ee2435e6e2961db32bde0de4ea65e4bd37c30180af4fb513fbf48a674c089`.
-The current catalog has the same 1,106 case IDs and 2,017 required inputs,
-with an `audio` dependency tag on all 124 audio probes. Its SHA-256 is
-`f4334725c36c0190d70e9af208b014dd3d7a5221e7fbb2f0c8d4a6af8a31f608`.
+The 2,017 inputs exclude the 118 additional `audio-tail` probes. Processor
+parity requires the [raw media checks](VALIDATION.md#independent-acceptance).
 Use the [generated checkpoint commands](VALIDATION.md#running-the-generated-catalog),
 [pinned packages](generated_checkpoints/requirements.txt) and
 [verified publisher sources](generated_checkpoints/publisher_sources.py).
@@ -172,8 +172,7 @@ workers per Metal placement with `RAYON_NUM_THREADS=4`. The 20 exclusive
 cases run singly within each placement. MLX CPU uses
 `accelerate,distributed` and `--ring-loopback`.
 
-Media probes share prepared host inputs and independently execute learned
-components. The three VoiceChat admission cases include numerical probes.
+The three VoiceChat admission cases include numerical probes.
 Qwen3.5 GGUF prediction uses a native FP32 view decoded from the retained
 tail. The publisher separately decodes the original GGUF. Direct execution
 of an attached GGUF tail remains unverified. These local measurements cover
