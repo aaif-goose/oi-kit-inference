@@ -1,6 +1,7 @@
 use super::backend;
 use super::fixtures::{
     dense_values, mlx_fixture_bytes, write_safetensors, write_safetensors_groups, SafeTensor,
+    GEMMA4_MEDIA_CONTEXT,
 };
 use anyhow::{ensure, Context, Result};
 use half::bf16;
@@ -891,7 +892,7 @@ pub(super) fn gemma4_safetensors(
             "model_type": "gemma4_text", "hidden_size": 64, "intermediate_size": 128,
             "num_hidden_layers": 4, "num_attention_heads": 4, "num_key_value_heads": 2,
             "head_dim": 16, "global_head_dim": 32, "vocab_size": 64,
-            "max_position_embeddings": 160, "rms_norm_eps": 1e-6,
+            "max_position_embeddings": GEMMA4_MEDIA_CONTEXT, "rms_norm_eps": 1e-6,
             "tie_word_embeddings": true, "num_kv_shared_layers": 2,
             "hidden_size_per_layer_input": 32, "vocab_size_per_layer_input": 64,
             "attention_k_eq_v": false, "sliding_window": 5,
@@ -1009,13 +1010,12 @@ pub(super) fn gemma4_safetensors(
         config["vision_config"]["model_patch_size"] = 48.into();
         config["vision_config"]["patch_size"] = 16.into();
     }
-    // Two 64-position frames plus their delimiters and the cached continuation.
     if config["text_config"]["max_position_embeddings"]
         .as_u64()
         .unwrap_or(0)
-        < 160
+        < u64::from(GEMMA4_MEDIA_CONTEXT)
     {
-        config["text_config"]["max_position_embeddings"] = 160.into();
+        config["text_config"]["max_position_embeddings"] = GEMMA4_MEDIA_CONTEXT.into();
     }
     let (storage, base) = match profile {
         Gemma4MediaProfile::UnifiedMlx { storage, base }
@@ -1033,7 +1033,6 @@ pub(super) fn gemma4_safetensors(
     if unified && mlx && (base || qat || storage.is_none()) {
         config["text_config"]["vocab_size_per_layer_input"] = if qat { 0 } else { 64 }.into();
         if qat {
-            config["text_config"]["max_position_embeddings"] = 256.into();
             config["vision_config"]
                 .as_object_mut()
                 .unwrap()

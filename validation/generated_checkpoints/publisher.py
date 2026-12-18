@@ -1098,6 +1098,11 @@ def reference(request):
         )
     if modality in {"image", "video", "audio"}:
         model, kwargs = load_media(path, family, prompt, modality, media, companion)
+        if modality == "video":
+            context = model.config.get_text_config().max_position_embeddings
+            positions = len(prompt) + len(continuation)
+            if positions > context:
+                raise ValueError(f"{family} video replay needs {positions} positions in a {context}-position model")
     elif modality in ("text", "pool-transition", "voicechat", "masked"):
         model = load_model(path, family)
     else:
