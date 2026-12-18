@@ -1251,7 +1251,13 @@ fn load(path: &Path, fixture: &Fixture, check_encoding: bool) -> Result<Runtime>
     )
 }
 
-fn prefill(runtime: &mut Runtime, ids: &[i32]) -> Result<NativeTensor> {
+#[path = "prefill.rs"]
+mod prefill;
+
+fn text_prompt(
+    runtime: &Runtime,
+    ids: &[i32],
+) -> Result<PreparedTextPrompt<backend::DeviceTensor>> {
     let tokens = backend::tokens(runtime, ids)?;
     let parts = [PreparedInputPart::new_with_extents(
         InputModality::Text,
@@ -1259,7 +1265,11 @@ fn prefill(runtime: &mut Runtime, ids: &[i32]) -> Result<NativeTensor> {
         [],
         [],
     )?];
-    let input = PreparedTextPrompt::from(TextPromptView::new(&parts));
+    Ok(PreparedTextPrompt::from(TextPromptView::new(&parts)))
+}
+
+fn prefill(runtime: &mut Runtime, ids: &[i32]) -> Result<NativeTensor> {
+    let input = text_prompt(runtime, ids)?;
     backend::logits(runtime.prefill(input)?.wait()?).context("missing prefill scores")
 }
 
@@ -1378,6 +1388,7 @@ fn causal_probe(fixture: Fixture, audio: Option<&Path>) -> Result<()> {
             let (prompt, following) = prefix[..13].split_at(9);
             let scores = prefill(&mut actual, prompt)?;
             let rows = cached_rows(&mut actual, scores, following)?;
+            let rows = prefill::with_earlier_rows(&mut actual, prompt, rows)?;
             publisher(
                 &fixture.checkpoint,
                 fixture.family,
@@ -1388,6 +1399,7 @@ fn causal_probe(fixture: Fixture, audio: Option<&Path>) -> Result<()> {
             )
         });
     }
+    let observed = prefill::with_earlier_rows(&mut actual, &prefix, observed);
     drop(actual);
     if fixture.checkpoint != fixture.reference_checkpoint {
         check("storage_equivalence", "text", || {
@@ -1405,7 +1417,7 @@ fn causal_probe(fixture: Fixture, audio: Option<&Path>) -> Result<()> {
             fixture.family,
             &prefix,
             &continuation,
-            &observed,
+            &observed?,
             "text",
         )
     });

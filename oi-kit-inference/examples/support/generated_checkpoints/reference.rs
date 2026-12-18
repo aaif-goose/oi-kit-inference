@@ -111,15 +111,18 @@ pub(super) fn publisher<T: serde::Serialize>(
     observed: &[Vec<f32>],
     modality: &str,
 ) -> Result<()> {
-    publisher_request(
-        checkpoint,
-        family,
+    let mut request = json!({"prompt": prefix, "continuation": continuation});
+    if matches!(
         modality,
-        observed,
-        json!({
-            "prompt": prefix, "continuation": continuation,
-        }),
-    )
+        "text" | "target" | "target-accept" | "pool-transition"
+    ) {
+        ensure!(
+            observed.len() == prefix.len() + continuation.len(),
+            "missing text rows"
+        );
+        request["prefill_positions"] = json!((0..prefix.len()).collect::<Vec<_>>());
+    }
+    publisher_request(checkpoint, family, modality, observed, request)
 }
 
 pub(super) fn publisher_request(

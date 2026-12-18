@@ -20,7 +20,7 @@ from pathlib import Path
 
 import reference_worker
 from outputs import check_outputs
-from plan import ROOT, parse_document, select, storage_inputs
+from plan import FULL_PREFILL_INPUTS, ROOT, parse_document, select, storage_inputs
 from supervision import Supervisor
 
 TERMINAL_FAILURE = b"\nGENERATED_CHECKPOINT_FAILED\n"
@@ -184,7 +184,7 @@ ACTIVATIONS = {
 # causal prefill and decode sequence does. Draft lengths depend on EOS and
 # acceptance, and the categorical stream count comes from the artifact.
 FIXED_ROWS = {
-    **dict.fromkeys(CAUSAL, 5),
+    **dict.fromkeys(CAUSAL - FULL_PREFILL_INPUTS, 5),
     **dict.fromkeys(("diffusion", "diffusion-image", "diffusion-video"), 8),
     "masked": 4,
     "confidence": 1,
@@ -231,7 +231,7 @@ def verify_calls(role: str, modules: dict[str, int]) -> None:
         raise ValueError(f"{role}: expected a standalone {single[role]} call")
     if role in CAUSAL:
         # Nemotron-Labs exposes its causal pass through the encoder directly.
-        if count("ForCausalLM", "ForConditionalGeneration", "Ministral3Model") != FIXED_ROWS[role]:
+        if count("ForCausalLM", "ForConditionalGeneration", "Ministral3Model") != 5:
             raise ValueError(f"{role}: incomplete publisher prefill and decode")
     if "image" in role or "video" in role:
         require("VisionModel", "VisionEmbedder")
@@ -409,12 +409,25 @@ def measurement(data: dict, row: dict, family: str) -> dict:
         or replay["continuation"] != [10, 11, 12, 13]
     ):
         raise ValueError("incomplete pooled selection transition")
-    for field in ("prompt", "continuation", "positions"):
+    for field in ("prompt", "continuation", "prefill_positions", "positions"):
         ids = replay.get(field, [])
         if not isinstance(ids, list) or any(type(i) is not int or i < 0 for i in ids):
             raise ValueError(f"{role}: invalid replay {field}")
     if role in CAUSAL and (not replay.get("prompt") or len(replay.get("continuation", [])) != 4):
         raise ValueError(f"{role}: missing prefill or cached decode IDs")
+    if role in FULL_PREFILL_INPUTS:
+        count = {
+            "text": 129 if family == "deepseek_v4" else 5,
+            "pool-transition": 9,
+            "target": 13,
+            "target-accept": 13,
+        }[role]
+        if len(replay["prompt"]) != count:
+            raise ValueError(f"{role}: expected {count} prompt IDs")
+        if replay.get("prefill_positions") != list(range(count)) or total != count + 4:
+            raise ValueError(f"{role}: missing prompt positions or cached scores")
+    elif "prefill_positions" in replay:
+        raise ValueError(f"{role}: unexpected prefill positions")
     if role == "confidence-live" and (
         family != "deepseek_v4"
         or not replay.get("prompt")
