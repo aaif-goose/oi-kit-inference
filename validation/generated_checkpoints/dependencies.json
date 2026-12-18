@@ -855,6 +855,21 @@
       ]
     },
     {
+      "path": "oi-kit-inference-architectures/src/qwen/declarations.rs",
+      "tags": [
+        "qwen-checkpoint",
+        "qwen-vision",
+        "qwen4-exp-checkpoint"
+      ]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/qwen/vl/declarations.rs",
+      "tags": [
+        "qwen-vision",
+        "qwen4-exp-checkpoint"
+      ]
+    },
+    {
       "path": "oi-kit-inference-architectures/src/qwen/config.rs",
       "tags": [
         "qwen-checkpoint",

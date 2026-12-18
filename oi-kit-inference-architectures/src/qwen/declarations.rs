@@ -13,8 +13,12 @@ pub struct Declaration {
 }
 impl Declaration {
     pub(crate) fn with_gguf_lookup(mut self) -> Self {
-        Arc::make_mut(&mut self.common).set_f32_lookup();
+        self.set_f32_lookup();
         self
+    }
+
+    pub(super) fn set_f32_lookup(&mut self) {
+        Arc::make_mut(&mut self.common).set_f32_lookup();
     }
 
     /// Declares common slots and each canonical provider owner once.
