@@ -16,7 +16,7 @@ DEPENDENCIES = f"{DIRECTORY}/dependencies.json"
 ID = re.compile(r"[a-z0-9][a-z0-9-]*\Z")
 FAMILY = re.compile(r"[a-z0-9][a-z0-9_]*\Z")
 REVISION = re.compile(r"[a-f0-9]{40}\Z")
-PLACEMENT = re.compile(r"(?:candle|mlx)-(?:cpu|metal|cuda)")
+PLACEMENT = re.compile(r"(?:candle|mlx)-(?:cpu|metal|cuda)|rocm-gpu")
 REFERENCE_INPUTS = {
     "target",
     "target-accept",

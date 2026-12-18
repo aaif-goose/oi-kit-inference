@@ -1,0 +1,28 @@
+name: ROCm generated checkpoints
+
+on: pull_request
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rocm-generated-checkpoints-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build ROCm checkpoint runner
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the repository Rust toolchain
+        run: rustup toolchain install
+      # ROCm libraries are loaded only when opening a device.
+      - name: Compile and link the generated checkpoint suite
+        run: >-
+          cargo build --locked -p oi-kit-inference --no-default-features
+          --features rocm,image,audio,tensor-capture --example generated_checkpoint

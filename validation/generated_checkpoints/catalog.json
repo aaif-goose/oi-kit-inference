@@ -14626,7 +14626,8 @@
         "audio-processor",
         "lfm3-checkpoint",
         "lfm3-audio",
-        "liquidcodec"
+        "liquidcodec",
+        "realtime-session"
       ],
       "sources": [
         {
@@ -14656,7 +14657,8 @@
         "audio-processor",
         "lfm3-checkpoint",
         "lfm3-audio",
-        "liquidcodec"
+        "liquidcodec",
+        "realtime-session"
       ],
       "sources": [
         {
@@ -14683,7 +14685,8 @@
         "audio-processor",
         "lfm3-checkpoint",
         "lfm3-audio",
-        "liquidcodec"
+        "liquidcodec",
+        "realtime-session"
       ],
       "sources": [
         {
@@ -14710,7 +14713,8 @@
         "audio-processor",
         "lfm3-checkpoint",
         "lfm3-audio",
-        "liquidcodec"
+        "liquidcodec",
+        "realtime-session"
       ],
       "sources": [
         {
@@ -14737,7 +14741,8 @@
         "audio-processor",
         "lfm3-checkpoint",
         "lfm3-audio",
-        "liquidcodec"
+        "liquidcodec",
+        "realtime-session"
       ],
       "sources": [
         {
@@ -14764,7 +14769,8 @@
         "audio-processor",
         "lfm3-checkpoint",
         "lfm3-audio",
-        "liquidcodec"
+        "liquidcodec",
+        "realtime-session"
       ],
       "sources": [
         {
@@ -14795,7 +14801,8 @@
         "liquidcodec",
         "lfm3-omni",
         "lfm3-vision",
-        "image-video"
+        "image-video",
+        "realtime-session"
       ],
       "sources": [
         {
@@ -14826,7 +14833,8 @@
         "liquidcodec",
         "lfm3-omni",
         "lfm3-vision",
-        "image-video"
+        "image-video",
+        "realtime-session"
       ],
       "sources": [
         {
@@ -14857,7 +14865,8 @@
         "liquidcodec",
         "lfm3-omni",
         "lfm3-vision",
-        "image-video"
+        "image-video",
+        "realtime-session"
       ],
       "sources": [
         {
@@ -14888,7 +14897,8 @@
         "liquidcodec",
         "lfm3-omni",
         "lfm3-vision",
-        "image-video"
+        "image-video",
+        "realtime-session"
       ],
       "sources": [
         {
@@ -14919,7 +14929,8 @@
         "liquidcodec",
         "lfm3-omni",
         "lfm3-vision",
-        "image-video"
+        "image-video",
+        "realtime-session"
       ],
       "sources": [
         {
@@ -16269,7 +16280,8 @@
       "reference_inputs": ["categorical"],
       "tags": [
         "storage-categorical",
-        "moshi-checkpoint"
+        "moshi-checkpoint",
+        "realtime-session"
       ],
       "sources": [
         {
@@ -19437,7 +19449,8 @@
       "recipe": "personaplex-bf16",
       "reference_inputs": ["categorical"],
       "tags": [
-        "moshi-checkpoint"
+        "moshi-checkpoint",
+        "realtime-session"
       ],
       "sources": [
         {
@@ -22286,7 +22299,8 @@
         "voicechat-checkpoint",
         "voicechat-rank-pcm",
         "voicechat-aria-conditioning",
-        "ring-loopback"
+        "ring-loopback",
+        "realtime-session"
       ],
       "sources": [
         {
@@ -22325,7 +22339,8 @@
         "voicechat-checkpoint",
         "voicechat-rank-pcm",
         "voicechat-aria-conditioning",
-        "ring-loopback"
+        "ring-loopback",
+        "realtime-session"
       ],
       "sources": [
         {
@@ -22364,7 +22379,8 @@
         "voicechat-checkpoint",
         "voicechat-rank-pcm",
         "voicechat-aria-conditioning",
-        "ring-loopback"
+        "ring-loopback",
+        "realtime-session"
       ],
       "sources": [
         {
@@ -22412,7 +22428,8 @@
         "voicechat-checkpoint",
         "voicechat-rank-pcm",
         "voicechat-aria-conditioning",
-        "ring-loopback"
+        "ring-loopback",
+        "realtime-session"
       ],
       "sources": [
         {
@@ -22441,7 +22458,8 @@
         "voicechat-checkpoint",
         "voicechat-rank-pcm",
         "voicechat-aria-conditioning",
-        "ring-loopback"
+        "ring-loopback",
+        "realtime-session"
       ],
       "sources": [
         {
@@ -22470,7 +22488,8 @@
         "voicechat-checkpoint",
         "voicechat-rank-pcm",
         "voicechat-aria-conditioning",
-        "ring-loopback"
+        "ring-loopback",
+        "realtime-session"
       ],
       "sources": [
         {

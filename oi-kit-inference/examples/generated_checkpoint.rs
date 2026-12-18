@@ -130,8 +130,9 @@ struct Args {
     check_device: bool,
     #[arg(long)]
     backend: Option<Backend>,
-    #[arg(long, default_value = "cpu:0")]
-    device: String,
+    /// Defaults to gpu:0 for ROCm and cpu:0 otherwise.
+    #[arg(long)]
+    device: Option<String>,
     #[arg(long, requires = "recipe")]
     family: Option<String>,
     #[arg(long, requires = "recipe")]
@@ -240,8 +241,12 @@ fn run() -> Result<()> {
             None => return ring::launch(topology, voicechat),
         }
     }
+    let device = args.device.as_deref().unwrap_or(match backend {
+        Backend::Rocm => "gpu:0",
+        Backend::Candle | Backend::Mlx => "cpu:0",
+    });
     DEVICE
-        .set(DevicePlan::new(backend.name(), &args.device)?)
+        .set(DevicePlan::new(backend.name(), device)?)
         .map_err(|_| anyhow::anyhow!("duplicate generated checkpoint device"))?;
     if args.check_device {
         return backend.check();

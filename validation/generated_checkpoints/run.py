@@ -710,7 +710,7 @@ def main() -> int:
     distribution.add_argument("--include-stress", action="store_true", help="add stress replays to selected cases")
     parser.add_argument("--verbose", action="store_true", help="print full per-case failure logs")
     parser.add_argument("--backend", default="candle")
-    parser.add_argument("--device", default="cpu:0")
+    parser.add_argument("--device", help="defaults to gpu:0 for ROCm and cpu:0 otherwise")
     parser.add_argument(
         "--ring-loopback",
         action="store_true",
@@ -727,6 +727,8 @@ def main() -> int:
         help="seconds allowed per exclusive case, including full-geometry checkpoint preparation",
     )
     args = parser.parse_args()
+    if args.device is None:
+        args.device = "gpu:0" if args.backend == "rocm" else "cpu:0"
     args.results.mkdir(parents=True, exist_ok=True)
     output = args.results / "results.json"
     inputs = [args.plan] + ([args.executable] if args.executable else [])
