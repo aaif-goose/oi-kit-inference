@@ -31,6 +31,7 @@
 
 mod attention;
 mod backend;
+mod block_fp8;
 mod cache;
 mod capture;
 mod checkpoint;
@@ -47,6 +48,7 @@ mod operators;
 mod prediction;
 mod prediction_binding;
 mod quantized;
+mod recurrent;
 mod residency;
 mod retirement;
 mod rotary;

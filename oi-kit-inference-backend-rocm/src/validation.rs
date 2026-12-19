@@ -1,9 +1,11 @@
-//! Attribution of device index faults to the submission that owns them.
+//! Attribution of device faults to the submission that owns them.
 //!
 //! Indexed operations (gathers, scatters, masked scatters) record invalid
 //! indices in one device status word per context instead of failing at the
-//! operation. Who reports those flags depends on whether a validation scope
-//! is open on the context:
+//! operation, and block-FP8 projections record inputs that are not finite
+//! in the same word (`IndexStatus` names the word after its first use).
+//! Who reports those flags depends on whether a validation scope is open on
+//! the context:
 //!
 //! - Inside a [`RocmValidationScope`], the flags belong to the scope. The
 //!   scope's [`RocmValidationScope::submit`] hands them to its completion,

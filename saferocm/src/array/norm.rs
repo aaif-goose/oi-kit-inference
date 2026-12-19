@@ -132,6 +132,42 @@ pub struct LayerNormKernel {
     pub rounding: LayerNormRounding,
 }
 
+/// The L2 normalization kernel ([`Array::l2_normalize`]) for one dtype,
+/// with the epsilon added under the root or taken as a floor of the norm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct L2NormKernel {
+    pub dtype: DType,
+    pub floor: bool,
+}
+
+/// The activation applied to the gate of [`Array::rms_norm_gated`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NormGate {
+    /// `g / (1 + exp(-g))`.
+    Silu,
+    /// `1 / (1 + exp(-g))`.
+    Sigmoid,
+}
+
+impl NormGate {
+    const fn code(self) -> i64 {
+        match self {
+            Self::Silu => 1,
+            Self::Sigmoid => 2,
+        }
+    }
+}
+
+/// The output-gated RMS normalization kernel ([`Array::rms_norm_gated`])
+/// for one input dtype, one dtype of the weight and gate, and the gate's
+/// activation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GatedRmsNormKernel {
+    pub dtype: DType,
+    pub weight: DType,
+    pub gate: NormGate,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
 struct NormGeometry {
@@ -182,6 +218,17 @@ typedef float C;
 #define LOADW(x) ((C)(x))
 #else
 #define LOADW(x) ((C)W_TO_F32(x))
+#endif
+#ifndef L2
+#define L2 0
+#endif
+#ifndef GATE
+#define GATE 0
+#endif
+#if KIND == 1
+#define EXP(x) exp(x)
+#else
+#define EXP(x) expf(x)
 #endif
 struct saferocm_norm {
     long long dims[7];
@@ -273,7 +320,7 @@ struct saferocm_row {
 /* The output element of input `x` at feature `f` of a row: `w` and `b`
    are the weight and bias elements at `f` as loaded (zero when absent). */
 __device__ inline T saferocm_norm_output(
-    C x, const saferocm_row& r, C w, C b, bool has_w, bool has_b, const saferocm_norm& g)
+    C x, const saferocm_row& r, C w, C b, C gv, bool has_w, bool has_b, const saferocm_norm& g)
 {
 #if LAYER
     const C mean = r.a;
@@ -301,7 +348,11 @@ __device__ inline T saferocm_norm_output(
     }
 #endif
 #else
+#if L2
+    C y = x / r.a;
+#else
     C y = x * r.a;
+#endif
 #if SCALE == 1
     y = ROUND(y) * ROUND(w);
 #elif SCALE == 2
@@ -311,7 +362,13 @@ __device__ inline T saferocm_norm_output(
     }
     y = y * scale;
 #endif
+#if GATE == 1
+    y = y * (gv / ((C)1 + EXP(-gv)));
+#elif GATE == 2
+    y = y * ((C)1 / ((C)1 + EXP(-gv)));
 #endif
+#endif
+    (void)gv;
     return STORE(y);
 }
 /* Elements each lane loads before folding them in, in order, into its
@@ -430,6 +487,15 @@ extern "C" __global__ void ENTRY(
 #if LAYER
             r.a = total.a;
             r.b = SQRT(total.b / (C)total.i + (C)g.epsilon);
+#elif L2 == 1
+            r.a = SQRT(total + (C)g.epsilon);
+            r.b = (C)0;
+#elif L2 == 2
+            const C length = SQRT(total);
+            const C lower = (C)g.epsilon;
+            r.a = (length != length || lower != lower) ? length + lower
+                                                       : (length > lower ? length : lower);
+            r.b = (C)0;
 #else
             r.a = (C)1 / SQRT(total / (C)g.n + (C)g.epsilon);
             r.b = (C)0;
@@ -444,8 +510,12 @@ extern "C" __global__ void ENTRY(
                 _Pragma("unroll") for (int k = 0; k < SAFEROCM_HELD; ++k) {
                     const long long j = lane + (long long)k * lanes;
                     if (j < g.n) {
+                        C gv = (C)0;
+#if GATE
+                        gv = LOADW(bias[v * g.n + j]);
+#endif
                         out[v * g.n + j] =
-                            saferocm_norm_output(xs[k], r, ws[k], bs[k], has_w, has_b, g);
+                            saferocm_norm_output(xs[k], r, ws[k], bs[k], gv, has_w, has_b, g);
                     }
                 }
             }
@@ -471,7 +541,12 @@ extern "C" __global__ void ENTRY(
                     b = LOADW(bias[f * g.bias_stride]);
                 }
 #endif
-                out[(first + i) * g.n + j] = saferocm_norm_output(x, r, w, b, has_w, has_b, g);
+                C gv = (C)0;
+#if GATE
+                gv = LOADW(bias[(first + i) * g.n + j]);
+#endif
+                out[(first + i) * g.n + j] =
+                    saferocm_norm_output(x, r, w, b, gv, has_w, has_b, g);
             }
         }
         __syncthreads();
@@ -488,23 +563,20 @@ fn source(
     base: &str,
     dtype: DType,
     affine: DType,
-    params: [(&'static str, i64); 4],
+    params: &[(&'static str, i64)],
 ) -> Result<&'static KernelSource> {
-    instantiated(
-        table,
-        NORM_BODY,
-        base,
-        &[
-            ("T", TemplateArg::Type(dtype)),
-            ("W", TemplateArg::Type(affine)),
-            ("KIND", TemplateArg::Int(kind(dtype))),
-            ("WKIND", TemplateArg::Int(kind(affine))),
-            (params[0].0, TemplateArg::Int(params[0].1)),
-            (params[1].0, TemplateArg::Int(params[1].1)),
-            (params[2].0, TemplateArg::Int(params[2].1)),
-            (params[3].0, TemplateArg::Int(params[3].1)),
-        ],
-    )
+    let mut args = vec![
+        ("T", TemplateArg::Type(dtype)),
+        ("W", TemplateArg::Type(affine)),
+        ("KIND", TemplateArg::Int(kind(dtype))),
+        ("WKIND", TemplateArg::Int(kind(affine))),
+    ];
+    args.extend(
+        params
+            .iter()
+            .map(|&(name, value)| (name, TemplateArg::Int(value))),
+    );
+    instantiated(table, NORM_BODY, base, &args)
 }
 
 impl RmsNormKernel {
@@ -517,7 +589,7 @@ impl RmsNormKernel {
             "saferocm_rms_norm",
             self.dtype,
             self.weight,
-            [
+            &[
                 ("LAYER", 0),
                 ("SCALE", self.scale.code()),
                 ("FORM", 0),
@@ -559,7 +631,7 @@ impl LayerNormKernel {
             "saferocm_layer_norm",
             self.dtype,
             self.affine,
-            [
+            &[
                 ("LAYER", 1),
                 ("SCALE", 0),
                 ("FORM", i64::from(self.form == LayerNormForm::Scaled)),
@@ -585,6 +657,73 @@ impl LayerNormKernel {
                             rounding,
                         });
                     }
+                }
+            }
+        }
+        kernels
+    }
+}
+
+impl L2NormKernel {
+    /// The kernel source, instantiated once per process.
+    pub fn source(&self) -> Result<&'static KernelSource> {
+        check_dtypes("l2_normalize", self.dtype, None)?;
+        static TABLE: OnceLock<SourceTable> = OnceLock::new();
+        source(
+            &TABLE,
+            "saferocm_l2_norm",
+            self.dtype,
+            self.dtype,
+            &[
+                ("LAYER", 0),
+                ("SCALE", 0),
+                ("FORM", 0),
+                ("ROUNDING", 0),
+                ("L2", if self.floor { 2 } else { 1 }),
+            ],
+        )
+    }
+
+    /// Every instantiation, for ahead-of-time compilation.
+    pub fn catalogue() -> Vec<L2NormKernel> {
+        NORM_DTYPES
+            .iter()
+            .flat_map(|&dtype| [false, true].map(|floor| Self { dtype, floor }))
+            .collect()
+    }
+}
+
+impl GatedRmsNormKernel {
+    /// The kernel source, instantiated once per process.
+    pub fn source(&self) -> Result<&'static KernelSource> {
+        check_dtypes("rms_norm_gated", self.dtype, Some(self.weight))?;
+        static TABLE: OnceLock<SourceTable> = OnceLock::new();
+        source(
+            &TABLE,
+            "saferocm_gated_rms_norm",
+            self.dtype,
+            self.weight,
+            &[
+                ("LAYER", 0),
+                ("SCALE", RmsScaleMode::Float.code()),
+                ("FORM", 0),
+                ("ROUNDING", 0),
+                ("GATE", self.gate.code()),
+            ],
+        )
+    }
+
+    /// Every instantiation, for ahead-of-time compilation.
+    pub fn catalogue() -> Vec<GatedRmsNormKernel> {
+        let mut kernels = Vec::new();
+        for dtype in NORM_DTYPES {
+            for &weight in norm_affine_dtypes(dtype) {
+                for gate in [NormGate::Silu, NormGate::Sigmoid] {
+                    kernels.push(Self {
+                        dtype,
+                        weight,
+                        gate,
+                    });
                 }
             }
         }
@@ -629,6 +768,8 @@ struct Launch<'a> {
     input: &'a Array,
     weight: Option<&'a Array>,
     bias: Option<&'a Array>,
+    /// An array of the input's shape, read in the bias slot, contiguous.
+    gate: Option<&'a Array>,
     groups: usize,
     epsilon: f32,
     offset: f32,
@@ -675,7 +816,7 @@ impl Launch<'_> {
                 "norm input offset",
             )?,
         )?;
-        for affine in [self.weight, self.bias] {
+        for affine in [self.weight, self.bias.or(self.gate)] {
             match affine {
                 Some(affine) => args.input_at(
                     &affine.buffer,
@@ -737,6 +878,19 @@ impl Launch<'_> {
         for affine in [self.weight, self.bias].into_iter().flatten() {
             check_affine(self.op, stream, affine, width)?;
         }
+        if let Some(gate) = self.gate {
+            gate.check_device(stream)?;
+            if gate.shape() != input.shape() || !gate.is_contiguous() {
+                return Err(invalid(
+                    self.op,
+                    format!(
+                        "the gate must be contiguous with the input's shape {:?}, got {:?}",
+                        input.shape(),
+                        gate.shape()
+                    ),
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -787,6 +941,7 @@ impl Array {
             input: self,
             weight,
             bias: None,
+            gate: None,
             groups: params.groups,
             epsilon: params.epsilon,
             offset,
@@ -838,7 +993,77 @@ impl Array {
             input: self,
             weight,
             bias,
+            gate: None,
             groups: 1,
+            epsilon: params.epsilon,
+            offset: 0.0,
+            order: params.order,
+        };
+        launch.check(stream)?;
+        launch.run(stream, kernel.source()?)
+    }
+
+    /// L2 normalization over the last axis as a new contiguous array of the
+    /// same shape and dtype (F32, F16, BF16 or F64) in one launch, with the
+    /// input read through any strides: `x / sqrt(s + epsilon)`, or with
+    /// `floor` `x / max(sqrt(s), epsilon)` (NaN propagating), where `s` is
+    /// the row's sum of squares. Everything is computed in `float`
+    /// (`double` for F64) and rounded once to the dtype.
+    ///
+    /// The sum is accumulated as [`Array::rms_norm`] accumulates its sum
+    /// with [`ReduceOrder::Auto`], so it equals `reduce` with `Sum` over
+    /// the squares whenever that reduction runs in one pass.
+    pub fn l2_normalize(&self, stream: &Stream, epsilon: f32, floor: bool) -> Result<Array> {
+        let kernel = L2NormKernel {
+            dtype: self.dtype,
+            floor,
+        };
+        check_dtypes("l2_normalize", kernel.dtype, None)?;
+        let launch = Launch {
+            op: "l2_normalize",
+            input: self,
+            weight: None,
+            bias: None,
+            gate: None,
+            groups: 1,
+            epsilon,
+            offset: 0.0,
+            order: ReduceOrder::Auto,
+        };
+        launch.check(stream)?;
+        launch.run(stream, kernel.source()?)
+    }
+
+    /// RMS normalization with a weight and an activated gate in one
+    /// launch: per group of `params.groups` equal groups of the last axis,
+    /// `v = x * (1 / sqrt(mean of squares + epsilon))` as
+    /// [`Array::rms_norm`] computes it, then `(v * w) * a(g)` in `float`
+    /// (`double` for F64) with `a` the gate's activation, rounded once to
+    /// the input dtype. The weight has shape `[features]` (any stride); the
+    /// gate has the input's shape, is contiguous and has the weight's
+    /// dtype.
+    pub fn rms_norm_gated(
+        &self,
+        stream: &Stream,
+        weight: &Array,
+        gate: &Array,
+        activation: NormGate,
+        params: &RmsNormParams,
+    ) -> Result<Array> {
+        let kernel = GatedRmsNormKernel {
+            dtype: self.dtype,
+            weight: weight.dtype,
+            gate: activation,
+        };
+        check_dtypes("rms_norm_gated", kernel.dtype, Some(kernel.weight))?;
+        gate.expect_dtype_of("rms_norm_gated", weight.dtype)?;
+        let launch = Launch {
+            op: "rms_norm_gated",
+            input: self,
+            weight: Some(weight),
+            bias: None,
+            gate: Some(gate),
+            groups: params.groups,
             epsilon: params.epsilon,
             offset: 0.0,
             order: params.order,

@@ -130,10 +130,10 @@ impl ReplicatedTextMechanismSupport for RocmPreparation {
         RocmNeuralBackend::supports_direct_lowering(descriptor)
     }
 
-    /// GGUF blocks are kept in their encoding, so the runtime never converts
-    /// them first: loading stores the packed formats as they are. Formats
-    /// without a device kernel are not supported directly, so this is
-    /// false for them.
+    /// GGUF blocks and block-FP8 matrices are kept in their encoding, so
+    /// the runtime never converts them first: loading stores the packed
+    /// formats as they are. Formats without a device kernel are not
+    /// supported directly, so this is false for them.
     fn prefers_original_encoding(
         &self,
         descriptor: &oi_kit_inference_checkpoint::lowering::WeightLoweringDescriptor,
@@ -141,6 +141,7 @@ impl ReplicatedTextMechanismSupport for RocmPreparation {
         matches!(
             descriptor.executable(),
             oi_kit_inference_checkpoint::LinearFormat::GgufIQuant { .. }
+                | oi_kit_inference_checkpoint::LinearFormat::E4M3BlockFp8(_)
         ) && self.supports_direct(descriptor)
     }
 
@@ -236,6 +237,11 @@ impl oi_kit_inference_core::preparation::NativePreparation for RocmPreparation {
             .with_input_modalities(oi_kit_inference_core::InputModalities::TEXT)
             .with_replicated_text_facts(&self.facts(StateComponentPlacement::Device));
         facts.eager_layer_workspace = true;
+        facts.gated_delta_scan = Some(
+            oi_kit_inference_core::recurrent::GatedDeltaScanWorkspace::Chunked(
+                crate::recurrent::SCAN,
+            ),
+        );
         facts
     }
 

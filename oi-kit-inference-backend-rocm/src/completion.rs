@@ -70,7 +70,8 @@ impl RocmCompletion {
     }
 }
 
-/// The error for index status `flags` set by submitted or read work.
+/// The error for status `flags` set by submitted or read work: invalid
+/// indices, or block-FP8 projection inputs that were not finite.
 pub(crate) fn index_failure(flags: u32) -> Error {
     let mut reasons = Vec::new();
     if flags & IndexStatus::OUT_OF_RANGE != 0 {
@@ -82,12 +83,19 @@ pub(crate) fn index_failure(flags: u32) -> Error {
     if flags & IndexStatus::MASK_COUNT != 0 {
         reasons.push("a mask selected a different number of rows than the source has");
     }
+    if flags & IndexStatus::NON_FINITE != 0 {
+        reasons.push("a block-FP8 projection input was not finite");
+    }
     Error::from(
         BackendFailure::new(
             BackendFailureKind::InvalidInput,
             std::io::Error::other(format!("{} (status flags {flags:#x})", reasons.join("; "))),
         )
-        .with_operation("validate ROCm indices"),
+        .with_operation(if flags == IndexStatus::NON_FINITE {
+            "validate ROCm block-FP8 activations"
+        } else {
+            "validate ROCm indices"
+        }),
     )
 }
 

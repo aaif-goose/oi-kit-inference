@@ -734,6 +734,9 @@ impl<B: NeuralBackend> FixedReplicatedFamily<B> for QwenHybridReplicated {
         O: oi_kit_inference_runtime::ActivationObserver<B::Tensor, oi_kit_inference_nn::Error>
             + ?Sized,
     {
+        if hidden.dim(1) == 1 && observer.is_noop() {
+            return unit.forward(hidden, forward.mask.as_ref(), state, context);
+        }
         let mut borrowed = oi_kit_inference_runtime::BorrowedActivationObserver(observer);
         unit.forward_instrumented(
             hidden,

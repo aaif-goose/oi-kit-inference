@@ -8,8 +8,9 @@ use crate::decoder::ComponentInstrumentation;
 use oi_kit_inference_core::cache::StateTensorRole;
 use oi_kit_inference_nn::{
     CausalDepthwiseConvolution, CausalDepthwiseConvolutionSpec, Error, GatedDeltaHeadGeometry,
-    GatedDeltaScanInput, LinearOperator, LinearSpec, NeuralBackend, OutputGateActivation,
-    Parameter, ParameterSpec, Tensor, TensorElementType,
+    GatedDeltaScanArithmetic, GatedDeltaScanInput, LinearOperator, LinearSpec, NeuralBackend,
+    OutputGateActivation, Parameter, ParameterSpec, ProjectedGatedDeltaScanInput, Tensor,
+    TensorElementType,
 };
 use oi_kit_inference_runtime::{
     execution_topology::{ProjectionTopology, TokenMixerTopology},
@@ -40,6 +41,14 @@ pub enum GatedDeltaArithmetic {
 }
 
 impl GatedDeltaArithmetic {
+    /// The same convention for [`NeuralBackend::projected_gated_delta_scan`].
+    pub const fn scan_arithmetic(self) -> GatedDeltaScanArithmetic {
+        match self {
+            Self::LogTransition => GatedDeltaScanArithmetic::LogTransition,
+            Self::NegativeTransition => GatedDeltaScanArithmetic::NegativeTransition,
+        }
+    }
+
     /// Forward operators needed by this arithmetic convention.
     pub const fn required_operators(self) -> oi_kit_inference_nn::NeuralOperatorCapabilities {
         match self {
@@ -214,6 +223,23 @@ impl GatedDeltaMixerSpec {
     }
 }
 
+/// Which compositions of one mixer invocation may run fused through the
+/// backend's entry points, decided once per invocation: an entry point may
+/// only replace a composition whose intermediates nothing can observe or
+/// change.
+#[derive(Clone, Copy, Debug)]
+struct MixerFusion {
+    /// The query/key/value, update, decay and gate projections of the
+    /// common input, through [`NeuralBackend::project_shared_input`].
+    shared_input: bool,
+    /// The causal convolution step, through
+    /// [`NeuralBackend::causal_depthwise_convolution`].
+    convolution_step: bool,
+    /// The scan with its preprocessing, through
+    /// [`NeuralBackend::projected_gated_delta_scan`].
+    projected_scan: bool,
+}
+
 /// One recurrent gated-delta attention operator.
 #[derive(Debug, Clone, oi_kit_inference_nn::Parameterized)]
 #[parameterized(tensor = "B::Tensor")]
@@ -333,7 +359,30 @@ impl<B: NeuralBackend> GatedDeltaMixer<B> {
     where
         S: RuntimeStateComponents<B>,
     {
-        self.forward_inner(input, state, context, instrumentation, None)
+        self.forward_inner(input, state, context, instrumentation, None, None)
+    }
+
+    /// Adds the unobserved mixer output to `residual`: `residual.add(output)`
+    /// with `output` from [`Self::forward`], the output projection and the
+    /// sum running through [`NeuralBackend::project_residual`].
+    pub fn forward_residual<S>(
+        &mut self,
+        input: &B::Tensor,
+        residual: &B::Tensor,
+        state: &mut S,
+        context: &<B::Tensor as Tensor>::Context,
+    ) -> Result<B::Tensor, Error>
+    where
+        S: RuntimeStateComponents<B>,
+    {
+        self.forward_inner(
+            input,
+            state,
+            context,
+            &mut ComponentInstrumentation::disabled(),
+            None,
+            Some(residual),
+        )
     }
 
     fn forward_inner<S>(
@@ -343,6 +392,7 @@ impl<B: NeuralBackend> GatedDeltaMixer<B> {
         context: &<B::Tensor as Tensor>::Context,
         instrumentation: &mut ComponentInstrumentation<'_, B::Tensor>,
         parallel: Option<&B::ParallelContext>,
+        residual: Option<&B::Tensor>,
     ) -> Result<B::Tensor, Error>
     where
         S: RuntimeStateComponents<B>,
@@ -354,17 +404,42 @@ impl<B: NeuralBackend> GatedDeltaMixer<B> {
             )));
         }
         let (batch, sequence) = (shape[0], shape[1]);
-        let projected = self.input_qkv.forward(input, context)?;
+        let unobserved = !instrumentation.enabled();
+        let fusion = MixerFusion {
+            shared_input: unobserved,
+            convolution_step: unobserved,
+            projected_scan: unobserved,
+        };
+        let [mut early_beta, mut early_decay, mut early_gate] = [None, None, None];
+        let projected = if fusion.shared_input {
+            let [qkv, beta, decay, gate] = crate::decoder::shared_projections::<B, 4>(
+                &mut [
+                    &mut self.input_qkv,
+                    &mut self.input_beta,
+                    &mut self.input_decay,
+                    &mut self.input_gate,
+                ],
+                input,
+                context,
+            )?;
+            (early_beta, early_decay, early_gate) = (Some(beta), Some(decay), Some(gate));
+            qkv
+        } else {
+            self.input_qkv.forward(input, context)?
+        };
         instrumentation.observe("mixer.qkv.projected", &projected)?;
+        let convolution = &self.convolution;
+        let convolve = |history| match fusion.convolution_step {
+            true => B::causal_depthwise_convolution(convolution, &projected, history, context),
+            false => convolution.forward(&projected, history, context),
+        };
         let projected = if self.convolution.history_len() == 0 {
-            self.convolution.forward(&projected, None, context)?.output
+            convolve(None)?.output
         } else {
             let history = state
                 .fixed_component(StateTensorRole::Convolution { slot: 0 })
                 .map_err(Error::backend)?;
-            let output = self
-                .convolution
-                .forward(&projected, history.as_ref(), context)?;
+            let output = convolve(history.as_ref())?;
             *history = output.history;
             output.output
         };
@@ -372,120 +447,163 @@ impl<B: NeuralBackend> GatedDeltaMixer<B> {
         let activation_dtype = projected
             .element_type()
             .ok_or_else(|| Error::backend("gated-delta activation dtype is unavailable"))?;
-        let query = projected
-            .index(
-                &[
-                    oi_kit_inference_nn::Index::Full,
-                    oi_kit_inference_nn::Index::Full,
-                    oi_kit_inference_nn::Index::Range(0, self.key_width),
-                ],
-                context,
-            )?
-            .reshape(
-                &[batch, sequence, self.key_heads, self.key_head_dim],
-                context,
-            )?
-            .cast_float(TensorElementType::F32, context)?;
-        let key = projected
-            .index(
-                &[
-                    oi_kit_inference_nn::Index::Full,
-                    oi_kit_inference_nn::Index::Full,
-                    oi_kit_inference_nn::Index::Range(self.key_width, 2 * self.key_width),
-                ],
-                context,
-            )?
-            .reshape(
-                &[batch, sequence, self.key_heads, self.key_head_dim],
-                context,
-            )?
-            .cast_float(TensorElementType::F32, context)?;
-        let value = projected
-            .index(
-                &[
-                    oi_kit_inference_nn::Index::Full,
-                    oi_kit_inference_nn::Index::Full,
-                    oi_kit_inference_nn::Index::Range(
-                        2 * self.key_width,
-                        2 * self.key_width + self.value_width,
-                    ),
-                ],
-                context,
-            )?
-            .reshape(
-                &[batch, sequence, self.value_heads, self.value_head_dim],
-                context,
-            )?;
         let head_dim = self.key_head_dim as f32;
         let scale = head_dim.sqrt().recip();
-        let normalize = |value| match self.arithmetic {
-            GatedDeltaArithmetic::LogTransition => B::l2_normalize(value, self.l2_epsilon, context),
-            GatedDeltaArithmetic::NegativeTransition => {
-                // GGUF evaluates x / sqrt(sum(x²) + epsilon) in two FP32 steps.
-                B::rms_norm_without_weight(value, self.l2_epsilon / head_dim, context)?
-                    .multiply_scalar(scale, context)
-            }
-        };
-        let query = normalize(&query)?;
-        let query = match self.arithmetic {
-            GatedDeltaArithmetic::LogTransition => query.multiply_scalar(scale, context)?,
-            GatedDeltaArithmetic::NegativeTransition => query,
-        };
-        let key = normalize(&key)?;
-        let beta = {
-            let projected = self.input_beta.forward(input, context)?;
-            instrumentation.observe("mixer.update.projected", &projected)?;
-            B::sigmoid(projected, context)?
-        };
-        let decay_bias = self
-            .decay_bias
-            .as_ref()
-            .cast_float(TensorElementType::F32, context)?
-            .reshape(&[1, 1, self.value_heads], context)?;
-        let transition = self
-            .transition
-            .as_ref()
-            .cast_float(TensorElementType::F32, context)?;
-        let transition = match self.arithmetic {
-            GatedDeltaArithmetic::LogTransition => {
-                B::exp(transition, context)?.multiply_scalar(-1.0, context)?
-            }
-            GatedDeltaArithmetic::NegativeTransition => transition,
-        };
-        let decay = B::softplus(
-            {
-                let projected = self.input_decay.forward(input, context)?;
-                instrumentation.observe("mixer.decay.projected", &projected)?;
-                projected
-                    .cast_float(TensorElementType::F32, context)?
-                    .add(&decay_bias, context)?
-            },
-            1.0,
-            context,
-        )?
-        .multiply(&transition, context)?;
-        let scan = {
+        let (output, scaled) = if fusion.projected_scan {
+            let update =
+                take_or_project::<B>(&mut early_beta, &mut self.input_beta, input, context)?;
+            instrumentation.observe("mixer.update.projected", &update)?;
+            let decay =
+                take_or_project::<B>(&mut early_decay, &mut self.input_decay, input, context)?;
+            instrumentation.observe("mixer.decay.projected", &decay)?;
             let recurrent = state
                 .fixed_component(StateTensorRole::Recurrent)
                 .map_err(Error::backend)?;
-            B::gated_delta_scan(
-                GatedDeltaScanInput {
-                    query: &query,
-                    key: &key,
-                    value: &value,
-                    log_decay: &decay,
-                    beta: &beta,
+            let scan = B::projected_gated_delta_scan(
+                ProjectedGatedDeltaScanInput {
+                    mixed: &projected,
+                    update: &update,
+                    decay: &decay,
+                    decay_bias: self.decay_bias.as_ref(),
+                    transition: self.transition.as_ref(),
                     initial_state: recurrent.as_ref(),
+                    geometry: GatedDeltaHeadGeometry::new(
+                        self.key_heads,
+                        self.value_heads,
+                        self.key_head_dim,
+                        self.value_head_dim,
+                    )?,
+                    l2_epsilon: self.l2_epsilon,
+                    arithmetic: self.arithmetic.scan_arithmetic(),
                 },
                 context,
+            )?;
+            *recurrent = Some(scan.state);
+            (scan.output, true)
+        } else {
+            let query = projected
+                .index(
+                    &[
+                        oi_kit_inference_nn::Index::Full,
+                        oi_kit_inference_nn::Index::Full,
+                        oi_kit_inference_nn::Index::Range(0, self.key_width),
+                    ],
+                    context,
+                )?
+                .reshape(
+                    &[batch, sequence, self.key_heads, self.key_head_dim],
+                    context,
+                )?
+                .cast_float(TensorElementType::F32, context)?;
+            let key = projected
+                .index(
+                    &[
+                        oi_kit_inference_nn::Index::Full,
+                        oi_kit_inference_nn::Index::Full,
+                        oi_kit_inference_nn::Index::Range(self.key_width, 2 * self.key_width),
+                    ],
+                    context,
+                )?
+                .reshape(
+                    &[batch, sequence, self.key_heads, self.key_head_dim],
+                    context,
+                )?
+                .cast_float(TensorElementType::F32, context)?;
+            let value = projected
+                .index(
+                    &[
+                        oi_kit_inference_nn::Index::Full,
+                        oi_kit_inference_nn::Index::Full,
+                        oi_kit_inference_nn::Index::Range(
+                            2 * self.key_width,
+                            2 * self.key_width + self.value_width,
+                        ),
+                    ],
+                    context,
+                )?
+                .reshape(
+                    &[batch, sequence, self.value_heads, self.value_head_dim],
+                    context,
+                )?;
+            let normalize = |value| match self.arithmetic {
+                GatedDeltaArithmetic::LogTransition => {
+                    B::l2_normalize(value, self.l2_epsilon, context)
+                }
+                GatedDeltaArithmetic::NegativeTransition => {
+                    // GGUF evaluates x / sqrt(sum(x²) + epsilon) in two FP32 steps.
+                    B::rms_norm_without_weight(value, self.l2_epsilon / head_dim, context)?
+                        .multiply_scalar(scale, context)
+                }
+            };
+            let query = normalize(&query)?;
+            let query = match self.arithmetic {
+                GatedDeltaArithmetic::LogTransition => query.multiply_scalar(scale, context)?,
+                GatedDeltaArithmetic::NegativeTransition => query,
+            };
+            let key = normalize(&key)?;
+            let beta = {
+                let projected =
+                    take_or_project::<B>(&mut early_beta, &mut self.input_beta, input, context)?;
+                instrumentation.observe("mixer.update.projected", &projected)?;
+                B::sigmoid(projected, context)?
+            };
+            let decay_bias = self
+                .decay_bias
+                .as_ref()
+                .cast_float(TensorElementType::F32, context)?
+                .reshape(&[1, 1, self.value_heads], context)?;
+            let transition = self
+                .transition
+                .as_ref()
+                .cast_float(TensorElementType::F32, context)?;
+            let transition = match self.arithmetic {
+                GatedDeltaArithmetic::LogTransition => {
+                    B::exp(transition, context)?.multiply_scalar(-1.0, context)?
+                }
+                GatedDeltaArithmetic::NegativeTransition => transition,
+            };
+            let decay = B::softplus(
+                {
+                    let projected = take_or_project::<B>(
+                        &mut early_decay,
+                        &mut self.input_decay,
+                        input,
+                        context,
+                    )?;
+                    instrumentation.observe("mixer.decay.projected", &projected)?;
+                    projected
+                        .cast_float(TensorElementType::F32, context)?
+                        .add(&decay_bias, context)?
+                },
+                1.0,
+                context,
             )?
+            .multiply(&transition, context)?;
+            let scan = {
+                let recurrent = state
+                    .fixed_component(StateTensorRole::Recurrent)
+                    .map_err(Error::backend)?;
+                B::gated_delta_scan(
+                    GatedDeltaScanInput {
+                        query: &query,
+                        key: &key,
+                        value: &value,
+                        log_decay: &decay,
+                        beta: &beta,
+                        initial_state: recurrent.as_ref(),
+                    },
+                    context,
+                )?
+            };
+            *state
+                .fixed_component(StateTensorRole::Recurrent)
+                .map_err(Error::backend)? = Some(scan.state);
+            (scan.output, false)
         };
-        *state
-            .fixed_component(StateTensorRole::Recurrent)
-            .map_err(Error::backend)? = Some(scan.state);
         state.advance_fixed(sequence).map_err(Error::backend)?;
         let gate = {
-            let projected = self.input_gate.forward(input, context)?;
+            let projected =
+                take_or_project::<B>(&mut early_gate, &mut self.input_gate, input, context)?;
             instrumentation.observe("mixer.gate.projected", &projected)?;
             projected.reshape(
                 &[batch, sequence, self.value_heads, self.value_head_dim],
@@ -493,10 +611,10 @@ impl<B: NeuralBackend> GatedDeltaMixer<B> {
             )?
         };
         let output = match self.arithmetic {
-            GatedDeltaArithmetic::LogTransition => scan.output,
-            GatedDeltaArithmetic::NegativeTransition => {
-                scan.output.multiply_scalar(scale, context)?
+            GatedDeltaArithmetic::NegativeTransition if !scaled => {
+                output.multiply_scalar(scale, context)?
             }
+            _ => output,
         };
         let normalized = B::output_gated_group_rms_norm(
             &output.cast_float(activation_dtype, context)?,
@@ -528,13 +646,30 @@ impl<B: NeuralBackend> GatedDeltaMixer<B> {
         } else {
             channels
         };
-        instrumentation.project::<B>(
-            "mixer.write_input",
-            &mut self.output,
-            &channels,
-            parallel,
-            context,
-        )
+        match residual {
+            Some(residual) => B::project_residual(&mut self.output, &channels, residual, context),
+            None => instrumentation.project::<B>(
+                "mixer.write_input",
+                &mut self.output,
+                &channels,
+                parallel,
+                context,
+            ),
+        }
+    }
+}
+
+/// A projection of the common input computed ahead with the others, or
+/// `projection` applied to it now.
+fn take_or_project<B: NeuralBackend>(
+    early: &mut Option<B::Tensor>,
+    projection: &mut B::Linear,
+    input: &B::Tensor,
+    context: &<B::Tensor as Tensor>::Context,
+) -> Result<B::Tensor, Error> {
+    match early.take() {
+        Some(projected) => Ok(projected),
+        None => projection.forward(input, context),
     }
 }
 
@@ -571,6 +706,6 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> GatedDelt
     where
         S: RuntimeStateComponents<B>,
     {
-        self.forward_inner(input, state, context, instrumentation, Some(parallel))
+        self.forward_inner(input, state, context, instrumentation, Some(parallel), None)
     }
 }

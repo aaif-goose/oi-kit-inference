@@ -39,6 +39,53 @@ ROCM_PATH=/opt/rocm cargo run --release -p oi-kit-inference-cli \
   --temperature 0 --max-tokens 32 "What is the capital of France?"
 ```
 
+## Serving chat completions
+
+The CLI's OpenAI-compatible server runs on this backend in a build with the
+`openai-server` feature:
+
+```sh
+ROCM_PATH=/opt/rocm cargo run --release -p oi-kit-inference-cli \
+  --no-default-features --features rocm,openai-server -- \
+  serve --backend rocm --device gpu:0 --model /path/to/model.gguf \
+  --prefill-chunk-size 512
+```
+
+Each of the server's `--workers` (default 2) loads its own session of the
+model on the card and generates for one request at a time, and the server
+admits loads and requests against memory forecasts (see the CLI README).
+ROCm's forecasts give loading and generation memory an upper bound, so the
+workers serve requests concurrently while their forecasts fit on the card.
+For attention that bound covers the F32, input-score, softcap and fused
+arithmetic ROCm describes; fused attention is charged ROCm's bound on
+its fused-attention scratch, which is never below the shared planning
+allowance for a score matrix. Each session's forecast includes the device
+allocator's cache limit (by default a quarter of the card's free memory
+when the process first opens it), although the sessions on one card share
+that cache; when the forecasts of all workers do not fit, workers evict
+each other's idle model, which is then reloaded and loses its prompt
+cache, or overlapping requests are answered with HTTP 429. With
+`--workers 1` the server holds one model in one session. Up to 8 requests
+wait for a worker in arrival order, and a request arriving while 8 wait is
+answered with HTTP 429. Each request starts from `reset()`. The server's
+prompt cache keeps snapshots of earlier prompts in host memory and
+restores the longest one the new prompt starts with. A client that closes
+its connection cancels its request at the next prompt chunk or decode
+step.
+
+With `--prefill-chunk-size`, a served completion equals the text command's
+for the same messages, sampler settings, seed and chunk size, with or
+without a restored prefix, because restored prefixes end on chunk
+boundaries. Without it the chunk is the automatic sizing's fallback of 512
+tokens, since ROCm sessions do not size chunks from the free memory (see
+Reproducibility for how chunking affects prompt results). A device
+out-of-memory fails the request with HTTP 500 and the server keeps
+serving. A failure that fences the context (see Limitations) fails the
+request and later ones on that session; when the session cannot be reset
+after it, the server admits no further requests (HTTP 503) until it is
+restarted. Everything the text command refuses on ROCm is refused here
+too.
+
 ## Contexts and API stability
 
 One `RocmContext` is one execution timeline (a `saferocm` stream) on one
@@ -58,11 +105,53 @@ host-layerwise or disk-streamed, with prompt caching, chunked prefill and
 controlled sessions. GGUF blocks of Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 and Q2_K to
 Q6_K stay packed on the device (the stored copy holds the encoded bytes;
 see Limitations for transient decodes) and run through packed products whose values equal the decoded-F32 product up
-to summation order. Tokens are sampled on the host from one score row read per token.
+to summation order. Checkpoint recipes that only move whole blocks of one
+packed format (the value-head regrouping of Qwen3.5 GGUF files) keep the
+result packed; other recipes over blocks are unsupported. Tokens are
+sampled on the host from one score row read per token.
 A projection that requests GGML block dots (`LinearArithmetic::GgmlBlockDot`,
 which Llama Q4_K_M files set) runs the same packed product on unquantized
 F32 activations; one that requests `Q8Blocks` reductions is refused with a
 typed error.
+The gated-delta recurrent scan of hybrid layers runs in one launch per call,
+for decode and prefill alike, and returns a new state array each call.
+SafeTensors E4M3 block-FP8 projections (128 x 128 blocks with floating-point
+inverse scales, the format of the official FP8 releases of the Qwen3.5 and
+Qwen3.8 hybrids) keep the E4M3 bytes and the stored scales on the device.
+Those releases themselves are not loaded: they are conditional-generation
+checkpoints with a vision tower, which processor selection refuses on ROCm,
+so only a text-only view of them loads (see [ROCm
+acceptance](../doc/rocm-validation.md#block-fp8)); their MTP layer needs
+drafting disabled at load (`DraftingLoadRequest::Disabled`). A projection
+rounds its input per 128-column block with the shared block-FP8 activation
+arithmetic (bit for bit; an attached observer sees the rounded input),
+multiplies it by the decoded weight in F32 and rounds once to the input's
+dtype; an input that is not finite fails its submission as invalid input at
+completion. Block-FP8 embedding tables, other block geometries and exponent
+(`Ue8m0`) scales are refused with a typed error, and so is every operation
+other than the projection on a block-FP8 weight.
+
+These operators run in one launch, with the values of their composition
+from separate operators (bit for bit for finite values where the composition
+fixes the order, NaN results staying NaN; products and reductions keep the
+summation order their contract leaves open), and otherwise fall back to that composition:
+
+- RMS, layer, L2 and output-gated grouped RMS normalization;
+- softplus and the other elementwise activations;
+- the concatenation of up to four inputs, and copies of several arrays;
+- rotary embedding of queries and keys together;
+- decode attention over the cache, the append of keys and values, and greedy
+  selection over score rows;
+- the products of one input row with several projections, grouped by dense
+  dtype and packed block format (`project_shared_input`); the gate and up
+  projections with the gated product (`project_gated_product`,
+  `project_split_gated_product`); a projection with the residual addition in
+  its store (`project_residual`);
+- the gated-delta scan, and the scan from a mixer's projected inputs with
+  their normalization, expansion, activations and scaling
+  (`projected_gated_delta_scan`);
+- a causal depthwise convolution step with its history
+  (`causal_depthwise_convolution`).
 
 Rejected with a typed error (`Unsupported` or an invalid plan) instead of running:
 GGUF files with tensors in the IQ types (IQ1_S to IQ4_XS), MXFP4 or NVFP4,
@@ -110,6 +199,13 @@ share a launch. The limits:
   bit-equal under every prompt chunking and as a one-token step. Neither
   kernel uses matrix cores, so these prompts run several times slower
   than through hipBLASLt; decode steps are unchanged.
+- Block-FP8 projections fold every row in the F32 matrix-vector kernel's
+  order at every row count, without hipBLASLt (`saferocm`'s
+  `block_fp8_linear`), so in a model whose other products are F16 or BF16
+  a position's scores are bit-equal under every prompt chunking and as a
+  one-token step as well, within the limits of the F16 and BF16 bullet
+  above. With BF16 or F16 activations no block-FP8 or other projection row
+  of such a model runs in hipBLASLt.
 - The default prefill chunk (`PrefillChunkPolicy::Automatic`) is chosen
   from the free device and host memory, so prompt results can change
   with the memory available; `PrefillChunkPolicy::Bounded` fixes the

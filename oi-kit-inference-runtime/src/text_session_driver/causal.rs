@@ -120,7 +120,28 @@ where
     B: oi_kit_inference_core::TextGenerationBackend,
     N: TextSessionMechanisms<B> + TextSamplingNative<B>,
 {
-    sample_or_receive_causal::<B, N>(model, backend, submission, sample_row, |_| {})
+    sample_or_receive_causal::<B, N>(
+        model,
+        backend,
+        submission,
+        None,
+        |source, context| match source {
+            SampleSource::Row(scores) => sample_row(scores, context),
+            SampleSource::Greedy(_) => Err(N::preparation_error(
+                oi_kit_inference_core::BackendFailure::from_error(std::io::Error::other(
+                    "greedy selection was not requested",
+                )),
+            )),
+        },
+        |_| {},
+    )
+}
+
+/// What a token is derived from: the submitted final score row, or the
+/// backend's greedy selection over it.
+pub(super) enum SampleSource<Row> {
+    Row(Row),
+    Greedy(oi_kit_inference_core::sampling::host::GreedyOutcome),
 }
 
 /// Samples on the partition's sampling rank and passes the token that any
@@ -128,12 +149,17 @@ where
 /// A rank whose sampling setup or selection failed still enters the
 /// exchange, so every rank fails in the same step instead of waiting for
 /// it, and the failed rank returns its own error.
+///
+/// When `greedy` is set, the sampling rank asks the backend for its greedy
+/// selection over the first `greedy` scores of the row first; a backend
+/// that declines hands over the row.
 pub(super) fn sample_or_receive_causal<B, N>(
     model: &N::Model,
     backend: &B,
     submission: Submission<N::Output, N::Completion>,
-    sample_row: impl FnOnce(
-        N::ScoreRow,
+    greedy: Option<usize>,
+    sample: impl FnOnce(
+        SampleSource<N::ScoreRow>,
         &<N::TextValues as NativeTextValues>::Context,
     ) -> Result<N::Sample, B::Error>,
     received: impl FnOnce(&N::Sample),
@@ -143,17 +169,32 @@ where
     N: TextSessionMechanisms<B> + TextSamplingNative<B>,
 {
     use crate::executable_binding::ErasedTextExecutable as _;
+    use oi_kit_inference_core::backend::ScorePosition;
 
     let context = N::context(backend);
     let setup = N::begin_sampling(&submission.completion);
     let Submission { output, completion } = submission;
     let sample = || {
+        if let Some(admitted) = greedy {
+            if let Some(outcomes) =
+                N::greedy_tokens(&output, &[ScorePosition::Last], admitted, context)?
+            {
+                let [outcome] = outcomes[..] else {
+                    return Err(N::preparation_error(
+                        oi_kit_inference_core::BackendFailure::from_error(std::io::Error::other(
+                            "greedy selection returned a wrong number of tokens",
+                        )),
+                    ));
+                };
+                return sample(SampleSource::Greedy(outcome), context);
+            }
+        }
         let scores = N::last_score_row(&output, context)?.ok_or_else(|| {
             N::preparation_error(oi_kit_inference_core::BackendFailure::from_error(
                 std::io::Error::other("sampling rank requires its submitted text scores"),
             ))
         })?;
-        sample_row(scores, context)
+        sample(SampleSource::Row(scores), context)
     };
     let finish = |scope, token| N::finish_sampling(scope, completion, token, context);
     let Some((group, authority, exchange_context, rank)) =

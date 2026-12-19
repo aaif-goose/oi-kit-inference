@@ -5,20 +5,20 @@ use std::convert::Infallible;
 use oi_kit_inference_core::SubmissionBackend;
 use oi_kit_inference_nn::{
     AttentionMask, AttentionRequest, EmbeddingSpec, Error, GatedProductActivation,
-    GatedProductPolicy, LinearSpec, NeuralBackend, NeuralOperatorCapabilities,
+    GatedProductPolicy, LinearOperator, LinearSpec, NeuralBackend, NeuralOperatorCapabilities,
     NormalizationConstructionSpec, PreparedRotarySpec, ProjectionInputObserver,
     RowParallelProjection, Tensor,
 };
 use saferocm::{
-    array::{GateActivation, GatedParams, ReduceOp, ReduceOrder},
+    array::{GateActivation, GatedParams, ReduceOrder, RowEpilogue, MAX_ROW_PROJECTIONS},
     BinaryOp, DType, Scalar, UnaryOp,
 };
 
 use crate::{
     attention::{self, ScoreAdjustments},
     error::invalid,
-    operators::{native_projection, rms, Gain},
-    tensor::{compute_dtype, native, require_float, wrap},
+    operators::{native_projection, projected_rows, rms, Gain},
+    tensor::{native, require_float, wrap},
     RocmCompletion, RocmContext, RocmEmbedding, RocmLinear, RocmNormalization, RocmRotary,
     RocmTensor,
 };
@@ -73,7 +73,8 @@ impl RocmNeuralBackend {
         .union(NeuralOperatorCapabilities::RFFT)
         .union(NeuralOperatorCapabilities::IRFFT)
         .union(NeuralOperatorCapabilities::REQUIRE_FINITE)
-        .union(NeuralOperatorCapabilities::GATED_GROUP_RMS_NORM);
+        .union(NeuralOperatorCapabilities::GATED_GROUP_RMS_NORM)
+        .union(NeuralOperatorCapabilities::GATED_DELTA_SCAN);
 }
 
 fn unary(input: &RocmTensor, op: UnaryOp, context: &RocmContext) -> Result<RocmTensor, Error> {
@@ -87,7 +88,9 @@ fn unary(input: &RocmTensor, op: UnaryOp, context: &RocmContext) -> Result<RocmT
 }
 
 /// `input / sqrt(sum(input²) + epsilon)`, or with `floor`
-/// `input / max(sqrt(sum(input²)), epsilon)`, over the last axis in F32.
+/// `input / max(sqrt(sum(input²)), epsilon)`, over the last axis in the
+/// compute dtype, in one launch; the sum of squares is accumulated as a
+/// one-pass `Auto` reduction of the row accumulates it.
 fn l2_normalize(
     input: &RocmTensor,
     epsilon: f32,
@@ -97,33 +100,140 @@ fn l2_normalize(
     let input = &*input.logical(context)?;
     oi_kit_inference_nn::operation_geometry::NormalizationGeometry::new(input.shape(), epsilon)?;
     require_float(input, "L2 normalization")?;
-    let dtype = input.dtype();
-    let stream = context.stream();
-    let fail = native(context, "l2_normalize");
-    let wide = input.cast_dtype(compute_dtype(dtype), context)?;
-    let last = wide.rank() - 1;
-    let squares = wide
-        .array()
-        .unary(stream, UnaryOp::Square)
-        .and_then(|squares| squares.reduce(stream, ReduceOp::Sum, &[last], true))
-        .map_err(&fail)?;
-    let norm = if floor {
-        squares
-            .unary(stream, UnaryOp::Sqrt)
-            .and_then(|norm| norm.binary_scalar(stream, BinaryOp::Max, Scalar::from(epsilon)))
-    } else {
-        squares
-            .binary_scalar(stream, BinaryOp::Add, Scalar::from(epsilon))
-            .and_then(|sum| sum.unary(stream, UnaryOp::Sqrt))
-    }
-    .map_err(&fail)?;
     wrap(
-        wide.array()
-            .binary(stream, BinaryOp::Div, &norm)
-            .and_then(|normalized| normalized.cast(stream, dtype)),
+        input.array().l2_normalize(context.stream(), epsilon, floor),
         context,
         "l2_normalize",
     )
+}
+
+/// [`RocmNeuralBackend::causal_depthwise_convolution`] in one launch, or
+/// `None` outside that kernel's class.
+fn causal_conv_step(
+    convolution: &oi_kit_inference_nn::CausalDepthwiseConvolution<RocmNeuralBackend>,
+    input: &RocmTensor,
+    history: Option<&RocmTensor>,
+    context: &RocmContext,
+) -> Result<Option<oi_kit_inference_nn::CausalDepthwiseConvolutionOutput<RocmTensor>>, Error> {
+    let channels = convolution.channels();
+    let dtype = input.dtype();
+    let parameters = [
+        Some(convolution.weight.as_ref()),
+        convolution.bias.as_ref().map(|b| b.as_ref()),
+    ];
+    if convolution.arithmetic() != oi_kit_inference_nn::ConvolutionArithmetic::Native
+        || convolution.history_len() == 0
+        || !saferocm::array::CAUSAL_CONV_DTYPES.contains(&dtype)
+        || input.rank() != 3
+        || input.shape()[2] != channels
+        || input.is_packed()
+        || history.is_some_and(|history| history.dtype() != dtype || history.is_packed())
+        || parameters
+            .iter()
+            .flatten()
+            .any(|parameter| parameter.dtype() != dtype || parameter.is_packed())
+    {
+        return Ok(None);
+    }
+    let input = input.logical(context)?;
+    let history = history
+        .map(|history| history.logical(context))
+        .transpose()?;
+    let weight = convolution.weight.as_ref().logical(context)?;
+    let bias = convolution
+        .bias
+        .as_ref()
+        .map(|bias| bias.as_ref().logical(context))
+        .transpose()?;
+    let taps = weight
+        .array()
+        .squeeze(1)
+        .map_err(native(context, "causal_conv_step"))?;
+    let (output, history) = saferocm::Array::causal_conv_step(
+        context.stream(),
+        &saferocm::array::CausalConvStep {
+            input: input.array(),
+            history: history.as_deref().map(RocmTensor::array),
+            weight: &taps,
+            bias: bias.as_deref().map(RocmTensor::array),
+            dilation: convolution.dilation() as usize,
+            silu: convolution.activation() == oi_kit_inference_nn::ConvolutionActivation::Silu,
+        },
+    )
+    .map_err(native(context, "causal_conv_step"))?;
+    Ok(Some(
+        oi_kit_inference_nn::CausalDepthwiseConvolutionOutput {
+            output: RocmTensor::from_array(output)?,
+            history: Some(RocmTensor::from_array(history)?),
+        },
+    ))
+}
+
+/// The output-gated grouped RMS normalization in one launch, where it
+/// equals the composition of `output_gated_group_rms_norm`: an F32, F16 or
+/// BF16 input whose normalization is not rounded to a narrower dtype
+/// before the gain (Float32 arithmetic, or an F32 input), and a weight and
+/// gate of one of those dtypes. `None` otherwise.
+#[allow(clippy::too_many_arguments)]
+fn fused_output_gated_norm(
+    input: &RocmTensor,
+    gate: &RocmTensor,
+    weight: &RocmTensor,
+    groups: i32,
+    epsilon: f32,
+    activation: oi_kit_inference_nn::OutputGateActivation,
+    arithmetic: oi_kit_inference_nn::OutputGatedNormArithmetic,
+    context: &RocmContext,
+) -> Result<Option<RocmTensor>, Error> {
+    let narrow = |dtype: DType| matches!(dtype, DType::F32 | DType::F16 | DType::BF16);
+    let rounded =
+        arithmetic == oi_kit_inference_nn::OutputGatedNormArithmetic::RoundedNormalization;
+    if !narrow(input.dtype())
+        || (rounded && input.dtype() != DType::F32)
+        || !narrow(weight.dtype())
+        || !narrow(gate.dtype())
+        || input.is_packed()
+        || weight.is_packed()
+        || gate.is_packed()
+    {
+        return Ok(None);
+    }
+    let stream = context.stream();
+    let fail = native(context, "output_gated_group_rms_norm");
+    // Widening to F32 is exact, so a weight and gate of different dtypes
+    // meet in F32, as the composition computes them.
+    let common = if weight.dtype() == gate.dtype() {
+        weight.dtype()
+    } else {
+        DType::F32
+    };
+    let weight = weight.cast_dtype(common, context)?;
+    let gate = gate.cast_dtype(common, context)?;
+    let gate = if gate.array().is_contiguous() {
+        gate.array().clone()
+    } else {
+        gate.array().contiguous(stream).map_err(&fail)?
+    };
+    let activation = match activation {
+        oi_kit_inference_nn::OutputGateActivation::Silu => saferocm::array::NormGate::Silu,
+        oi_kit_inference_nn::OutputGateActivation::Sigmoid => saferocm::array::NormGate::Sigmoid,
+    };
+    wrap(
+        input.array().rms_norm_gated(
+            stream,
+            weight.array(),
+            &gate,
+            activation,
+            &saferocm::array::RmsNormParams {
+                epsilon,
+                groups: groups as usize,
+                order: ReduceOrder::Auto,
+            },
+        ),
+        context,
+        "output_gated_group_rms_norm",
+    )
+    .map(Some)
 }
 
 fn grouped_geometry(
@@ -161,6 +271,16 @@ fn gated_product(
     if gate.dtype() != up.dtype() {
         return promoted_gated_product(gate, up, policy, context);
     }
+    wrap(
+        gate.array()
+            .gated_product(context.stream(), up.array(), &gated_params(policy)?),
+        context,
+        "gated_product",
+    )
+}
+
+/// The kernel parameters of a validated policy without softcaps.
+fn gated_params(policy: GatedProductPolicy) -> Result<GatedParams, Error> {
     let activation = match policy.activation() {
         GatedProductActivation::Silu
             if policy.sigmoid_multiplier() == 1. && !policy.multiply_before_sigmoid() =>
@@ -179,20 +299,12 @@ fn gated_product(
             ))
         }
     };
-    wrap(
-        gate.array().gated_product(
-            context.stream(),
-            up.array(),
-            &GatedParams {
-                activation,
-                gate_upper_bound: policy.gate_upper_bound(),
-                up_absolute_bound: policy.up_absolute_bound(),
-                up_offset: policy.up_offset(),
-            },
-        ),
-        context,
-        "gated_product",
-    )
+    Ok(GatedParams {
+        activation,
+        gate_upper_bound: policy.gate_upper_bound(),
+        up_absolute_bound: policy.up_absolute_bound(),
+        up_offset: policy.up_offset(),
+    })
 }
 
 /// The gated product of a gate and `up` of different float dtypes: each
@@ -300,24 +412,8 @@ impl NeuralBackend for RocmNeuralBackend {
         }
         let input = input.logical(context)?;
         require_float(&input, "softplus")?;
-        let dtype = input.dtype();
-        let stream = context.stream();
-        let wide = input.cast_dtype(compute_dtype(dtype), context)?;
-        let wide = wide.array();
-        // Above 20 the correction is below F32 resolution and `exp`
-        // overflows sooner, so the input passes through.
         wrap(
-            wide.binary_scalar(stream, BinaryOp::Mul, Scalar::from(beta))
-                .and_then(|scaled| {
-                    let large =
-                        scaled.binary_scalar(stream, BinaryOp::Gt, Scalar::from(20.0f32))?;
-                    let smooth = scaled
-                        .unary(stream, UnaryOp::Exp)?
-                        .unary(stream, UnaryOp::Log1p)?
-                        .binary_scalar(stream, BinaryOp::Div, Scalar::from(beta))?;
-                    large.where_select(stream, wide, &smooth)
-                })
-                .and_then(|value| value.cast(stream, dtype)),
+            input.array().softplus(context.stream(), beta),
             context,
             "softplus",
         )
@@ -381,6 +477,11 @@ impl NeuralBackend for RocmNeuralBackend {
     ) -> Result<RocmTensor, Error> {
         grouped_geometry(input, gate, weight, groups, epsilon)?;
         require_float(input, "output-gated grouped RMS normalization")?;
+        if let Some(fused) = fused_output_gated_norm(
+            input, gate, weight, groups, epsilon, activation, arithmetic, context,
+        )? {
+            return Ok(fused);
+        }
         let dtype = input.dtype();
         let wide = input.cast_dtype(DType::F32, context)?;
         let normalized = rms(
@@ -415,6 +516,41 @@ impl NeuralBackend for RocmNeuralBackend {
             oi_kit_inference_nn::OutputGateActivation::Sigmoid => Self::sigmoid(gate, context)?,
         };
         scaled.multiply(&gate, context)?.cast_dtype(dtype, context)
+    }
+
+    fn gated_delta_scan(
+        input: oi_kit_inference_nn::GatedDeltaScanInput<'_, RocmTensor>,
+        context: &RocmContext,
+    ) -> Result<oi_kit_inference_nn::GatedDeltaScanOutput<RocmTensor>, Error> {
+        crate::recurrent::gated_delta_scan(input, context)
+    }
+
+    /// One launch of `saferocm`'s causal convolution step for native
+    /// arithmetic over operands of one F32, F16 or BF16 dtype, with the
+    /// values of the composition for finite values (NaN results stay NaN);
+    /// the composition otherwise.
+    fn causal_depthwise_convolution(
+        convolution: &oi_kit_inference_nn::CausalDepthwiseConvolution<Self>,
+        input: &RocmTensor,
+        history: Option<&RocmTensor>,
+        context: &RocmContext,
+    ) -> Result<oi_kit_inference_nn::CausalDepthwiseConvolutionOutput<RocmTensor>, Error> {
+        if let Some(output) = causal_conv_step(convolution, input, history, context)? {
+            return Ok(output);
+        }
+        convolution.forward(input, history, context)
+    }
+
+    /// One launch (see [`crate::recurrent::projected_gated_delta_scan`]);
+    /// outside that kernel's class, the composition.
+    fn projected_gated_delta_scan(
+        input: oi_kit_inference_nn::ProjectedGatedDeltaScanInput<'_, RocmTensor>,
+        context: &RocmContext,
+    ) -> Result<oi_kit_inference_nn::GatedDeltaScanOutput<RocmTensor>, Error> {
+        match crate::recurrent::projected_gated_delta_scan(&input, context)? {
+            Some(output) => Ok(output),
+            None => oi_kit_inference_nn::compose_projected_gated_delta_scan::<Self>(input, context),
+        }
     }
 
     fn gelu_approximate(input: RocmTensor, context: &RocmContext) -> Result<RocmTensor, Error> {
@@ -453,6 +589,110 @@ impl NeuralBackend for RocmNeuralBackend {
         context: &RocmContext,
     ) -> Result<RocmTensor, Error> {
         gated_product(&gate, &up, policy, context)
+    }
+
+    /// One launch for one input row of dense projections in the input's
+    /// dtype, or one per block format of packed projections (see
+    /// [`projected_rows`]); dense and packed projections of one input are
+    /// grouped separately. Projections outside those classes run
+    /// separately.
+    fn project_shared_input(
+        projections: &mut [&mut RocmLinear],
+        input: &RocmTensor,
+        context: &RocmContext,
+    ) -> Result<Vec<RocmTensor>, Error> {
+        if projections.len() <= MAX_ROW_PROJECTIONS {
+            let shared: Vec<&RocmLinear> = projections.iter().map(|p| &**p).collect();
+            if let Some(outputs) = projected_rows(&shared, input, RowEpilogue::Plain, context)? {
+                return Ok(outputs);
+            }
+        }
+        let mut outputs: Vec<Option<RocmTensor>> = vec![None; projections.len()];
+        let packed = |index: &usize| projections[*index].weight.as_ref().is_packed();
+        let (packed, dense): (Vec<usize>, Vec<usize>) = (0..projections.len()).partition(packed);
+        for members in [packed, dense] {
+            if members.len() < 2 || members.len() > MAX_ROW_PROJECTIONS {
+                continue;
+            }
+            let shared: Vec<&RocmLinear> = members.iter().map(|&i| &*projections[i]).collect();
+            if let Some(results) = projected_rows(&shared, input, RowEpilogue::Plain, context)? {
+                for (&index, result) in members.iter().zip(results) {
+                    outputs[index] = Some(result);
+                }
+            }
+        }
+        projections
+            .iter_mut()
+            .zip(outputs)
+            .map(|(projection, output)| match output {
+                Some(output) => Ok(output),
+                None => projection.forward(input, context),
+            })
+            .collect()
+    }
+
+    /// The addition runs in the projection's store when the projection is
+    /// in [`projected_rows`]'s class and the residual has its dtype and
+    /// shape: the rounded projection plus the residual, rounded once, as
+    /// the separate addition computes it.
+    fn project_residual(
+        projection: &mut RocmLinear,
+        input: &RocmTensor,
+        residual: &RocmTensor,
+        context: &RocmContext,
+    ) -> Result<RocmTensor, Error> {
+        let fusable = residual.dtype() == input.dtype()
+            && residual.shape().last() == Some(&projection.output_width())
+            && residual.shape()[..residual.rank().saturating_sub(1)]
+                == input.shape()[..input.rank().saturating_sub(1)];
+        if fusable {
+            if let Some(mut outputs) = projected_rows(
+                &[&*projection],
+                input,
+                RowEpilogue::Residual(residual.array()),
+                context,
+            )? {
+                return Ok(outputs.remove(0));
+            }
+        }
+        residual.add(&projection.forward(input, context)?, context)
+    }
+
+    /// The gate and up projections and the gated product in one launch
+    /// when both projections are in [`projected_rows`]'s class and the
+    /// policy has no softcaps; each projection is rounded before the
+    /// gated product, as in the separate operations.
+    fn project_gated_product(
+        gate: &mut RocmLinear,
+        up: &mut RocmLinear,
+        input: &RocmTensor,
+        policy: GatedProductPolicy,
+        context: &RocmContext,
+    ) -> Result<RocmTensor, Error> {
+        policy.validate()?;
+        if policy.softcaps().is_none() && gate.output_width() == up.output_width() {
+            let params = gated_params(policy)?;
+            if let Some(mut outputs) =
+                projected_rows(&[&*gate, &*up], input, RowEpilogue::Gated(params), context)?
+            {
+                return Ok(outputs.remove(0));
+            }
+        }
+        let gate = gate.forward(input, context)?;
+        let up = up.forward(input, context)?;
+        gated_product(&gate, &up, policy, context)
+    }
+
+    /// The same fused launch as [`Self::project_gated_product`], whose
+    /// fallback is this method's default composition.
+    fn project_split_gated_product(
+        gate: &mut RocmLinear,
+        up: &mut RocmLinear,
+        input: &RocmTensor,
+        policy: GatedProductPolicy,
+        context: &RocmContext,
+    ) -> Result<RocmTensor, Error> {
+        Self::project_gated_product(gate, up, input, policy, context)
     }
 
     fn attention(

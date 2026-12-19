@@ -157,7 +157,8 @@ cached memory to HIP.
 `AllocatorPolicy::for_device_memory(total, free)`, from its total memory and
 the memory free when the process first opens it: with `basis` the smaller
 of the two, at most `basis / 4` bytes stay in the cache (an allocation
-released beyond that is freed), and at most `basis / 32` bytes (at least
+released beyond that first frees the least recently cached allocations of
+any size class; one larger than the limit is freed itself), and at most `basis / 32` bytes (at least
 2 MiB) of dropped buffers may wait for their last use ("retiring") before
 an allocation that the cache cannot serve waits on the host for the oldest
 of them, until the retiring bytes are within the limit again. That wait is
@@ -398,9 +399,10 @@ view of a larger buffer.
   array, then gathers source rows into them; a count that differs from
   the source rows sets `MASK_COUNT`. Gathers and scatters read and write
   no operand that overlaps the destination. `concatenate` copies each
-  non-empty input into its range of the output with `copy_into`, one
-  launch per input, reusing the elementwise collapse and every input's own
-  layout; `stack` concatenates inputs with an inserted axis. `pad` writes
+  non-empty input into its range of the output: up to four inputs whose
+  ranges occupy disjoint byte spans in one `copy_pairs` launch, otherwise
+  with `copy_into`, one launch per input, reusing the elementwise collapse
+  and every input's own layout; `stack` concatenates inputs with an inserted axis. `pad` writes
   each output element once, either the constant or the source element
   (clamped for `Edge`). `take_pages` gathers whole pages of a
   `[pages, page_size, ..]` pool through `take` on axis 0 and returns the
@@ -427,8 +429,11 @@ input dtype; `InputProducts` also rounds each product to it before the
 sum. Recurrent angles combine the two products with one fused
 multiply-add, as the host recurrence does. Leading axes that do not merge
 into two strided dimensions are copied to a contiguous array first.
-`RotaryKernel` has one instantiation per dtype, angle source and rounding
-mode: 24 in total.
+`rotary_pair(other, angles, params)` rotates two arrays of one dtype
+(each with its own shape and strides) with the same angles and
+parameters in one launch; each output is bit-identical to its own
+`rotary`. `RotaryKernel` has one instantiation per dtype, angle source,
+rounding mode and single or paired input: 48 in total.
 
 ### Normalization
 
@@ -447,9 +452,9 @@ has at most 16 elements per lane, otherwise by all threads of the block
 over the block's rows.
 `ReduceOrder::Lanes(l)` uses `l` lanes; `Auto` uses the lanes of an
 unsegmented `Auto` reduction of that row length (`ceil(n / 4)` rounded up
-to a power of two, at most 256), on every device. So the mean of
-squares, mean and variance equal those of `reduce_ordered` (`MeanSquare`)
-and `moments_into` in the same order, except for rows of more than 4,096
+to a power of two, at most 256). So the mean of squares, mean and
+variance equal those of `reduce_ordered` (`MeanSquare`) and
+`moments_into` in the same order, except for rows of more than 4,096
 elements, which an `Auto` reduction cuts into segments. `rms_norm` forms `v = x * (1 / sqrt(mean + epsilon))` and
 `RmsNormScale` gives the output: `Unit` rounds `v` once; `Rounded` rounds
 `v`, multiplies by the weight converted to the input dtype and rounds
@@ -467,6 +472,21 @@ separate operations bit for bit wherever the reductions agree, for finite
 values (NaN results stay NaN): every
 conversion to F16 rounds the `float` result (an empty assembly statement
 keeps the compiler from converting an unrounded product directly).
+`l2_normalize(epsilon, floor)` reuses the kernel with the sum of squares
+(accumulated in the same lanes) and writes `x / sqrt(sum + epsilon)`, or
+with `floor` `x / max(sqrt(sum), epsilon)` (NaN propagating as the
+elementwise maximum does). `rms_norm_gated(weight, gate, activation,
+params)` forms `rms_norm`'s `v`, then `(v * w) * a(g)` in the compute
+type with `a` the gate's SiLU (`g / (1 + exp(-g))`) or sigmoid (`1 / (1 +
+exp(-g))`) and rounds once; the gate has the input's shape, is
+contiguous and has the weight's dtype. Both equal the separate
+operations (square, sum, root, maximum or addition, division; unit RMS
+normalization, products and the activation) bit for bit wherever the
+reductions agree, for finite values; NaN results stay NaN.
+`RmsNormKernel` has one instantiation per input dtype, weight dtype and
+scale mode (30), `LayerNormKernel` per input dtype, affine dtype, form
+and rounding (52), `L2NormKernel` per dtype and form (8),
+`GatedRmsNormKernel` per input dtype, weight dtype and activation (26).
 
 `rms_norm_cascaded(weight, epsilon)` is RMS normalization whose sum of
 squares follows a fixed cascade of four chains of eight lanes with
@@ -480,9 +500,12 @@ once, or with a weight `v` rounded, multiplied by the weight converted to
 the input dtype and rounded again. `CascadedRmsKernel` has one
 instantiation per input dtype, weight dtype and scaling (17).
 
-`RmsNormKernel` has one instantiation per input dtype, weight dtype and
-scale mode (30), `LayerNormKernel` per input dtype, affine dtype, form
-and rounding (52).
+`softplus(beta)` computes, elementwise in one launch, `x` where `x *
+beta > 20` and `log1p(exp(x * beta)) / beta` otherwise, each operation
+rounded in the compute type with the unary kernels' `exp` and `log1p`,
+and rounds once to the dtype (F32, F16, BF16, F64); a non-contiguous
+input is copied first. `SoftplusKernel` has one instantiation per dtype
+(4).
 
 ### Gated product
 
@@ -534,7 +557,7 @@ axis is accepted only with sinks (the output is then `-0.0`).
   from the reduction kernel's online max/sum.
 - *Order.* The summation tree of a query row depends only on the number
   of keys, the key and value widths and the input dtype, never on the
-  device (wavefront size, multiprocessor count) or on the number of rows.
+  device (wavefront size, multiprocessor count) or on the launch form.
   Keys are cut into chunks of 128 keys (for more than 4,096 keys, `128 *
   ceil(keys / 4096)` keys, at most 512); the last chunk also holds the
   sink. A score's `L` lanes (one per 16-byte chunk of a key row, rounded
@@ -547,18 +570,30 @@ axis is accepted only with sinks (the output is then `-0.0`).
   value row rounded up to a power of two, at most 256), ascending from
   `-0`, merged pairwise. Chunk normalizers and chunk value products are
   then added in ascending chunk order.
-- *Launches.* Blocks have 256 threads on every device. A row of one chunk
-  runs in one launch, one block per query row (at most 32 blocks per
-  multiprocessor, looping over further rows), with its scores in shared
-  memory. A row of more chunks runs in four launches over (row, chunk)
-  blocks: scores and chunk maxima, chunk normalizers under the row
-  maximum, probabilities and chunk value products, and the sum of the
-  chunk products; its scores live in an F32 scratch array of `rows *
-  keys` elements, with chunk statistics and products, allocated on the
-  stream. The device decides only the number of blocks.
+- *Forms.* `decode_attention_in` takes an `AttentionForm` (or selects one)
+  and reports the form that ran; every form gives the same bits. `Rows`:
+  one launch, one block of 256 threads per query row (at most 32 blocks
+  per multiprocessor, looping over further rows), scores in shared memory
+  up to 4,096 keys where they fit. `Split`: three launches that read each key/value head
+  once for all of its query heads (up to eight per block): scores and tile
+  maxima per (key/value head, tile of keys), each row's maximum and
+  normalizer, then probabilities and chunk value products per (key/value
+  head, chunk); the last block of a key/value head (an atomic counter)
+  adds the chunk products. `select_form` runs `Rows` while a row's keys
+  and values take at most `ROWS_FORM_BYTES` (256 KiB), otherwise `Split`;
+  this crossover only decides speed. The split form keeps the queries of
+  a pass and a tile of scores in shared memory, so for wide heads it can
+  need more than the device's queried limit per block; the selection then
+  runs `Rows` (which takes any width), and a forced `Split` fails with
+  `LaunchLimit`. This is a feasibility choice and changes no bits. Scratch (`rows * keys` scores, chunk
+  statistics, `rows * chunks * value_width` chunk products, counters) is
+  allocated on the stream when a form needs it. Keys and values are read
+  16 bytes at a time when both have unit feature strides, 16-byte aligned
+  rows and widths of whole 16-byte chunks, otherwise element by element in
+  the same order.
 - `AttentionKernel` has one instantiation per input dtype, work dtype (the
-  input dtype, and F32 for F16 and BF16) and phase (the one-launch form
-  and the four launches): 25.
+  input dtype, and F32 for F16 and BF16), phase (rows form, three split
+  launches) and load width: 40.
 
 ### Prompt attention
 
@@ -592,6 +627,56 @@ value_width]` array of the input dtype.
 - `PromptAttentionKernel` has one instantiation per input dtype, work
   dtype, load width (16-byte or element) and value staging: 20.
 
+### Gated-delta scan
+
+`Array::gated_delta_scan(stream, &GatedDeltaScan { query, key, value,
+log_decay, beta, state })` runs the gated-delta recurrence of the Qwen3.5
+family's linear-attention layers over a sequence in one launch: query and
+key `[batch, sequence, heads, key_dim]`, value `[batch, sequence, heads,
+value_dim]`, beta `[batch, sequence, heads]`, log-decay `[batch, sequence,
+heads]` or one per key (`[batch, sequence, heads, key_dim]`), each F32,
+F16 or BF16 and read through any strides (broadcast heads included), and
+an optional F32 state `[batch, heads, key_dim, value_dim]` (zeros when
+absent). It returns a new F32 state and a new contiguous `[batch,
+sequence, heads, value_dim]` output of the query's dtype; the input state
+is never modified. The state is stored key-minor (`[batch, heads,
+value_dim, key_dim]` in memory) and returned as the `[batch, heads,
+key_dim, value_dim]` view of it, so a wavefront reads and writes its
+column's entries in whole lines when the next call continues from it. Decode is a sequence of one position; zero
+positions copy the state.
+
+- *Numeric rule.* Per batch row, head and value column `j`, with `s[i] =
+  S[i][j]`, each position in order: `g = exp(x)`; `s[i] = s[i] * g`; `m =
+  dot(s, k)`; `d = (v - m) * beta`; `s[i] = s[i] + k[i] * d`; `o =
+  dot(s, q)`, rounded once to the output dtype. Each step is one
+  single-precision operation rounded to nearest even on inputs widened
+  exactly; nothing is fused into a multiply-add and subnormals are kept.
+  `exp` is the crate's own form built from such operations (Cody-Waite
+  reduction with `n = rint(x * log2 e)`, a degree-6 polynomial, an exact
+  two-step scaling by `2^n`; the module documentation lists every
+  constant and step), within 2.5 units of `2^-24` relative of the exact
+  value, so the rule is reproducible bit for bit on the host. Non-finite
+  values propagate through the operations as IEEE arithmetic says (`x =
+  -inf` gives `g = 0`, `+inf` gives `g = +inf`).
+- *Order.* `L` is the wavefront size the device reports. A column belongs
+  to one wavefront: lane `l` holds the state entries `i = l, l + L, ...`
+  in registers for the whole sequence, folds them in ascending order from
+  `+0` for both dot products, and the lanes merge by `acc + shuffle_xor(acc,
+  off)` for `off = L/2, ..., 1`, which leaves the same value in every lane.
+  The result depends only on `L` and the shapes, so decode step by step,
+  chunked prefill and one call over the sequence agree bit for bit.
+- *Launch.* A wavefront scans 4, 2 or 1 consecutive columns of one head
+  side by side (`GatedDeltaKernel::with_columns_for`: the most that
+  divide `value_dim` with at most 16 state entries per lane across them),
+  sharing the head's query, key, decay and beta; blocks of up to four
+  wavefronts (bounded by the device's threads-per-block limit); both
+  choices affect only scheduling. No shared memory; the next position's
+  inputs are loaded while the current one is computed. A lane holds up to `GATED_DELTA_MAX_HELD` (32) state entries,
+  rounded up to a power of two, so `key_dim` may be at most 32 times the
+  wavefront size. `GatedDeltaKernel` has one instantiation per wavefront
+  size (32, 64), entries per lane (1 to 32), decay form and admitted
+  column count: 52, part of `kernels::shipped_sources`.
+
 ### Packed quantisation blocks
 
 `Gemm::packed_linear` multiplies F32 activations by a matrix stored as
@@ -613,7 +698,49 @@ of at most `DEQUANTIZED_TILE_BYTES` into a transient F32 workspace and
 run the dense GEMM on each, in the dense product's order. The boundary
 is a function of the row count alone, and the two sides sum in different
 orders: a row's bits are the same for any count of 1 to 8 rows, but not
-between a launch of 8 rows and one of 9.
+between a launch of 8 rows and one of 9. `Gemm::packed_linear_rows` runs one F32
+input row through up to three matrices of one format in one launch,
+each with the direct kernel's fold, with the residual and gated
+epilogues of `linear_rows`; values are bit-identical to `packed_linear`
+followed by the separate operation for finite values; NaN results stay
+NaN.
+
+### Block-FP8 activations and matrices
+
+`round_block_fp8_rows(block, status)` realizes the block-FP8 activation
+arithmetic of `oi_kit_inference_nn::block_fp8::round_activation_rows` bit
+for bit: each row of an F32, F16 or BF16 input is cut into blocks of
+`block` columns (the last possibly shorter); per block `scale =
+max(1e-4, max |x|) / 448`, and each value becomes `decode(encode(x /
+scale)) * scale` with the saturating, ties-to-even E4M3 encoder, each
+division correctly rounded and nothing fused. The result is a new F32
+array of the input's shape, in one launch. A block holding a value that is
+not finite gives NaN outputs and sets `IndexStatus::NON_FINITE` in the
+status word; nothing waits. `BlockFp8Kernel::RoundRows` has one
+instantiation per input dtype (3).
+
+A `BlockFp8Matrix` describes E4M3 bytes `[rows, columns]` (U8) with one
+inverse scale (F32, F16 or BF16) per block of 128 rows by 128 columns,
+rows forming equal partitions with their own scale rows; the value of a
+byte is `decode(byte) * scale`, one rounded multiplication (exact for BF16
+and F16 scales), and codes `0x7F` and `0xFF` are NaN.
+
+`block_fp8_linear(matrix, bias, output)` multiplies F32 activations (the
+rounded ones above) by such a matrix without decoding it into memory. Its
+order is that of the F32 problem on the decoded matrix under
+`GemmPolicy::MatrixVectorOrder`: the matrix-vector kernel for one input
+row and the row-tiled kernel for more, both instantiated with a weight
+loader that reads a chunk's four codes as one 4-byte word and forms each
+value as `decode(byte) * scale` before its fused multiply-add. The chunks,
+lanes, fold, merge and epilogue are those of the F32 kernels, the F32 bias
+is added in F32, and the sum is rounded once to `output` (F32, F16 or
+BF16). The result therefore equals the F32 `MatrixVectorOrder` product
+with the matrix of values `decode(byte) * scale`, followed by a cast, bit
+for bit, and a row's bits do not depend on the other rows of the call.
+With 32 lanes per output, the lanes of a row read one 128-column scale
+block per step. `BlockFp8Kernel::Product` has one
+instantiation per form (one row or several), scale dtype, output dtype and
+load width: 36.
 
 ### Matrix products and convolutions
 
@@ -706,6 +833,33 @@ blocks per multiprocessor and a grid-stride loop with 64-bit indices.
 Launches go through `Function::launch`, so every buffer use is recorded
 on the stream's timeline.
 
+Summation orders of the crate's kernels (decode attention,
+`ReduceOrder::Auto` and `Lanes` reductions, normalization, the direct
+packed product, the matrix-vector kernel and the tiled GEMM kernel) are
+fixed by shapes, dtypes, formats and the documented constants above,
+not by the device: its multiprocessor count and wavefront size decide
+only how many blocks and launches run a fixed order (attention form,
+parallel or one-pass segments, grids) and never the order itself. On a
+device with wave-64 wavefronts decode attention runs blocks of 256
+threads (four wavefronts), while reductions, normalization, packed and
+matrix-vector launches run blocks of eight of the device's wavefronts
+(512 threads); every lane group is at most 32 threads wide or merges
+through shared memory in the same pairs, so the lane counts and the bits
+are those of a wave-32 device. A device with more or fewer
+multiprocessors runs the same chunks, segments, units and lanes with
+another grid. Choices that only affect speed (the attention form's
+`ROWS_FORM_BYTES`, the one-pass segment threshold of four groups per
+multiprocessor, batch and unroll factors) may be retuned per device
+without changing any result; `DIRECT_ROWS` is not one of them, since it
+is the boundary of two row classes. Not covered: products that run in
+hipBLASLt (its order is opaque and changes with the device architecture,
+the library version and the problem shape, including the number of
+rows; see the GEMM numerics), the row classes (one-row products against
+products of more rows, one-query attention against the composed
+attention, packed inputs of up to `DIRECT_ROWS` rows against more: the
+same row sums differently on the two sides of a boundary), and `exp`,
+`tanh`, `log` and `erf`, which come from the SDK's device math library.
+
 `ElementwiseKernel::catalogue` lists every instantiation and
 `ElementwiseKernel::source` gives its source, so `KernelCompiler::compile`
 can build all of them for any target without a device. The indexing
@@ -794,8 +948,11 @@ parallelizes across processes sharing the disk cache.
   segments), each reduced as `Lanes(256)` from its first element, and the
   segment results reduce as `Lanes(m)` in segment order, `m =
   ceil(segments / 4)` rounded up to a power of two, at most 256. The
-  device decides only the blocks. `ReduceOrder` is non-exhaustive so that
-  further documented orders can be added.
+  device decides only whether a row's segments run in parallel blocks
+  (two launches, when the rows alone give fewer than four groups per
+  multiprocessor) or one after another in one group (one launch, the
+  same order). `ReduceOrder` is non-exhaustive so that further documented
+  orders can be added.
 - **Kernel.** One template (`ReduceKernel`) separates kept axes, whose
   index is decomposed once per row over up to eight dimensions, from the
   reduced elements, which are addressed through one merged reduced
@@ -805,10 +962,10 @@ parallelizes across processes sharing the disk cache.
   reduces one row and merges its lanes pairwise, in shared memory with
   block barriers across wavefronts and by shuffles within one; the
   pairing is the same either way, so results do not depend on the
-  wavefront size. Segmented rows run in
-  two launches: contiguous segments into partial states, then a merge of
-  each row's partials. Softmax adds a final launch writing the elements
-  from each row's state. Instantiations are keyed by kind, input dtype,
+  wavefront size. Segmented rows run in two launches (segments into
+  partial states, then a merge of each row's partials) or in one launch
+  that does both for a row in one group. Softmax adds a final launch
+  writing the elements from each row's state. Instantiations are keyed by kind, input dtype,
   output dtype and reduced bucket (1 or 8): 256 in total.
 - **Ranking.** Along the last axis, `topk(k, largest, index)` returns the
   `k` first-ranked values and their indices, `sort(descending, index)`
@@ -931,7 +1088,21 @@ or `A`'s row `j`), F32, F16, BF16 or F64, with optional bias, `alpha` and
   is not, neighbouring threads take neighbouring outputs and the lanes
   merge in shared memory. Each lane loads up to eight chunks (two with
   element loads) of each operand before folding them in, so several loads
-  are in flight per lane without relying on occupancy.
+  are in flight per lane without relying on occupancy; the gated row
+  epilogue loads the gate and up chunks of an output together.
+- *Row projections.* `Gemm::linear_rows` runs up to three projections
+  `input @ Wᵀ + bias` of one input row (every dimension but the last of
+  extent 1) in one launch of the grouped matrix-vector kernel: each
+  projection gets its own blocks, lanes and fold, exactly those of its
+  own matrix-vector launch, so every value is bit-identical to
+  `Gemm::linear`. Epilogues: `Residual(r)` stores `r + v` with `v`
+  rounded to the dtype first and the sum rounded once (a separate
+  projection then elementwise addition); `Gated(params)` computes a gate
+  and an up projection of equal geometry, rounds both, and stores their
+  gated product (`gated_product`'s rule). The epilogues give the
+  separate operations' bits for finite values; NaN results stay NaN.
+  Decode layers use it to cut their launches; prefill-sized inputs use
+  `linear`.
 
 **Row-tiled kernel.** Under `MatrixVectorOrder` a product with one row on
 the left runs the matrix-vector kernel and every other product runs the

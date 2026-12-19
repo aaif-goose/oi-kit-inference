@@ -262,6 +262,7 @@ impl<B: NeuralBackend> ReplicatedBlock<B> {
     where
         S: AttentionCache<B::Tensor> + RuntimeStateComponents<B>,
     {
+        let fusion = BlockFusion::unobserved(instrumentation, true);
         let hidden = forward_mixer::<B, S>(
             &mut self.mixer,
             &mut self.input_norm,
@@ -271,11 +272,17 @@ impl<B: NeuralBackend> ReplicatedBlock<B> {
             state,
             context,
             instrumentation,
+            fusion,
         )?;
         let normalized = instrumentation.apply(
             "feed_forward.input",
             self.post_attention_norm.forward(&hidden, context)?,
         )?;
+        if fusion.feed_forward_residual {
+            return self
+                .feed_forward
+                .forward_feed_forward_residual(&normalized, &hidden, context);
+        }
         let feed_forward = self.feed_forward.forward_feed_forward_observed(
             &normalized,
             context,
@@ -347,13 +354,16 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Bl
         P: ParameterProvider<B>,
         P::Error: std::fmt::Display,
     {
+        let mut instrumentation = ComponentInstrumentation::disabled();
+        let fusion = BlockFusion::unobserved(&instrumentation, false);
         self.forward_instrumented_with_feed_forward(
             hidden,
             mask,
             rotary_position,
             state,
             context,
-            &mut ComponentInstrumentation::disabled(),
+            &mut instrumentation,
+            fusion,
             |ff, input, context, _| ff.forward_with_provider(input, context, provider),
         )
     }
@@ -382,6 +392,7 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Bl
             state,
             context,
             &mut ComponentInstrumentation::disabled(),
+            BlockFusion::default(),
             |ff, input, context, _| {
                 ff.forward_observed_with_provider(point, input, context, provider, observer)
             },
@@ -416,6 +427,7 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Bl
             state,
             context,
             &mut instrumentation,
+            BlockFusion::default(),
             |ff, input, context, instrumentation| match ff {
                 FeedForward::Dense(mlp) => {
                     mlp.forward_feed_forward_observed(input, context, instrumentation)
@@ -429,6 +441,7 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Bl
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn forward_instrumented_with_feed_forward<S, F>(
         &mut self,
         hidden: &B::Tensor,
@@ -437,6 +450,7 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Bl
         state: &mut S,
         context: &<B::Tensor as Tensor>::Context,
         instrumentation: &mut ComponentInstrumentation<'_, B::Tensor>,
+        fusion: BlockFusion,
         feed_forward: F,
     ) -> Result<B::Tensor, Error>
     where
@@ -457,6 +471,7 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Bl
             state,
             context,
             instrumentation,
+            fusion,
         )?;
         let normalized = instrumentation.apply(
             "feed_forward.input",
@@ -899,6 +914,34 @@ impl super::HybridPolicy {
     }
 }
 
+/// Which compositions of one block invocation may run fused through the
+/// backend's entry points, decided once per invocation: an entry point may
+/// only replace a composition whose intermediates nothing can observe or
+/// change.
+#[derive(Clone, Copy, Debug, Default)]
+struct BlockFusion {
+    /// The token mixer's output projection and its residual sum.
+    mixer_residual: bool,
+    /// The dense feed-forward block and its residual sum.
+    feed_forward_residual: bool,
+}
+
+impl BlockFusion {
+    /// Fuses the residual sums of an invocation without observer; the
+    /// feed-forward sum only when the block's feed-forward is an ordinary
+    /// dense one.
+    fn unobserved<T: Clone>(
+        instrumentation: &ComponentInstrumentation<'_, T>,
+        dense_feed_forward: bool,
+    ) -> Self {
+        let unobserved = !instrumentation.enabled();
+        Self {
+            mixer_residual: unobserved,
+            feed_forward_residual: unobserved && dense_feed_forward,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn forward_mixer<B: NeuralBackend, S>(
     mixer: &mut TokenMixer<B>,
@@ -909,11 +952,31 @@ fn forward_mixer<B: NeuralBackend, S>(
     state: &mut S,
     context: &<B::Tensor as Tensor>::Context,
     instrumentation: &mut ComponentInstrumentation<'_, B::Tensor>,
+    fusion: BlockFusion,
 ) -> Result<B::Tensor, Error>
 where
     S: AttentionCache<B::Tensor> + RuntimeStateComponents<B>,
 {
     let normalized = norm.forward(hidden, context)?;
+    if fusion.mixer_residual {
+        return match mixer {
+            TokenMixer::Linear(linear) => {
+                linear.forward_residual(&normalized, hidden, state, context)
+            }
+            TokenMixer::Attention(attention) => attention.forward_residual(
+                AttentionInput {
+                    selected_positions: None,
+                    hidden: &normalized,
+                    mask,
+                    cache: Some(state),
+                    allow_sliding_prefill: true,
+                    rotary_position: None,
+                },
+                hidden,
+                context,
+            ),
+        };
+    }
     let (mixed, boundary) = match mixer {
         TokenMixer::Linear(linear) => {
             let normalized = instrumentation.apply("mixer.input", normalized)?;

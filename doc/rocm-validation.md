@@ -316,6 +316,100 @@ cards with both SDKs. SmolLM2-135M BF16 and Q8_0 also produce the greedy
 tokens host-layerwise and disk-streamed with the smallest device budget
 loading admits, on both cards with both SDKs.
 
+## Block-FP8
+
+`Qwen/Qwen3.8-27B-FP8` (E4M3 weights in 128 x 128 blocks with BF16
+inverse scales; BF16 embeddings, head, norms and recurrent-input
+projections) on one card, measured with the code of the commit that adds
+this section, on card 1 with SDK 10.2.0 unless stated. The download
+recorded no Hub revision; every file is pinned by SHA-256 in
+[`qwen38_27b_fp8.sha256`](../validation/qwen38_27b_fp8.sha256).
+
+The release is a conditional-generation checkpoint with a vision tower,
+which ROCm refuses at processor selection (admitting a composite release
+text-only is not supported by the shared selection), and it has an MTP
+layer, which loading turns into embedded drafting unless drafting is
+disabled (`DraftingLoadRequest::Disabled`; ROCm runs no drafting). ROCm
+therefore loaded a text-only view built by the `text-view` command of
+[`block_fp8_reference.py`](../validation/block_fp8_reference.py), which
+admits only file names the checksum manifest pins:
+`text_config` at top level (`qwen3_5_text`, the release's
+`quantization_config`, no MTP layer), the release's layer shards and
+tokenizer files unchanged, and `outside.safetensors` reduced to the three
+language-model tensors with their bytes unchanged. The same view with
+the MTP layer kept loads with drafting disabled and gives the same
+tokens.
+
+Reference: the `run` command of
+[`block_fp8_reference.py`](../validation/block_fp8_reference.py), an FP32
+CPU run of the release itself (Transformers 5.25.1,
+`Qwen3_5ForCausalLM` from the text configuration, eager attention, torch
+2.13.0) with every block-FP8 linear replaced by `x -> F.linear(r(x), W)`
+in FP32: `W` the decoded matrix (`e4m3 * scale`, exact for BF16 scales;
+equal bit for bit to Transformers' own `_dequantize_fp8_weight` on a
+17,408 x 5,120 matrix) and `r` the shared activation rounding written with
+torch's `float8_e4m3fn` cast (equal bit for bit to `round_activation_rows`
+on 327,680 values, 245,760 of them strided F32 bit patterns of magnitude
+below 449). Every language-model tensor of the release is consumed once;
+vision and MTP tensors are not executed. Transformers' own block-FP8
+linear needs a GPU kernel from the Hub and was not run. Two prompts, each
+followed by four cached decode steps teacher-forced on ROCm's greedy
+tokens: the chat-templated "What is the capital of France?" (19 tokens:
+`248045,846,198,3710,369,279,6511,314,9338,30,248046,198,248045,74455,198,248068,271,248069,271`)
+and the first 40 tokens of the chunk-boundary test's passage, without a
+template
+(`760,324,55965,51624,42942,279,14590,30129,1396,11129,1518,41564,13,1216,26824,279,2172,17796,11,49264,279,288,839,321,5947,279,8831,303,264,22962,35935,13,71033,5642,2944,680,506,9117,11,321`).
+
+The limit, declared before measuring, is the repository's BF16 class
+limit (relative L2 0.02, cosine 0.999, top-five overlap 4 per row), since
+the model's activations, attention state and products' outputs are BF16:
+
+| Comparison | Result |
+| --- | --- |
+| Greedy tokens | equal to the reference's for both prompts (`760, 6511, 314, 9338, 369`; `551, 2496, 5312, 836, 12346`) |
+| Argmax | 23 of 23 and 44 of 44 rows equal |
+| Chat prompt within the BF16 limit | 6 of 23; relative L2 up to 0.210 (mean 0.045), cosine down to 0.978, top-five overlap at least 4 |
+| Passage within the BF16 limit | 6 of 44; relative L2 up to 0.048 (mean 0.027), cosine at least 0.9990, top-five overlap at least 4 |
+| Reference without activation rounding against the reference (chat) | relative L2 up to 0.153; 11 of 23 rows beyond |
+| The same Transformers run in BF16 (each block-FP8 product rounded once to BF16) against the reference (chat) | relative L2 up to 0.224; 18 of 23 rows beyond; greedy tokens equal |
+| First 8 layers alone (a checkpoint truncated after layer 8, chat) | 23 of 23 rows within (relative L2 at most 0.0093) |
+| Card 1 with SDK 10.2.0 against card 0 with SDK 7.14.0 | identical score rows |
+| Chunk boundaries (the test above, 40-token prefix) | every schedule pair identical (maximum difference 0) |
+
+The criterion is not met. Per layer, the relative L2 distance of ROCm's
+layer outputs from the reference's over the prompt grows smoothly from
+0.004 after layer 1 to 0.068 (chat) and 0.038 (passage) after layer 63,
+by at most a factor 1.5 from one layer to the next, and stays within
+0.94 to 1.11 times the BF16 Transformers run's own distance from the
+reference at every layer (chat); a defect localized in one layer or
+operator would show as a step. The
+gap is therefore consistent with the sensitivity of this model's class:
+a BF16 run of the reference misses the limit by as much as ROCm does, and
+removing only the activation rounding moves rows nearly as much (a BF16
+activation one unit from the FP32 value can cross an E4M3 rounding
+boundary and move that input by a whole E4M3 step). It is not shown to
+be caused by it, and no comparison here would detect a ROCm error smaller
+than this spread in layers 9 to 64.
+
+On the 8-layer checkpoint, the paths around the projection were run
+once: host-layerwise and disk-streamed weights give the resident score
+rows bit for bit; a capture of a down projection's input
+(`feed_forward.write_input`) equals `round_activation_rows` of its
+unrounded input (`feed_forward.units`) bit for bit, in prefill and decode;
+an intervention scaling that input past BF16's range fails the step with
+`InvalidInput` ("validate ROCm block-FP8 activations"), delivers no token
+and preserves the session (the next generation, with or without a reset,
+gives the uninterrupted tokens).
+
+Three ways to gate such models are open:
+
+- (a) gate a truncated prefix of the model (here the first 8 layers) on
+  the BF16 limit, and the whole model on argmax, top-five overlap and
+  greedy tokens;
+- (b) compare against a reference in the model's own activation dtype
+  and keep the FP32 comparison as information;
+- (c) declare a block-FP8 class limit.
+
 ## Not validated
 
 - Speculative decoding with a draft (an external draft model, embedded
@@ -363,6 +457,9 @@ loading admits, on both cards with both SDKs.
   attention; other masks, the paged cache's attention and products other
   than projections keep the row-count-dependent paths. No F16 checkpoint
   was run.
+- Block-FP8: one released checkpoint (BF16 scales, contiguous rows) and
+  two prompts; F16 and F32 scales, row partitions and biases are covered
+  only by operator comparisons with the host arithmetic.
 - Performance is not part of this acceptance.
 
 ## Reproduce
@@ -381,6 +478,26 @@ after the prompt IDs above (one token for MiniCPM5-1B), and observe
 decode step. Compare the generated IDs and every captured row with the
 limits above; for BF16 checkpoints repeat the Candle run on the widened
 checkpoint and compare both BF16 runs with it.
+
+For the block-FP8 acceptance, build the text-only view and run the
+reference from the repository root (Transformers with `qwen3_5` support,
+CPU, about 60 GB of host memory; the release's shards are checked against
+the manifest first):
+
+```sh
+python -m validation.block_fp8_reference text-view Qwen3.8-27B-FP8 \
+  validation/qwen38_27b_fp8.sha256 Qwen3.8-27B-FP8-text
+python -m validation.block_fp8_reference run Qwen3.8-27B-FP8 \
+  validation/qwen38_27b_fp8.sha256 --prompt PROMPT_IDS --fed DECODED_IDS --out fp8.safetensors
+```
+
+On ROCm, load the view with the planned facade loading, start a
+controlled greedy generation of four tokens after the same prompt IDs
+with a `FullTensor` capture of `model.logits`, pass its first four tokens
+as `--fed`, and compare every row with the limit above. The chunk-boundary
+run takes the view as a BF16 checkpoint
+(`OI_KIT_INFERENCE_ROCM_BF16_CHECKPOINT=Qwen3.8-27B-FP8-text`), since the
+view holds BF16 tensors next to its E4M3 ones.
 
 The chunk-boundary measurement is the ignored test above; each variable
 names one checkpoint of its class (a directory for SafeTensors, the file
