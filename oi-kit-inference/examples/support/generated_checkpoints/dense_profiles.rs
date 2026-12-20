@@ -51,7 +51,8 @@ pub(super) fn gemma4_large_text(moe: bool) -> Value {
 }
 
 pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
-    let glimmer_15 = recipe.starts_with("muse-glimmer-15-text-");
+    let assistant = recipe.strip_prefix("muse-glimmer-15-draft-");
+    let glimmer_15 = recipe.starts_with("muse-glimmer-15-text-") || assistant.is_some();
     let packed = match recipe {
         "muse-glimmer-15-text-int4" => Some(false),
         "muse-glimmer-15-text-nvfp4" => Some(true),
@@ -602,8 +603,23 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
         config["vision_config"]["use_ij_pos_encoding"] = true.into();
         config["vision_config"]["video_compression_ratio"] = 4.into();
         config["text_config"]["max_position_embeddings"] = 1048576.into();
+        if let Some(format) = assistant {
+            let text = &mut config["text_config"];
+            text["num_hidden_layers"] = 52.into();
+            text["layer_types"] = json!((0..52)
+                .map(|i| if i % 4 == 3 {
+                    "full_attention"
+                } else {
+                    "sliding_attention"
+                })
+                .collect::<Vec<_>>());
+            text["layer_rope_theta"] = json!((0..52)
+                .map(|i| if i % 4 == 3 { 0. } else { 500000. })
+                .collect::<Vec<_>>());
+            return packed_glimmer(root, config, format);
+        }
         if let Some(modelopt) = packed {
-            return packed_glimmer(root, config, modelopt);
+            return packed_glimmer(root, config, if modelopt { "nvfp4" } else { "int4" });
         }
     }
     if let Some(bits) = affine {
@@ -1461,28 +1477,82 @@ fn muse_spark_mlx(root: &Path, mut config: Value, profile: &'static str) -> Resu
     })
 }
 
-fn packed_glimmer(root: &Path, mut config: Value, modelopt: bool) -> Result<Fixture> {
+fn packed_glimmer(root: &Path, mut config: Value, format: &str) -> Result<Fixture> {
     use oi_kit_inference_architectures::muse::{safetensors_plan, DecoderConfig};
-    use safetensors::Dtype;
     let text = &mut config["text_config"];
     text["hidden_size"] = 256.into();
     text["head_dim"] = 64.into();
     text["intermediate_size"] = 512.into();
     let args = DecoderConfig::from_hf_value(&config)?;
     let plan = safetensors_plan(&args).map_err(anyhow::Error::msg)?;
+    let weights = glimmer_weights(&mut config, format, &plan, false);
+    let checkpoint = root.join("glimmer-packed");
+    fixtures::write_safetensors(&checkpoint, &config, 2, true, &weights)?;
+    write_muse_media_metadata(&checkpoint, false, true)?;
+    Ok(Fixture {
+        checkpoint: checkpoint.clone(),
+        reference_checkpoint: checkpoint,
+        format: oi_kit_inference_core::ArtifactFormat::SafeTensors,
+        family: "muse_glimmer",
+        encoding: glimmer_encoding(format),
+        vocabulary: 64,
+        shards: 2,
+    })
+}
+
+pub(super) fn glimmer_encoding(format: &str) -> Encoding {
+    match format {
+        "bf16" => Encoding::Bf16,
+        "int4" => Encoding::GlimmerPacked(false),
+        "nvfp4" => Encoding::GlimmerPacked(true),
+        _ => unreachable!(),
+    }
+}
+
+fn glimmer_weights(
+    config: &mut Value,
+    format: &str,
+    plan: &oi_kit_inference_checkpoint::schema::SafetensorsCheckpointPlan,
+    draft: bool,
+) -> Vec<fixtures::SafeTensor> {
+    use safetensors::Dtype;
+    let modelopt = format == "nvfp4";
     let mut weights = Vec::new();
     let mut layers = json!({});
+    let depth = config["text_config"]["num_hidden_layers"]
+        .as_u64()
+        .unwrap_or_default();
+    let full_depth = depth == 52;
     for (i, t) in plan.common_tensors.iter().enumerate() {
         let base = t.key.strip_suffix(".weight").unwrap_or("");
         let vision = base.starts_with("model.vision_tower.layers.");
         let text = base.starts_with("model.language_model.") || base == "lm_head";
-        if t.shape.len() != 2 || !(vision || text) {
+        let draft_matrix = base == "fc" || base.starts_with("layers.") && base.ends_with("_proj");
+        if format == "bf16" || t.shape.len() != 2 || !(vision || text || draft_matrix) {
+            // Bound the sum of residual branch gains by the unit RMS of the
+            // input even for correlated branches. HF stores gains relative to one.
+            let post_norm =
+                full_depth && text && base.contains(".post_") && base.ends_with("layernorm");
+            // The narrow adapter has three consecutive matrices before the
+            // media RMS norm. Initialize by fan-in so its signal exceeds eps.
+            let adapter = full_depth
+                && (base.starts_with("model.vision_adapter.") || base == "model.vision_projection");
+            let initialize = |value: f32| {
+                if post_norm {
+                    value / (2. * depth as f32) - 1.
+                } else if adapter {
+                    // iter_dense_values spans [-1/64, 1/64] at width 256.
+                    value * 64. * (3. / t.shape[1] as f32).sqrt()
+                } else {
+                    value
+                }
+            };
             weights.push(fixtures::SafeTensor {
                 name: t.key.clone(),
                 shape: t.shape.clone(),
                 dtype: Dtype::BF16,
                 bytes: fixtures::iter_dense_values(&t.key, &t.shape, 256, i)
-                    .flat_map(|x| half::bf16::from_f32(x).to_le_bytes())
+                    .flat_map(|x| half::bf16::from_f32(initialize(x)).to_le_bytes())
                     .collect(),
             });
             continue;
@@ -1497,9 +1567,15 @@ fn packed_glimmer(root: &Path, mut config: Value, modelopt: bool) -> Result<Fixt
                 bytes: pattern.iter().copied().cycle().take(size).collect(),
             });
         };
-        let codes = (0..251)
-            .map(|j| ((i + j * 113 + j * j * 37) % 256) as u8)
-            .collect::<Vec<_>>();
+        let codes = if full_depth || draft {
+            (0..r * k)
+                .map(|j| fixtures::fixture_pattern(j, i) as u8)
+                .collect::<Vec<_>>()
+        } else {
+            (0..251)
+                .map(|j| ((i + j * 113 + j * j * 37) % 256) as u8)
+                .collect()
+        };
         let fp16 = |x| half::f16::from_f32(x).to_le_bytes();
         if modelopt {
             if vision && !base.ends_with("fc1") {
@@ -1524,7 +1600,7 @@ fn packed_glimmer(root: &Path, mut config: Value, modelopt: bool) -> Result<Fixt
                 );
                 add(
                     "weight_scale_2",
-                    if activation { vec![] } else { vec![1] },
+                    if activation || draft { vec![] } else { vec![1] },
                     Dtype::F32,
                     &0.0078125f32.to_le_bytes(),
                 );
@@ -1546,21 +1622,59 @@ fn packed_glimmer(root: &Path, mut config: Value, modelopt: bool) -> Result<Fixt
             }
         }
     }
-    config["quantization_config"] = if modelopt {
-        json!({"quant_method":"modelopt","quant_algo":"MIXED_PRECISION","quantized_layers":layers})
-    } else {
-        json!({"quant_method":"fractional_q4","bits":4,"group_size":256,"format":"packed"})
+    if format != "bf16" {
+        config["quantization_config"] = if modelopt && draft {
+            json!({"quant_method":"modelopt","quant_algo":"W4A16_NVFP4","group_size":16})
+        } else if modelopt {
+            json!({"quant_method":"modelopt","quant_algo":"MIXED_PRECISION","quantized_layers":layers})
+        } else {
+            json!({"quant_method":"fractional_q4","bits":4,"group_size":256,"format":"packed"})
+        };
+    }
+    weights
+}
+
+pub(super) fn glimmer_draft(root: &Path, recipe: &str, format: &str) -> Result<()> {
+    use oi_kit_inference_architectures::muse::assistant::{
+        integration::{MuseAssistantConfig, MuseAssistantParameterDefinition},
+        spark::{SparkAssistantConfig, SparkAssistantLoadConfig},
     };
-    let checkpoint = root.join("glimmer-packed");
-    fixtures::write_safetensors(&checkpoint, &config, 2, true, &weights)?;
-    write_muse_media_metadata(&checkpoint, false, true)?;
-    Ok(Fixture {
-        checkpoint: checkpoint.clone(),
-        reference_checkpoint: checkpoint,
-        format: oi_kit_inference_core::ArtifactFormat::SafeTensors,
-        family: "muse_glimmer",
-        encoding: Encoding::GlimmerPacked(modelopt),
-        vocabulary: 64,
-        shards: 2,
-    })
+    let target = generate(root, recipe)?;
+    #[cfg(feature = "image")]
+    super::multimodal::compare_media_parts(
+        &target.checkpoint,
+        target.family,
+        true,
+        false,
+        Default::default(),
+    )?;
+    #[cfg(not(feature = "image"))]
+    anyhow::ensure!(
+        cfg!(feature = "image"),
+        "Glimmer draft acceptance requires image"
+    );
+    let mut config = json!({
+        "architectures":["DFlash2DraftModel"], "model_type":"qwen3",
+        "hidden_size":256,"intermediate_size":512,"num_hidden_layers":5,
+        "num_attention_heads":4,"num_key_value_heads":2,"head_dim":64,
+        "vocab_size":64,"max_position_embeddings":1048576,"sliding_window":4,
+        "hidden_act":"silu","rms_norm_eps":1e-5,"num_target_layers":52,
+        "attention_bias":false,"tie_word_embeddings":false,"is_causal":false,
+        "use_sliding_window":true,"max_window_layers":5,"layer_types":vec!["sliding_attention";5],
+        "rope_parameters":{"rope_type":"default","rope_theta":500000.0},
+        "dflash_config":{"block_size":16,"mask_token_id":4,"target_layer_ids":[1,13,25,37,49],
+            "conv_kernel_size":2,"conv_group_size":16,"selector_rank":256,"selector_top_k":16}
+    });
+    let args = MuseAssistantConfig::Spark(SparkAssistantLoadConfig::new(
+        SparkAssistantConfig::from_hf_value(&config)?,
+    ));
+    let plan = MuseAssistantParameterDefinition::new(&args)
+        .and_then(|d| d.safetensors_plan())
+        .map_err(anyhow::Error::msg)?;
+    let weights = glimmer_weights(&mut config, format, &plan, true);
+    let draft = root.join("glimmer-assistant");
+    fixtures::write_safetensors(&draft, &config, 1, false, &weights)?;
+    // The released draft borrows its tokenizer from the target.
+    std::fs::remove_file(draft.join("tokenizer.json"))?;
+    super::speculative::compare_selector_request(&target.checkpoint, &draft, None, "draft")
 }

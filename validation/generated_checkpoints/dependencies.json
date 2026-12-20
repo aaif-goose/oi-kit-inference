@@ -1230,6 +1230,10 @@
       ]
     },
     {
+      "path": "validation/generated_checkpoints/assistant_reference.py",
+      "all": true
+    },
+    {
       "path": "validation/generated_checkpoints/glimmer_packed.py",
       "tags": ["muse-glimmer-15"]
     },
