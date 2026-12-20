@@ -15829,6 +15829,145 @@
       ]
     },
     {
+      "id": "muse-glimmer-15-draft-bf16",
+      "family": "muse_glimmer",
+      "profile": "muse-glimmer-safetensors-dflash2",
+      "format": "safetensors",
+      "quantization": "BF16",
+      "recipe": "muse-glimmer-15-draft-bf16",
+      "reference_inputs": [
+        "image",
+        "video",
+        "video-sampled",
+        "target",
+        "draft"
+      ],
+      "tags": [
+        "muse-checkpoint",
+        "muse-glimmer-15",
+        "image-video",
+        "visual-processor",
+        "muse-glimmer-dflash2"
+      ],
+      "sources": [
+        {
+          "publisher": "official",
+          "repository": "meta-models/Muse-Glimmer-1.5-30B",
+          "revision": "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json",
+            "processor_config.json"
+          ]
+        },
+        {
+          "publisher": "official",
+          "repository": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+          "revision": "f8417c127ef82fd30337acd210ea2a89c9f9f65c",
+          "files": [
+            "config.json",
+            "model.safetensors"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "muse-glimmer-15-draft-int4",
+      "family": "muse_glimmer",
+      "profile": "muse-glimmer-safetensors-dflash2",
+      "format": "safetensors",
+      "quantization": "INT4",
+      "recipe": "muse-glimmer-15-draft-int4",
+      "exclusive": true,
+      "reference_inputs": [
+        "image",
+        "video",
+        "video-sampled",
+        "target",
+        "draft"
+      ],
+      "tags": [
+        "muse-checkpoint",
+        "muse-glimmer-15",
+        "image-video",
+        "visual-processor",
+        "muse-glimmer-dflash2"
+      ],
+      "sources": [
+        {
+          "publisher": "official",
+          "repository": "meta-models/Muse-Glimmer-1.5-30B-INT4",
+          "revision": "a40eef960bfbb0afd41ced4ba1fc168f46d968bf",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json",
+            "processor_config.json",
+            "qat_quantization_spec.json",
+            "packed_quant_config.json"
+          ]
+        },
+        {
+          "publisher": "official",
+          "repository": "meta-models/Muse-Glimmer-1.5-30B-INT4-assistant",
+          "revision": "1966a87abdb368b106ae19d1382667ecf6d0b928",
+          "files": [
+            "config.json",
+            "model.safetensors",
+            "model.safetensors.index.json",
+            "packed_quant_config.json"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "muse-glimmer-15-draft-nvfp4",
+      "family": "muse_glimmer",
+      "profile": "muse-glimmer-safetensors-dflash2",
+      "format": "safetensors",
+      "quantization": "MIXED_PRECISION",
+      "recipe": "muse-glimmer-15-draft-nvfp4",
+      "exclusive": true,
+      "reference_inputs": [
+        "image",
+        "video",
+        "video-sampled",
+        "target",
+        "draft"
+      ],
+      "tags": [
+        "muse-checkpoint",
+        "muse-glimmer-15",
+        "image-video",
+        "visual-processor",
+        "muse-glimmer-dflash2"
+      ],
+      "sources": [
+        {
+          "publisher": "official",
+          "repository": "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+          "revision": "10be8b0abc62ea899ac715f7d9ad29517b203604",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json",
+            "processor_config.json",
+            "qat_quantization_spec.json",
+            "hf_quant_config.json"
+          ]
+        },
+        {
+          "publisher": "official",
+          "repository": "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant",
+          "revision": "29586efd3008f8df8f0c6fd573ec283e3cd85e43",
+          "files": [
+            "config.json",
+            "hf_quant_config.json",
+            "model.safetensors",
+            "model.safetensors.index.json"
+          ]
+        }
+      ]
+    },
+    {
       "id": "muse-glimmer-dflash-15-q4-k",
       "family": "muse_glimmer",
       "profile": "muse-glimmer-gguf-dflash2",

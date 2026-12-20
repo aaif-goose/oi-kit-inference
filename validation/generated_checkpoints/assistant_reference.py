@@ -15,6 +15,8 @@ def reference(
         cfg, state = gguf(reader, tensors)
     else:
         cfg, state = read_safe(assistant)
+        if family == "muse_glimmer" and cfg.get("architectures") == ["DFlash2DraftModel"]:
+            return glimmer_dflash2(load(path, family), cfg, state, prompt, tokens, capacity)
         if cfg["model_type"] not in ("gemma4_assistant", "gemma4_unified_assistant"):
             raise MissingReference(f"no FP32 adapter for {cfg['model_type']}")
         text = cfg["text_config"]
@@ -191,30 +193,7 @@ def dflash(target, family, reader, tensors, prompt, tokens, capacity, *, inputs=
     masks = min(config.block_size - 1, capacity)
     ids = torch.tensor([[tokens[0]] + [config.mask_token_id] * masks])
     if not glimmer:
-        context = target(
-            input_ids=torch.tensor([prompt]),
-            output_hidden_states=True,
-            **({"tie_last_hidden_states": False} if family == "qwen4_exp" else {}),
-            **(inputs or {}),
-        )
-        states = context.hidden_states
-        if family == "qwen4_exp":
-            # The publisher's Qwen3.8 capture patch specifies completed layers averaged over HC streams.
-            from publisher_sources import verified
-
-            verified("qwen38-dflash2-capture.patch")
-            states = [
-                x.unflatten(-1, (target.config.get_text_config().hc_count, config.hidden_size)).mean(-2)
-                for x in states
-            ]
-        hidden = model(
-            target_hidden=library.extract_context_feature(states, taps),
-            noise_embedding=library._raw_input_embeddings(target, ids),
-            position_ids=torch.arange(len(prompt) + ids.shape[1])[None],
-        )[:, 1 : len(tokens)]
-        if selector:
-            return selected_rows(model, hidden, target.lm_head, tokens)
-        return model.compute_logits(hidden, target.lm_head)[0].tolist()
+        return zlab_rows(target, family, library, model, taps, prompt, tokens, ids, selector, inputs)
     context = target.model.language_model(input_ids=torch.tensor([prompt]), output_hidden_states=True)
     generator = DFlashTokenCandidateGenerator(
         model,
@@ -231,6 +210,61 @@ def dflash(target, family, reader, tensors, prompt, tokens, capacity, *, inputs=
         n_last_matches=0,
     )
     return scores[0, : len(tokens) - 1].tolist()
+
+
+def glimmer_dflash2(target, cfg, state, prompt, tokens, capacity):
+    if quant := cfg.get("quantization_config"):
+        import glimmer_packed
+
+        glimmer_packed.unpack(state, quant)
+    for table in ("predecessor_codebook", "successor_codebook"):
+        key = f"candidate_selector.{table}"
+        state[key + ".weight"] = state.pop(key)
+    draft = cfg["dflash_config"]
+    settings = {key: cfg[key] for key in (
+        "hidden_size", "intermediate_size", "num_hidden_layers", "num_attention_heads",
+        "num_key_value_heads", "head_dim", "rms_norm_eps", "sliding_window",
+        "max_position_embeddings", "rope_parameters",
+    )}
+    settings.update({key: draft[key] for key in ("target_layer_ids", "mask_token_id", "block_size")})
+    meta = {
+        **draft,
+        "attention.causal": cfg["is_causal"],
+        "attention.sliding_window_pattern": [kind == "sliding_attention" for kind in cfg["layer_types"]],
+    }
+    library, model = zlab(target, "muse_glimmer", meta, settings, True)
+    bindings.load(model, state)
+    model.float().eval()
+    masks = min(draft["block_size"] - 1, capacity)
+    ids = torch.tensor([[tokens[0]] + [draft["mask_token_id"]] * masks])
+    return zlab_rows(target, "muse_glimmer", library, model, draft["target_layer_ids"], prompt, tokens, ids, True, None)
+
+
+def zlab_rows(target, family, library, model, taps, prompt, tokens, ids, selector, inputs):
+    config = model.config
+    context = target(
+        input_ids=torch.tensor([prompt]),
+        output_hidden_states=True,
+        **({"tie_last_hidden_states": False} if family == "qwen4_exp" else {}),
+        **(inputs or {}),
+    )
+    states = context.hidden_states
+    if family == "qwen4_exp":
+        # The publisher's Qwen3.8 capture patch specifies completed layers averaged over HC streams.
+        from publisher_sources import verified
+        verified("qwen38-dflash2-capture.patch")
+        states = [
+            x.unflatten(-1, (target.config.get_text_config().hc_count, config.hidden_size)).mean(-2)
+            for x in states
+        ]
+    hidden = model(
+        target_hidden=library.extract_context_feature(states, taps),
+        noise_embedding=library._raw_input_embeddings(target, ids),
+        position_ids=torch.arange(len(prompt) + ids.shape[1])[None],
+    )[:, 1 : len(tokens)]
+    if selector:
+        return selected_rows(model, hidden, target.lm_head, tokens)
+    return model.compute_logits(hidden, target.lm_head)[0].tolist()
 
 
 def zlab(target, family, meta, settings, selector):

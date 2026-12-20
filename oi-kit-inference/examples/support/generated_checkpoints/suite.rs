@@ -1993,6 +1993,16 @@ fn exercise(args: &crate::Args) -> Result<()> {
         arguments.validate_case("deepseek_v4", "gguf", encoding)?;
         return deepseek_draft::exercise_deepseek_gguf_draft(scratch.path(), dspark, precision);
     }
+    if let Some(format @ ("bf16" | "int4" | "nvfp4")) =
+        recipe.strip_prefix("muse-glimmer-15-draft-")
+    {
+        arguments.validate_case(
+            "muse_glimmer",
+            "safetensors",
+            dense_profiles::glimmer_encoding(format),
+        )?;
+        return dense_profiles::glimmer_draft(scratch.path(), recipe, format);
+    }
     if let Some(encoding) = muse_glimmer_gguf::auxiliary_encoding(recipe)? {
         arguments.validate_case("muse_glimmer", "gguf", encoding)?;
         #[cfg(feature = "image")]

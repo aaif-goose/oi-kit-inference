@@ -124,7 +124,7 @@ pub(super) fn iter_dense_values(
     })
 }
 
-fn fixture_pattern(index: usize, tensor_index: usize) -> u32 {
+pub(super) fn fixture_pattern(index: usize, tensor_index: usize) -> u32 {
     let seed = (index as u32) ^ ((tensor_index as u32 + 1) << 20);
     let mixed = (seed ^ (seed >> 16)).wrapping_mul(0x7feb_352d);
     let mixed = (mixed ^ (mixed >> 15)).wrapping_mul(0x846c_a68b);
