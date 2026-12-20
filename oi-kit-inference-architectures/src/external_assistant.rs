@@ -3053,10 +3053,12 @@ fn prepare_inspected_assistant(
                 ),
             })
         }
-        "muse_spark_assistant" | "flash_next_dflash2_assistant" => {
-            let flash_next = inspection.configuration().family() == "flash_next_dflash2_assistant";
-            let released = if flash_next {
-                flash_next_dflash2_config(
+        "muse_spark_assistant"
+        | "flash_next_dflash2_assistant"
+        | "muse_glimmer_dflash2_assistant" => {
+            let gguf = inspection.gguf_checkpoint().is_some();
+            let released = if gguf {
+                dflash2_gguf_config(
                     inspection
                         .gguf_checkpoint()
                         .ok_or_else(|| invalid_assistant("missing DFlash2 checkpoint"))?,
@@ -3079,7 +3081,7 @@ fn prepare_inspected_assistant(
                 &inspection,
                 || definition.safetensors_plan(),
                 || definition.gguf_plan(),
-                if flash_next {
+                if gguf {
                     muse::translate_dflash_gguf_weight_name
                 } else {
                     str::to_owned
@@ -3281,7 +3283,7 @@ fn invalid_assistant(error: impl std::fmt::Display) -> ArtifactError {
     ArtifactError::InvalidArtifact(error.to_string())
 }
 
-fn flash_next_dflash2_config(
+fn dflash2_gguf_config(
     checkpoint: &Checkpoint,
     metadata: &HashMap<String, MetadataValue>,
 ) -> Result<muse::assistant::spark::SparkAssistantConfig, ArtifactError> {
@@ -3291,7 +3293,7 @@ fn flash_next_dflash2_config(
         .and_then(|tensor| tensor.descriptor().row_major_shape().first().copied())
         .and_then(|size| usize::try_from(size).ok())
         .ok_or_else(|| invalid_assistant("DFlash2 checkpoint has no predecessor vocabulary"))?;
-    muse::assistant::spark::SparkAssistantConfig::from_flash_next_gguf(metadata, vocabulary)
+    muse::assistant::spark::SparkAssistantConfig::from_dflash2_gguf(metadata, vocabulary)
         .map_err(invalid_assistant)
 }
 
@@ -3320,9 +3322,13 @@ impl ModelConfigurationResolver for AssistantConfigurations {
                 ArtifactError::InvalidArtifact("assistant config is missing model_type".into())
             })?;
         let family = if muse::assistant::spark::SparkAssistantConfig::declared_by(json) {
-            muse::assistant::spark::SparkAssistantConfig::from_hf_value(json)
+            let draft = muse::assistant::spark::SparkAssistantConfig::from_hf_value(json)
                 .map_err(invalid_assistant)?;
-            "muse_spark_assistant"
+            if draft.glimmer() {
+                "muse_glimmer_dflash2_assistant"
+            } else {
+                "muse_spark_assistant"
+            }
         } else {
             match model_type {
                 "gemma4_assistant" | "gemma4_unified_assistant" => {
@@ -3361,9 +3367,17 @@ impl ModelConfigurationResolver for AssistantConfigurations {
                 "gemma4_assistant"
             }
             "dflash"
+                if muse::assistant::spark::SparkAssistantConfig::is_glimmer_dflash2_gguf(
+                    &metadata,
+                ) =>
+            {
+                dflash2_gguf_config(checkpoint, &metadata)?;
+                "muse_glimmer_dflash2_assistant"
+            }
+            "dflash"
                 if muse::assistant::spark::SparkAssistantConfig::is_flash_next_gguf(&metadata) =>
             {
-                flash_next_dflash2_config(checkpoint, &metadata)?;
+                dflash2_gguf_config(checkpoint, &metadata)?;
                 "flash_next_dflash2_assistant"
             }
             "dflash" => {

@@ -127,8 +127,8 @@ def dflash(target, family, reader, tensors, prompt, tokens, capacity, *, inputs=
         block_size=meta["block_size"],
         rope_parameters={"rope_type": "default", "rope_theta": meta["rope.freq_base"]},
     )
-    glimmer = family == "muse_glimmer"
     selector = "selector_rank" in meta
+    glimmer = family == "muse_glimmer" and not selector
     if glimmer:
         # The generated request can use a shorter window than the maximum
         # in the artifact. Include the anchor in the publisher's block size.
@@ -194,11 +194,11 @@ def dflash(target, family, reader, tensors, prompt, tokens, capacity, *, inputs=
         context = target(
             input_ids=torch.tensor([prompt]),
             output_hidden_states=True,
-            **({"tie_last_hidden_states": False} if selector else {}),
+            **({"tie_last_hidden_states": False} if family == "qwen4_exp" else {}),
             **(inputs or {}),
         )
         states = context.hidden_states
-        if selector:
+        if family == "qwen4_exp":
             # The publisher's Qwen3.8 capture patch specifies completed layers averaged over HC streams.
             from publisher_sources import verified
 
@@ -240,7 +240,7 @@ def zlab(target, family, meta, settings, selector):
         eager_attention_forward,
     )
 
-    if (family, selector) not in {("qwen4_exp", True), ("gemma4", False)}:
+    if (family, selector) not in {("qwen4_exp", True), ("gemma4", False), ("muse_glimmer", True)}:
         raise ValueError(f"unrecognized DFlash target {family}")
     library = module("dflash.py")
 
