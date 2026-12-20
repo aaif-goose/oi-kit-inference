@@ -38,6 +38,8 @@ fn pipeline(device: &MetalDevice, name: &'static str) -> Result<ComputePipeline>
                         include_str!("metal_bf16.metal"),
                         include_str!("metal_quantized.metal"),
                         include_str!("metal_f32.metal"),
+                        oi_kit_inference_nn::kv_encoding::METAL_SOURCE,
+                        include_str!("cache/encoding.metal"),
                     ]
                     .join("\n"),
                     Some(&options),

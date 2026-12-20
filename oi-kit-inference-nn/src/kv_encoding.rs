@@ -135,6 +135,10 @@ pub struct KvRowCodec {
     projection: Vec<f64>,
 }
 
+/// Shared Metal arithmetic for native row packing and reconstruction.
+/// Each entry point uses one 32-lane SIMD group per row, up to 512 channels.
+pub const METAL_SOURCE: &str = include_str!("kv_encoding.metal");
+
 impl KvRowCodec {
     /// Little-endian width followed by scalar type and encoding identifier.
     pub fn header(&self) -> [u8; 4] {
