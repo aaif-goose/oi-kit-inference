@@ -264,7 +264,10 @@ pub(super) fn normalize(
                                     recipe_source,
                                 )?
                                 .into_iter()
-                                .filter(|parameter| parameter.presence().has_physical_source()),
+                                // Affine projector outputs share one physical GGUF tensor.
+                                // Retain their derived scale and bias slots with the primary.
+                                .filter(|parameter| parameter.presence().has_physical_source()
+                                    || parameter.linear_companion().is_some()),
                             );
                         }
                         parameters = finish_parameters(parameters)?;
