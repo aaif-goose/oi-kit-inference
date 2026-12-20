@@ -417,3 +417,7 @@ required-features = ["image", "audio", "tensor-capture"]
 [[example]]
 name = "draft_prefill"
 required-features = ["mlx", "metal"]
+
+[[example]]
+name = "kv_cache_bench"
+required-features = ["mlx", "metal", "candle-metal"]

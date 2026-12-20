@@ -249,7 +249,7 @@ fn gemma_greedy_proposals_and_verification_match_materialized_replay() {
                     target,
                     draft,
                     edit,
-                    true,
+                    Some(Default::default()),
                     oi_kit_inference_core::ResidencyPlan::FullyResident,
                     true,
                     0.0,
@@ -284,21 +284,36 @@ fn gemma_greedy_proposals_and_verification_match_materialized_replay() {
 #[test]
 #[cfg_attr(feature = "metal", ignore = "requires accessible Metal initialization")]
 fn native_paged_independent_causal_pair_restores_controlled_state() {
-    let target = fixture(false);
-    let draft = fixture(false);
-    super::candidate_domain::install_vocabulary(&target.0);
-    super::candidate_domain::install_vocabulary(&draft.0);
-    speculative_control_artifacts(
-        target,
-        draft,
-        AssistantEdit::None,
-        true,
-        oi_kit_inference_core::ResidencyPlan::FullyResident,
-        false,
-        0.8,
-        ("cpu:0", "cpu:0"),
-        17,
-    );
+    for (device, compression) in [
+        ("cpu:0", Default::default()),
+        ("cpu:0", compressed_kv()),
+        #[cfg(feature = "metal")]
+        ("metal:0", compressed_kv()),
+    ] {
+        let target = fixture(false);
+        let draft = fixture(false);
+        super::candidate_domain::install_vocabulary(&target.0);
+        super::candidate_domain::install_vocabulary(&draft.0);
+        speculative_control_artifacts(
+            target,
+            draft,
+            AssistantEdit::None,
+            Some(compression),
+            oi_kit_inference_core::ResidencyPlan::FullyResident,
+            false,
+            0.8,
+            (device, device),
+            17,
+        );
+    }
+}
+
+fn compressed_kv() -> oi_kit_inference_core::KvCompression {
+    use oi_kit_inference_core::KvEncoding::*;
+    oi_kit_inference_core::KvCompression {
+        keys: AffineInt8,
+        values: Hadamard3,
+    }
 }
 
 #[derive(Default)]
@@ -333,7 +348,7 @@ fn gemma_bounded_target_reads_committed_history() {
             target,
             draft,
             AssistantEdit::None,
-            false,
+            None,
             residency.clone(),
             true,
             0.8,
@@ -345,7 +360,7 @@ fn gemma_bounded_target_reads_committed_history() {
             target,
             draft,
             AssistantEdit::None,
-            true,
+            Some(Default::default()),
             residency,
             true,
             0.8,
@@ -381,7 +396,7 @@ fn gemma_attention_metal_placements() {
                 target,
                 draft,
                 AssistantEdit::None,
-                paged,
+                paged.then(Default::default),
                 oi_kit_inference_core::ResidencyPlan::FullyResident,
                 true,
                 0.8,
@@ -628,7 +643,7 @@ fn native_speculative_control(experiment: bool, paged: bool) -> AssistantTrace {
         } else {
             AssistantEdit::None
         },
-        paged,
+        paged.then(Default::default),
         oi_kit_inference_core::ResidencyPlan::FullyResident,
         !experiment,
         0.8,
@@ -703,7 +718,7 @@ fn speculative_control_artifacts(
     target: Fixture,
     draft: Fixture,
     edit: AssistantEdit,
-    paged: bool,
+    paged: Option<oi_kit_inference_core::KvCompression>,
     residency: oi_kit_inference_core::ResidencyPlan,
     compare: bool,
     temperature: f32,
@@ -734,10 +749,11 @@ fn speculative_control_artifacts(
         lookahead: compare,
         adaptive_lookahead: compare,
     });
-    let plan = if paged {
+    let plan = if let Some(compression) = paged {
         plan.with_paged_state(
             oi_kit_inference_core::PagedStatePlan::new(2, 4 << 20, 4 << 20).unwrap(),
         )
+        .with_kv_compression(compression)
     } else {
         plan
     };
@@ -936,28 +952,34 @@ fn candle_independent_draft_handoff() {
             lookahead: false,
             adaptive_lookahead: false,
         });
-        let factory =
-            oi_kit_inference_backend_candle::CandleBackendFactory::for_device(plan.device())
+        let paged = plan
+            .clone()
+            .with_paged_state(oi_kit_inference_core::PagedStatePlan::new(32, 4 << 20, 0).unwrap())
+            .with_kv_compression(compressed_kv());
+        for plan in [plan, paged] {
+            let factory =
+                oi_kit_inference_backend_candle::CandleBackendFactory::for_device(plan.device())
+                    .unwrap();
+            let mut planned =
+                LoadedModel::load_execution_plan(&factory, &target.0, &plan, None).unwrap();
+            let chat = planned
+                .model_mut()
+                .prepare_chat(ChatTemplateRequest {
+                    messages: vec![serde_json::json!({"role":"user","content":"hello"})],
+                    add_generation_prompt: true,
+                    ..Default::default()
+                })
                 .unwrap();
-        let mut planned =
-            LoadedModel::load_execution_plan(&factory, &target.0, &plan, None).unwrap();
-        let chat = planned
-            .model_mut()
-            .prepare_chat(ChatTemplateRequest {
-                messages: vec![serde_json::json!({"role":"user","content":"hello"})],
-                add_generation_prompt: true,
+            let settings = PreparedChatGenerationSettings {
+                overrides: GenerationConfigOverrides {
+                    max_new_tokens: Some(7),
+                    temperature: Some(0.0),
+                    ..Default::default()
+                },
                 ..Default::default()
-            })
-            .unwrap();
-        let settings = PreparedChatGenerationSettings {
-            overrides: GenerationConfigOverrides {
-                max_new_tokens: Some(7),
-                temperature: Some(0.0),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        check_paired_draft!(planned, chat, settings);
+            };
+            check_paired_draft!(planned, chat, settings);
+        }
     }
 }
 
