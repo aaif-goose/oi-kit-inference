@@ -1,4 +1,4 @@
-//! Export bounded target and embedded-draft logits for independent checkpoint acceptance.
+//! Export bounded target and draft logits for independent checkpoint acceptance.
 use anyhow::{ensure, Context};
 use oi_kit_inference::{api::*, runtime::chat::ChatTemplateRequest};
 use oi_kit_inference_backend_mlx::MlxBackendFactory;
@@ -22,12 +22,16 @@ fn main() -> anyhow::Result<()> {
         serde_json::from_slice(&std::fs::read(file)?)?
     } else {
         ExecutionPlan::fully_resident(DevicePlan::new("mlx", "metal:0")?)
-    }
-    .with_drafting(DraftingPlan::Embedded {
-        max_draft_tokens: 1,
-        lookahead: false,
-        adaptive_lookahead: false,
-    });
+    };
+    let plan = if matches!(plan.drafting(), DraftingPlan::External { .. }) {
+        plan
+    } else {
+        plan.with_drafting(DraftingPlan::Embedded {
+            max_draft_tokens: 1,
+            lookahead: false,
+            adaptive_lookahead: false,
+        })
+    };
     let mut directory = PathBuf::from(&args[2]);
     let mut factory = MlxBackendFactory::default();
     let topology = *plan.topology();
@@ -59,9 +63,7 @@ fn main() -> anyhow::Result<()> {
     }
     std::fs::create_dir(&directory)?;
     let mut loaded = LoadedModel::load_execution_plan(&factory, &args[0], &plan, parallel)?;
-    let generation = loaded
-        .drafting_options()?
-        .context("embedded drafting options")?;
+    let generation = loaded.drafting_options()?.context("drafting options")?;
     let (model, drafting) = loaded.parts_mut();
     let chat = model.prepare_chat(ChatTemplateRequest {
         messages: vec![serde_json::json!({"role":"user","content":"checkpoint acceptance"})],
@@ -113,10 +115,7 @@ fn main() -> anyhow::Result<()> {
     )?;
     let mut captures = Vec::new();
     let output = model
-        .drafting_session(
-            drafting.as_speculative_draft().context("embedded draft")?,
-            None,
-        )
+        .drafting_session(drafting.as_speculative_draft().context("draft")?, None)
         .with_controlled(
             GenerationRequest {
                 input: PreparedChatInput::token_ids(&chat, ids.clone()),
@@ -136,9 +135,7 @@ fn main() -> anyhow::Result<()> {
                 ..Default::default()
             },
             |session| {
-                let session = session
-                    .speculative()
-                    .expect("embedded speculation selected");
+                let session = session.speculative().expect("speculation selected");
                 while let Some(step) = session.step()? {
                     captures.extend(step.captures);
                 }

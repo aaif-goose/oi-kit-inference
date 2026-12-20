@@ -95,7 +95,7 @@ inputs for a run.
 | Nemotron-H | text | yes | `nemotron_h`, `nemotron_h_moe` | Mamba, attention, dense MLP, and MoE layers |
 | Inkling | text, image, audio | yes | `inkling` + projector | multimodal hMLP ingress and dense/MoE text execution |
 | Inkling 2 Mini | text, image | `inkling2_loop` | `inkling2_loop` + Q8_0 image projector | looped MoE decoder, structured chat, resident/host-layerwise/disk-streamed weights, TP/PP/EP and publisher DSpark sidecar. Single-device Metal passes the standard text, RGB prefill and cached decode, and text DSpark fixtures on both releases at 2%. [Fixtures, results and reference limits](inkling2-mini-validation.md) |
-| Muse-Glimmer | text, image, video | yes | `muse-glimmer`; optional image-only projector | vision tower, mixed attention, ATEM/DFlash paths |
+| Muse-Glimmer | text, image, video | yes | `muse-glimmer`; optional projector, temporal on 1.5 | vision tower, mixed attention, ATEM, DFlash and [1.5 DFlash2](muse-glimmer-15.md) |
 | Muse Spark Open | text; image, audio, video where present | yes: official BF16/NVFP4, MLX 3/4-bit and oQ3e/oQ4e | `muse-spark` + selected media companions | compressed MoE, scheduled attention, ATEM, DSpark/DFlash2; [validation scope](#muse-spark-evidence-and-support-status) |
 | Moshi | realtime codec tokens | yes | no | temporal/depth generation without a codec dependency |
 | PersonaPlex | realtime speech tokens | yes | no | transformed model layout, voice and text conditioning |
@@ -708,6 +708,12 @@ Qwen3.5 also admits converted MLX-VLM checkpoints with
 `mlx-community/Qwen3.5-0.8B-8bit` artifact. Official SafeTensors and GGUF retain
 their format-specific handling. See [MLX checkpoint validation](qwen35-mlx-validation.md)
 for conversion semantics, pinned reference results and remaining validation gaps.
+
+## Muse Glimmer 1.5
+
+The [Glimmer 1.5 support and validation guide](muse-glimmer-15.md) describes the
+BF16, GGUF, packed INT4 and mixed ModelOpt targets, their DFlash2 companions,
+the video grid and the distinction between stored and resident precision.
 
 ## Muse Spark evidence and support status
 

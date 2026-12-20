@@ -1,0 +1,169 @@
+# Muse Glimmer 1.5
+
+Glimmer 1.5 uses the `muse_glimmer` family. The [release inventory](../validation/muse_glimmer_inventory.json)
+pins the four Meta targets and their companions by revision, size and digest.
+The GGUF target and both companions share one release. Keep model payloads
+and generated probe outputs outside the checkout.
+
+| Source | Target and vision | Draft |
+| --- | --- | --- |
+| BF16 | Sharded SafeTensors with embedded vision tower | Separate BF16 assistant |
+| GGUF | Q4_K target and adjacent `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` | `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` |
+| INT4 | Fractional Q4 text, affine Q4 and symmetric INT8 vision | Fractional Q4, weight only |
+| NVFP4 | ModelOpt W4A4 MLP, W4A16 attention, embedding and head, MXFP8 and W4A16 vision | W4A16_NVFP4 |
+
+Use `--model` for the target file or snapshot and `--draft-model` for the
+matching draft file or snapshot. GGUF discovers the projector alongside
+the target. The CLI's `--vision-companion` takes a separate SafeTensors
+directory. Omit that option for the published GGUF bundle.
+
+## Equations and resources
+
+The 52-layer decoder uses 39 rotary sliding layers with a 2,048-token
+window and 13 full NoPE layers. A context limit of 1,048,576 positions
+does not establish that a given device can execute a request of that size.
+The full layers alone require 13 GiB of BF16 KV per sequence at that length.
+The selected placement, sliding windows, cache layout, media and draft have
+additional costs. The ATEM template defaults to xhigh and maps low, medium,
+high and xhigh to 8, 32, 256 and 512. The BF16 generation sidecar supplies
+stop IDs 200001 and 200008 and pad ID 200018.
+
+The temporal projector assembles two patch kernels. Video uses FP32 spatial
+means over 2 by 2 patches after the vision post-norm and before pixel shuffle.
+Each frame group retains its own grid and timestamp. Still images skip pooling.
+A collapsed single-frame GGUF projector remains image-only.
+
+DFlash2 reads completed decoder layers 1, 13, 25, 37 and 49 in zero-based
+notation. The GGUF taps are one-based. Five draft layers use two-tap grouped
+convolutions and a rank-256 selector over 16 candidates. The target supplies
+raw embeddings and vocabulary scores. Draft scores bypass the target final
+normalization, multiplier and tanh cap. Verification applies the target's
+ordinary readout and only verified output reaches the caller.
+
+Packed SafeTensors recipes decode selected matrix rows to BF16 on the host.
+Budget for the decoded matrices and conversion workspace. The INT4 target
+rounds projection inputs to a symmetric per-token INT8 grid. Global K and V
+use fractional Q4 groups of 32 before cache insertion. The cache stores the
+rounded values at the activation dtype. Tensor-parallel row projections share
+per-token maxima. The ModelOpt target uses the stored MLP input scales and
+E2M1 groups of 16 with E4M3 scales. It follows the package's unquantized KV
+default. These activation paths transfer values through the host, which adds
+synchronization and temporary storage. GGUF uses its own encoded values.
+
+## Reproducing numerical comparisons
+
+Use the Python environment pinned by
+[the generated checkpoint requirements](../validation/generated_checkpoints/requirements.txt).
+Set `MODEL` to an inventory target, `OUT` to a new path prefix outside the
+repository and `ATOL` to the absolute tolerance for that comparison.
+The reference requires enough CPU memory for FP32 weights, about 112 GiB
+before source buffers, activations and workspace.
+
+```sh
+cargo run --locked --profile conformance -p oi-kit-inference --no-default-features \
+  --features mlx,image --example checkpoint_probe -- --model "$MODEL" \
+  --device cpu --input-ids 200000,123,456,789 --decode-steps 4 --output "$OUT"
+OMP_NUM_THREADS=8 python validation/muse_glimmer_reference.py "$OUT.json" --atol "$ATOL"
+```
+
+The runner verifies the inventory, binds the exact decoded weights to the
+eager Transformers text model and compares every score in the final prefill
+row and four cached rows, plus the greedy IDs. Relative tolerance is zero.
+
+| Released target | Device | Absolute tolerance | Maximum absolute error | Greedy IDs |
+| --- | --- | --- | --- | --- |
+| BF16 | MLX CPU, Apple silicon | 0.0002 | 0.00004817 | 1556, 2325, 523, 1024, 671 |
+| Q4_K GGUF | MLX CPU, Apple silicon | 0.0002 | 0.00007868 | 946, 858, 481, 946, 858 |
+| INT4 | MLX CPU, Apple silicon | 0.5 | 0.00000191 | 1556, 858, 481, 1556, 2325 |
+| NVFP4 | MLX CPU, Apple silicon | 0.5 | 0.00000691 | 3149, 2325, 523, 1024, 671 |
+
+All four targets match the reference greedy IDs and pass the score
+comparison across 1,010,240 logits per target. Each comparison uses identical
+encoded weights on both sides and measures execution differences within
+that profile, separately from quantization loss relative to BF16.
+
+ModelOpt requests independent FP32 products per
+attention head. For untiled FP32 attention on MLX CPU, the group axis
+stays separate from the query axis and softmax uses four accumulation
+lanes. Rotary tables use FP32 polynomial reduction for angles up to
+15 radians in magnitude and system trigonometry beyond that range.
+Small changes in attention can move a later MLP input across a
+quantization boundary.
+
+The [generated catalog](../validation/generated_checkpoints/catalog.json)
+uses reduced weights for media, controlled execution, cache and selector
+comparisons. Its 1.5 media reference pins Transformers revision
+`db29288bb61f29535a855fa8611cf7c6d4b2c74e`. Generated results are separate
+from the released-weight measurements above.
+
+For the same GGUF target and prompt, teacher-forced continuation
+`100,200,300,400` gives greedy IDs `946,2325,200,858,198` and maximum absolute
+error 0.00006009 over the five compared rows. Replace `--decode-steps 4` with
+`--teacher-forced-ids 100,200,300,400` to reproduce that comparison.
+
+The MLX CPU CLI accepts six of six draft tokens in two verification rounds
+for the following short request. This is a functional check of that request.
+It does not estimate an acceptance rate for other prompts.
+
+```sh
+cargo run --locked --profile conformance -p oi-kit-inference-cli --no-default-features \
+  --features mlx,vision -- --no-auto --device cpu --model "$MODEL" \
+  --draft-model "$DRAFT" --speculative-draft-tokens 3 --temperature 0 \
+  --reasoning-effort low --max-tokens 8 --telemetry-json "$OUT-telemetry.json" \
+  "What is 2 + 3?"
+```
+
+With the same CLI request and `--max-tokens 5`, the released BF16 pair
+accepts all three proposals in one round.
+
+The full GGUF bundle also completes an MLX CPU request containing a still
+image and three 924 by 924 PNG frames. Use the same CLI flags with
+`--image "$FRAMES/1.png" --video-frames "$FRAMES" --video-fps 2`,
+`--max-tokens 4` and the prompt “What letters are visible?”.
+The run reports 1,513 prompt tokens and accepts three proposals in one
+round. This is a functional check. Released image and video score parity
+is unverified.
+
+For selector acceptance, use the same target, draft and output prefix as
+the numerical comparison. The prediction probe accepts an external draft
+in the execution plan. Disable optimistic lookahead to give the reference
+one unambiguous three-proposal block. The reference checks the selected
+IDs, all 16 scores per proposal and the greedy decisions.
+The first five committed IDs match ordinary generation for all four pairs.
+The maximum verification error compares the five captured target rows to
+the eager reference. Relative tolerance is zero. Absolute tolerance is
+0.0002 for BF16 and Q4_K and 0.5 for INT4 and NVFP4.
+
+Packed SafeTensors targets verify proposals one row at a time so that
+projection shapes match ordinary cached decode. Batched projection
+rounding can change activation codes. Verification retains one checkpoint
+for the block and joins the rows before observation and commitment.
+This preserves rollback and incurs one target invocation per input row.
+
+| Released pair | Anchor | First draft IDs | Maximum selector error | Maximum verification error |
+| --- | --- | --- | --- | --- |
+| BF16 | 1556 | 12413, 1102, 1556 | 0.00009537 | 0.00006772 |
+| Q4_K GGUF | 946 | 4146, 280, 789 | 0.00012589 | 0.00007391 |
+| INT4 | 1556 | 2325, 16, 946 | 0.11570740 | 0.00000191 |
+| NVFP4 | 3149 | 8454, 1716, 2325 | 0.00006485 | 0.00000691 |
+
+```sh
+jq '.plan | .drafting.lookahead = false | .drafting.adaptive_lookahead = false' \
+  "$OUT-telemetry.json" > "$OUT-plan.json"
+cargo run --locked --profile conformance -p oi-kit-inference --no-default-features \
+  --features mlx,image,tensor-capture --example embedded_prediction_probe -- \
+  "$MODEL" 200000,123,456,789 "$OUT-capture" "$OUT-plan.json"
+OMP_NUM_THREADS=8 python validation/muse_glimmer_reference.py "$OUT.json" \
+  --atol "$ATOL" --draft "$DRAFT" --capture "$OUT-capture"
+```
+
+With the GGUF target alone on MLX CPU, `--estimate-memory-tokens 1048320
+--max-tokens 256` requests 1,048,576 positions. The forecast reports
+28,080,865,280 bytes of persistent state at decode and
+`InsufficientInformation` for total memory. This measures the forecast
+only. The separate 13 GiB calculation above assumes BF16.
+
+The published BF16 tokenizer and template match Transformers on 40 rendered
+prompts and token sequences. The cross-product covers a single user message,
+reasoning history, a supplied function and a completed tool call with its
+result, with and without a generation prompt, at each effort and the default.
