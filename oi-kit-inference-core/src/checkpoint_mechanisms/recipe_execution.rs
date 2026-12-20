@@ -80,6 +80,12 @@ pub fn execute<N: RecipeExecution>(
     native: &N,
     retained: &mut Vec<N::Retained>,
 ) -> Result<N::Value, N::Error> {
+    if let DerivedWeightRecipe::DecodeBlocks { format, inputs } = recipe {
+        let lease = format
+            .decode(inputs, source)
+            .map_err(|error| native.store_error(error))?;
+        return native.import(lease, retained);
+    }
     if let DerivedWeightRecipe::Source { key, selection } = recipe {
         let lease = source
             .acquire_lease(TensorReadRequest {
@@ -173,6 +179,12 @@ pub fn conservative_workspace_bytes<C: RecipeCatalog + ?Sized>(
             .map_err(|error| error.to_string())?
             .byte_len();
         match recipe {
+            DerivedWeightRecipe::DecodeBlocks { inputs, .. } => inputs.iter().try_fold(
+                output
+                    .checked_mul(2)
+                    .ok_or("block decode workspace overflow")?,
+                |bytes, input| add(bytes, buffers(input, source)?),
+            ),
             DerivedWeightRecipe::DecodeAffine { operands, .. } => operands.iter().try_fold(
                 output
                     .checked_mul(2)
