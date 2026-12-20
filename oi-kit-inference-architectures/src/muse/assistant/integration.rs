@@ -438,6 +438,23 @@ impl MuseAssistantParameterDefinition {
         })
     }
 
+    pub(crate) fn packed_recipes(
+        &self,
+    ) -> Result<
+        std::collections::BTreeMap<
+            String,
+            oi_kit_inference_checkpoint::recipe::DerivedWeightRecipe,
+        >,
+        String,
+    > {
+        if let MuseAssistantConfig::Spark(config) = &self.config {
+            if let Some(package) = config.released().package {
+                return Ok(package.recipes(&self.safetensors_plan()?));
+            }
+        }
+        Ok(Default::default())
+    }
+
     /// Projects the released source dtype and encoding contract from retained parameter scopes.
     pub fn safetensors_plan(&self) -> Result<SafetensorsCheckpointPlan, String> {
         super::checkpoint::safetensors_plan(&self.parameters, &self.config)

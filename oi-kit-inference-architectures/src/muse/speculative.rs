@@ -21,6 +21,12 @@ impl<M: ExternalAssistantExecutionMechanisms> ConditionedAssistant<M>
     type TargetState = ExternalTargetState<M::Tensor>;
     type DraftState = ExternalDraftState<M::Tensor, MuseAssistantProposal<M::Tensor>>;
 
+    fn verify_one_row_at_a_time(assistant: &InstalledAssistantFor<M, Self>) -> bool {
+        // Compatibility binds the same packed profile on target and draft.
+        // Batched projection rounding can move activations across code boundaries.
+        matches!(&assistant.config, MuseAssistantConfig::Spark(config) if config.released().package.is_some())
+    }
+
     fn max_proposals(assistant: &InstalledAssistantFor<M, MuseAssistantArchitecture>) -> usize {
         assistant.config.proposal_capacity()
     }

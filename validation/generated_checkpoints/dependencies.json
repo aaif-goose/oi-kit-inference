@@ -41,6 +41,10 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-runtime/src/speculative/conditioned.rs",
+      "all": true
+    },
+    {
       "path": "validation/reference_runner.py",
       "all": true
     },

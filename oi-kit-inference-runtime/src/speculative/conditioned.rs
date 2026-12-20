@@ -77,6 +77,12 @@ pub trait ConditionedAssistant<M: ExternalAssistantExecutionMechanisms>:
         Ok(())
     }
 
+    /// Activation-only targets whose rounding depends on the number of input
+    /// rows can require the same projection shapes as cached single-token decode.
+    fn verify_one_row_at_a_time(_assistant: &InstalledAssistantFor<M, Self>) -> bool {
+        false
+    }
+
     /// The admitted proposal count.
     fn max_proposals(assistant: &InstalledAssistantFor<M, Self>) -> usize;
     /// The family's empty-prompt error.
@@ -451,13 +457,57 @@ where
         context: M::Context<'_>,
     ) -> Result<ConditionedTargetOutput<M::Tensor, A::TargetCapture>, M::Error> {
         let predecessor = cache.publication().clone();
-        let (logits, capture) = M::verify_target(
-            self.target,
-            &self.capture,
-            inputs,
-            cache.native_mut(),
-            context,
-        )?;
+        let (logits, capture) = if expected > 1 && A::verify_one_row_at_a_time(self.assistant) {
+            use super::ExternalAssistantTensorPlacement::Target;
+            use oi_kit_inference_nn::Tensor;
+
+            if !self.capture.sources.is_empty() || M::sequence_len(inputs)? != expected {
+                return Err(M::error(
+                    "row-wise verification requires matching tokens and activation-only capture"
+                        .into(),
+                ));
+            }
+            // Keep the entire tentative block under one checkpoint. Publish
+            // and observe it once, including on an accepted-prefix replay.
+            let mut rows = Vec::with_capacity(expected);
+            let mut taps = vec![Vec::with_capacity(expected); self.capture.taps.len()];
+            for index in 0..expected {
+                let token = M::sequence_row(inputs, index, true, Target, context)?;
+                let (scores, captured) = M::verify_target(
+                    self.target,
+                    &self.capture,
+                    &token,
+                    cache.native_mut(),
+                    context,
+                )?;
+                if !captured.reads.is_empty() || captured.target_states.len() != taps.len() {
+                    return Err(M::error("inconsistent row-wise target capture".into()));
+                }
+                rows.push(scores);
+                for (tap, state) in taps.iter_mut().zip(captured.target_states) {
+                    tap.push(state);
+                }
+            }
+            let join = |values: Vec<M::Tensor>| {
+                M::Tensor::concatenate(&values, 1, M::neural_context(context, Target))
+                    .map_err(M::neural_error)
+            };
+            (
+                join(rows)?,
+                ExternalPredictionTargetCapture {
+                    target_states: taps.into_iter().map(join).collect::<Result<_, _>>()?,
+                    reads: Vec::new(),
+                },
+            )
+        } else {
+            M::verify_target(
+                self.target,
+                &self.capture,
+                inputs,
+                cache.native_mut(),
+                context,
+            )?
+        };
         cache
             .advance_frontier(M::native_cache_len(cache.native())?)
             .map_err(M::error)?;
