@@ -669,7 +669,7 @@ pub fn layer_parameter_groups(
         .scalar(layer)
         .map_err(|error| invalid(error.to_string()))?;
     let norms = scalar
-        .norm_parameters()
+        .replicated_parameters()
         .map_err(|error| invalid(error.to_string()))?;
     groups.push(oi_kit_inference_runtime::logical_parameter_group(
         format!("{root}.norms"),

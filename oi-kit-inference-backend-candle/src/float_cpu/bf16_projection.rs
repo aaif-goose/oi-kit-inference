@@ -97,7 +97,11 @@ fn project_batch(
     }
 }
 
-pub(crate) fn project_bf16_weights(input: &Tensor, weight: &Tensor) -> Result<Tensor> {
+pub(crate) fn project_bf16_weights(
+    input: &Tensor,
+    weight: &Tensor,
+    row_major: bool,
+) -> Result<Tensor> {
     let (rows, width) = input.dims2()?;
     let (columns, weight_width) = weight.dims2()?;
     if width == 0 || width != weight_width {
@@ -119,7 +123,7 @@ pub(crate) fn project_bf16_weights(input: &Tensor, weight: &Tensor) -> Result<Te
         .checked_mul(columns)
         .ok_or_else(|| candle_core::Error::Msg("projection output geometry overflows".into()))?;
     let mut output = vec![0.; length];
-    let four = super::four_lane_projection(rows);
+    let four = !row_major && super::four_lane_projection(rows);
     if four && rows >= 8 && columns >= TOKENS && width.is_multiple_of(4) && width <= MAX_INPUTS {
         project_batch(x, w, &mut output, columns, width);
     } else {
@@ -130,7 +134,13 @@ pub(crate) fn project_bf16_weights(input: &Tensor, weight: &Tensor) -> Result<Te
             .for_each(|(index, out)| {
                 let row = &x[(index / columns) * width..][..width];
                 let column = &w[(index % columns) * width..][..width];
-                *out = if four {
+                *out = if row_major {
+                    // Accumulate in feature order without rounding the FP32
+                    // activation or materializing an FP32 weight matrix.
+                    row.iter()
+                        .zip(column)
+                        .fold(0.0, |acc, (&x, &w)| x.mul_add(w.to_f32(), acc))
+                } else if four {
                     dot::<4>(row, column)
                 } else {
                     dot::<16>(row, column)

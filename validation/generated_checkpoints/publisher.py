@@ -64,6 +64,15 @@ def safetensors(path, *, index_only=False):
     return config, weights
 
 
+def glimmer_policy(family, weights, quant):
+    if family == "muse_glimmer" and quant and (
+        quant.get("quant_method") == "fractional_q4" or quant.get("quant_algo") == "MIXED_PRECISION"
+    ):
+        import glimmer_packed
+
+        return glimmer_packed.unpack(weights, quant)
+
+
 def unpack_mlx(weights, quant, family):
     for key in list(weights):
         if not key.endswith(".scales"):
@@ -942,6 +951,9 @@ def load_model(path, family):
             config = config["lfm"]
             weights = {k.removeprefix("lfm."): v for k, v in weights.items() if k.startswith("lfm.")}
         quant = config.pop("quantization", None) or config.pop("quantization_config", None)
+        policy = glimmer_policy(family, weights, quant)
+        if policy:
+            quant = None
         outer = config
         config = config.get("text_config", config)
         if family == "inkling2_loop" and quant and "bits" in quant:
@@ -969,7 +981,12 @@ def load_model(path, family):
         else:
             weights = convert_weights(weights, config, quant)
         if family in {"muse_spark", "muse_glimmer"}:
-            return muse(outer, weights)
+            model = muse(outer, weights)
+            if policy:
+                import glimmer_packed
+
+                glimmer_packed.bind(model, policy)
+            return model
         # A separately stored output projection must not overwrite the input table.
         if "lm_head.weight" in weights:
             config["tie_word_embeddings"] = False

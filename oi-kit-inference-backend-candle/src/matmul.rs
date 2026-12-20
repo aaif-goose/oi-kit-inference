@@ -180,7 +180,7 @@ pub(crate) fn ordered_bf16_attention(
 ) -> bool {
     use oi_kit_inference_nn::AttentionArithmetic;
     queries.dtype() == DType::BF16
-        && ((queries.device().is_cpu() && arithmetic != AttentionArithmetic::Float32)
+        && ((queries.device().is_cpu() && !arithmetic.uses_float32())
             || (supports_ordered_metal(queries) && arithmetic == AttentionArithmetic::InputScores))
 }
 

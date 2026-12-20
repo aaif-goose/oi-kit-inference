@@ -69,7 +69,7 @@ pub(crate) fn explicit_rotary(
         return Ok(input.clone());
     }
     let dtype = input.dtype();
-    let rounding = if arithmetic == oi_kit_inference_nn::RotaryArithmetic::InputProducts {
+    let rounding = if arithmetic.rounds_input_products() {
         match dtype {
             DType::F16 => 1,
             DType::BF16 => 2,
@@ -189,7 +189,11 @@ fn dot_lanes(rows: usize, value_product: bool) -> usize {
 
 // Match f32_dot with weight widening in registers. A complete four-row
 // batch shares each coefficient without changing any score's accumulation.
-pub(crate) fn project_bf16_weights(input: &Tensor, weight: &Tensor) -> Result<Tensor> {
+pub(crate) fn project_bf16_weights(
+    input: &Tensor,
+    weight: &Tensor,
+    row_major: bool,
+) -> Result<Tensor> {
     let (rows, width) = input.dims2()?;
     let (columns, weight_width) = weight.dims2()?;
     if width == 0 || width != weight_width {
@@ -198,7 +202,9 @@ pub(crate) fn project_bf16_weights(input: &Tensor, weight: &Tensor) -> Result<Te
     if rows == 0 || columns == 0 {
         return Tensor::zeros((rows, columns), DType::F32, input.device());
     }
-    let lanes = dot_lanes(rows, true);
+    // Row-major affine accumulates columns in order. Even a small reduction
+    // change can cross a downstream activation quantization boundary.
+    let lanes = if row_major { 1 } else { dot_lanes(rows, true) };
     let (kernel, batch) = if lanes == 4 && rows.is_multiple_of(4) && width.is_multiple_of(4) {
         ("f32_bf16_projection_batched", 4)
     } else {

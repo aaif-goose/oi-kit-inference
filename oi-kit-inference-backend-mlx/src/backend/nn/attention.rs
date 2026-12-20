@@ -95,6 +95,7 @@ pub(crate) fn memory_path(
         arithmetic,
         oi_kit_inference_nn::AttentionArithmetic::InputScores
             | oi_kit_inference_nn::AttentionArithmetic::Float32
+            | AttentionArithmetic::BatchedFloat32
     ) && queries.saturating_mul(keys) > INPUT_SCORE_WORKSPACE.score_tile_elements
     {
         if keys > INPUT_SCORE_WORKSPACE.score_tile_elements {
@@ -594,6 +595,48 @@ fn compact_boolean_key_rows(
     ))
 }
 
+// Keep the query group axis in the batch dimensions. Folding groups
+// into the row dimension changes the CPU dot-product reduction.
+fn batched_f32_attention(
+    queries: &Array,
+    keys: &Array,
+    values: &Array,
+    scale: f32,
+    mask: Option<&Array>,
+    stream: &Stream,
+) -> Result<Array, Exception> {
+    let (b, h, q, d) = (
+        queries.dim(0),
+        queries.dim(1),
+        queries.dim(2),
+        queries.dim(3),
+    );
+    let (kv, k) = (keys.dim(1), keys.dim(2));
+    let product = |a: &Array, rhs: &Array| {
+        let a = a.reshape(&[b, kv, h / kv, q, a.dim(-1)], stream)?;
+        let rhs = rhs.expand_dims(2, stream)?;
+        safemlx::ops::matmul(&a, &rhs, stream)?.reshape(&[b, h, q, rhs.dim(-1)], stream)
+    };
+    if keys.shape() != [b, kv, k, d] || values.shape()[..3] != [b, kv, k] {
+        return Err(Exception::custom("incompatible batched attention geometry"));
+    }
+    let mut scores = product(queries, &keys.swap_axes(-1, -2, stream)?)?
+        .multiply(Array::from_f32(scale), stream)?;
+    if let Some(mask) = mask {
+        scores = if mask.dtype() == Dtype::Bool {
+            safemlx::ops::r#where(mask, &scores, Array::from_f32(f32::NEG_INFINITY), stream)?
+        } else {
+            scores.add(mask.as_dtype(Dtype::Float32, stream)?, stream)?
+        };
+    }
+    let evaluated = scores.contiguous(false, stream)?.into_evaluated()?;
+    let mut data = evaluated.as_slice::<f32>().to_vec();
+    for row in data.chunks_exact_mut(k as usize) {
+        oi_kit_inference_nn::arithmetic::four_lane_f32_softmax_row(row);
+    }
+    product(&Array::from_slice(&data, &[b, h, q, k]), values)
+}
+
 /// Scaled attention with an optional score transform, before masks and sink logits.
 #[allow(clippy::too_many_arguments)]
 pub fn attention_with_softcap(
@@ -680,6 +723,41 @@ pub fn attention_with_softcap(
     }
     let arithmetic =
         stream_attention_arithmetic(arithmetic, sinks.is_some(), queries, values, stream)?;
+    if arithmetic == AttentionArithmetic::BatchedFloat32 {
+        if queries.ndim() == 4
+            && keys.ndim() == 4
+            && values.ndim() == 4
+            && [queries, keys, values]
+                .iter()
+                .all(|a| a.dtype() == Dtype::Float32)
+            && sinks.is_none()
+            && softcap.is_none()
+            && keys.dim(1) > 0
+            && queries.dim(1) % keys.dim(1) == 0
+            && keys.dim(2) > 0
+            && queries.dim(2) > 0
+            && memory_path(
+                queries.dim(2) as u64,
+                keys.dim(2) as u64,
+                AttentionArithmetic::Float32,
+                false,
+            ) == AttentionMemoryPath::Explicit
+            && stream.get_device()?.get_type()? == DeviceType::Cpu
+        {
+            return batched_f32_attention(queries, keys, values, scale, mask, stream);
+        }
+        return attention_with_softcap(
+            queries,
+            keys,
+            values,
+            scale,
+            mask,
+            sinks,
+            softcap,
+            AttentionArithmetic::Float32,
+            stream,
+        );
+    }
     if arithmetic == oi_kit_inference_nn::AttentionArithmetic::Float32 {
         let output_type = Dtype::from_promoting_types(
             Dtype::from_promoting_types(queries.dtype(), keys.dtype()),

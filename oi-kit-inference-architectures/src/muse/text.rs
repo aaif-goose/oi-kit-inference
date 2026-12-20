@@ -16,6 +16,8 @@ use super::equations::{weightless_rms_norm, BranchNorm, LearnedRmsNorm, Residual
 use super::{DecoderConfig, DecoderPolicy, LocalGeometry};
 
 mod mask;
+mod quantization;
+use super::checkpoint::packed::Package;
 /// Source-free routed construction, ownership, and placement declarations.
 pub mod routed;
 pub(crate) mod specs;
@@ -24,6 +26,8 @@ pub(crate) mod specs;
 #[derive(Debug, Clone, Parameterized)]
 #[parameterized(tensor = "B::Tensor")]
 pub struct Attention<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> {
+    #[parameter(skip)]
+    package: Option<Package>,
     #[parameter(skip)]
     query_heads: i32,
     #[parameter(skip)]
@@ -71,7 +75,9 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> At
         layer: usize,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<Self, Error> {
-        Self::from_spec(args.selected_attention(layer)?, context)
+        let mut attention = Self::from_spec(args.selected_attention(layer)?, context)?;
+        attention.package = args.package;
+        Ok(attention)
     }
 
     fn from_spec(
@@ -83,6 +89,7 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> At
         let geometry = spec.parameters.projection.geometry;
         let mut norms = spec.parameters.norms.into_iter();
         Ok(Self {
+            package: None,
             query_heads: geometry.query_heads(),
             key_value_heads: geometry.key_value_heads(),
             head_dimensions: geometry.key_dimensions(),
@@ -119,6 +126,14 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> At
         keys: &B::Tensor,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<B::Tensor, Error> {
+        if self.package.is_some() {
+            return super::equations::ordered_rms::<B>(
+                keys,
+                self.qk_norm_epsilon,
+                oi_kit_inference_nn::NormalizationReduction::EightLaneInputPrecision,
+                context,
+            );
+        }
         match self.key_norm.as_mut() {
             Some(norm) => norm.forward(keys, context),
             None if matches!(
@@ -188,6 +203,13 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> At
         let values = reshape(self.value.forward(hidden, context)?, self.key_value_heads)?;
         queries = match self.query_norm.as_mut() {
             Some(norm) => norm.forward(&queries, context)?,
+            None if self.package.is_some() => super::equations::ordered_rms::<B>(
+                &queries,
+                self.qk_norm_epsilon,
+                oi_kit_inference_nn::NormalizationReduction::EightLaneInputPrecision,
+                context,
+            )?
+            .multiply_scalar(self.qk_scale_factor, context)?,
             None if self.equation == AttentionEquation::NormalizedHeads => {
                 weightless_rms_norm::<B>(&queries, self.qk_norm_epsilon, context)?
                     .multiply_scalar(self.qk_scale_factor, context)?
@@ -213,6 +235,12 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> At
                 .rotary
                 .forward(&keys, RotaryPosition::Offset(offset), context)?;
         }
+        let values = if self.package == Some(Package::Fractional) && self.window.is_none() {
+            keys = quantization::global_kv(&keys, context)?;
+            quantization::global_kv(&values, context)?
+        } else {
+            values
+        };
         instrumentation.observe("attention.queries", &queries)?;
         let blockwise = cache
             .as_ref()
@@ -327,8 +355,20 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> At
         context: &<B::Tensor as Tensor>::Context,
         instrumentation: &mut ComponentInstrumentation<'_, B::Tensor>,
     ) -> Result<B::Tensor, Error> {
+        let rounded;
+        let hidden = if self.package == Some(Package::Fractional) {
+            rounded = quantization::int8::<B>(hidden, None, context)?;
+            &rounded
+        } else {
+            hidden
+        };
         let attended = self.attend(hidden, explicit_mask, cache, context, instrumentation)?;
         let attended = instrumentation.apply("attention.channels", attended)?;
+        let attended = if self.package == Some(Package::Fractional) {
+            quantization::int8::<B>(&attended, parallel, context)?
+        } else {
+            attended
+        };
         instrumentation.project::<B>(
             "attention.write_input",
             &mut self.output,
@@ -350,6 +390,9 @@ pub struct Mlp<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralB
     /// Down projection.
     pub down: B::Linear,
     #[parameter(skip)]
+    fractional: bool,
+    activation_scales: Vec<oi_kit_inference_nn::Parameter<B::Tensor>>,
+    #[parameter(skip)]
     policy: oi_kit_inference_nn::GatedProductPolicy,
 }
 
@@ -362,6 +405,8 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Ml
             gate: B::linear(parameters.gate, context)?,
             up: B::linear(parameters.up, context)?,
             down: B::linear(parameters.down, context)?,
+            fractional: false,
+            activation_scales: Vec::new(),
             policy: parameters.policy,
         })
     }
@@ -373,10 +418,35 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Ml
         context: &<B::Tensor as Tensor>::Context,
         instrumentation: &mut ComponentInstrumentation<'_, B::Tensor>,
     ) -> Result<B::Tensor, Error> {
-        let gate = self.gate.forward(hidden, context)?;
-        let up = self.up.forward(hidden, context)?;
-        let hidden = B::gated_product(gate, up, self.policy, context)?;
+        let (gate_input, up_input) = if self.fractional {
+            let rounded = quantization::int8::<B>(hidden, None, context)?;
+            (rounded.clone(), rounded)
+        } else if let [gate, up, _] = self.activation_scales.as_slice() {
+            (
+                quantization::nvfp4(hidden, gate.as_ref(), context)?,
+                quantization::nvfp4(hidden, up.as_ref(), context)?,
+            )
+        } else {
+            (hidden.clone(), hidden.clone())
+        };
+        let gate = self.gate.forward(&gate_input, context)?;
+        let up = self.up.forward(&up_input, context)?;
+        // Packed down projections round the product to an activation grid.
+        // Keep the FP32 sigmoid separate from the two multiplications.
+        let hidden = if self.fractional || !self.activation_scales.is_empty() {
+            gate.multiply(&B::sigmoid(gate.clone(), context)?, context)?
+                .multiply(&up, context)?
+        } else {
+            B::gated_product(gate, up, self.policy, context)?
+        };
         let hidden = instrumentation.apply("feed_forward.units", hidden)?;
+        let hidden = if self.fractional {
+            quantization::int8::<B>(&hidden, parallel, context)?
+        } else if let [_, _, down] = self.activation_scales.as_slice() {
+            quantization::nvfp4(&hidden, down.as_ref(), context)?
+        } else {
+            hidden
+        };
         instrumentation.project::<B>(
             "feed_forward.write_input",
             &mut self.down,
@@ -802,13 +872,22 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Tr
             }
             PreparedFeedForward::Dense(args.selected_dense(layer)?)
         };
-        let attention = args.selected_attention(layer)?;
+        let attention = Attention::new(args, layer, context)?;
         let scalar = args.scalar(layer)?.clone();
         let [attention_residual, feed_forward_residual] = scalar.residuals;
+        let mut feed_forward = FeedForward::<B>::from_prepared(declaration, context)?;
+        if let FeedForward::Dense(mlp) = &mut feed_forward {
+            mlp.fractional = args.package == Some(Package::Fractional);
+            mlp.activation_scales = scalar
+                .activation_scales
+                .into_iter()
+                .map(|scale| oi_kit_inference_nn::Parameter::unloaded(scale, &[], context))
+                .collect::<Result<_, _>>()?;
+        }
         Ok(Self {
             layer,
-            attention: Attention::from_spec(attention, context)?,
-            feed_forward: FeedForward::from_prepared(declaration, context)?,
+            attention,
+            feed_forward,
             input_norm: LearnedRmsNorm::new(scalar.input, context)?,
             post_attention_norm: BranchNorm::new(scalar.post_attention, context)?,
             pre_feed_forward_norm: LearnedRmsNorm::new(scalar.pre_feed_forward, context)?,
@@ -1143,6 +1222,8 @@ pub struct StaticModules<B: GroupedNeuralBackend + oi_kit_inference_nn::Distribu
     /// Canonical pinned owners actually retained by this component.
     pub resources: crate::decoder::PartitionStaticModules<B>,
     #[parameter(skip)]
+    package: Option<Package>,
+    #[parameter(skip)]
     tied_head: bool,
     #[parameter(skip)]
     embedding_epsilon: f32,
@@ -1208,6 +1289,7 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> St
         )?;
         Ok(Self {
             resources,
+            package: args.package,
             tied_head: args.tie_word_embeddings,
             embedding_epsilon: args.rms_norm_eps,
             vocabulary_arithmetic: args.vocabulary_arithmetic(),
@@ -1295,6 +1377,14 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> St
         hidden: &B::Tensor,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<B::Tensor, Error> {
+        if self.package.is_some() {
+            return super::equations::ordered_rms::<B>(
+                hidden,
+                self.embedding_epsilon,
+                oi_kit_inference_nn::NormalizationReduction::EightLaneInputPrecision,
+                context,
+            );
+        }
         match self.vocabulary_arithmetic {
             VocabularyArithmetic::Backend => {
                 B::rms_norm_without_weight(hidden, self.embedding_epsilon, context)
@@ -1316,11 +1406,24 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> St
         hidden: &B::Tensor,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<B::Tensor, Error> {
-        self.resources.decoder_resources_mut().normalize(
-            hidden,
-            context,
-            &mut ComponentInstrumentation::disabled(),
-        )
+        self.readout_input(hidden, context, &mut ComponentInstrumentation::disabled())
+    }
+
+    fn readout_input(
+        &mut self,
+        hidden: &B::Tensor,
+        context: &<B::Tensor as Tensor>::Context,
+        instrumentation: &mut ComponentInstrumentation<'_, B::Tensor>,
+    ) -> Result<B::Tensor, Error> {
+        let normalized =
+            self.resources
+                .decoder_resources_mut()
+                .normalize(hidden, context, instrumentation)?;
+        if self.package == Some(Package::Fractional) {
+            quantization::int8::<B>(&normalized, None, context)
+        } else {
+            Ok(normalized)
+        }
     }
 
     /// Applies output scaling and softcapping after vocabulary shards are gathered.
@@ -1386,12 +1489,9 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> St
         instrumentation: &mut ComponentInstrumentation<'_, B::Tensor>,
     ) -> Result<B::Tensor, Error> {
         self.require_output()?;
-        let logits = self.resources.decoder_resources_mut().finish_parallel(
-            hidden,
-            parallel,
-            context,
-            instrumentation,
-        )?;
+        let input = self.readout_input(hidden, context, instrumentation)?;
+        let logits =
+            self.project_vocabulary_instrumented(&input, parallel, context, instrumentation)?;
         self.finish_logits(logits, context)
     }
 

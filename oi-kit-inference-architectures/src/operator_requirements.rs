@@ -129,7 +129,8 @@ pub fn muse(config: &crate::muse::DecoderConfig) -> C {
         config.attention_equation,
         crate::muse::AttentionEquation::NormalizedHeads
             | crate::muse::AttentionEquation::NormalizedHeadsScoreScaled
-    ) || config.block_normalization == crate::muse::BlockNormalization::InputScaledFeedForward
+    ) || config.package.is_some()
+        || config.block_normalization == crate::muse::BlockNormalization::InputScaledFeedForward
         || config.vocabulary_arithmetic() == crate::muse::VocabularyArithmetic::StageRounded
         || config.vision_config.as_ref().is_some_and(|vision| {
             matches!(

@@ -6,7 +6,7 @@ mod paired_f32_tanh;
 mod residual_depthwise;
 mod window;
 pub use residual_depthwise::{ResidualDepthwiseFilter, ResidualScale, TapModulation};
-pub use window::periodic_hann;
+pub use window::{periodic_hann, vector_sin_cos};
 
 use crate::{Error, Index, NeuralBackend, PadMode, Tensor, TensorElementType};
 

@@ -1888,12 +1888,19 @@ pub enum RotaryArithmetic {
     /// Compute trigonometric values and amplitude in FP32, cast to the input
     /// dtype, and round each product before adding the rotated components.
     InputProducts,
+    /// InputProducts with vector-style FP32 angle reduction where available.
+    VectorInputProducts,
     /// Compute trigonometric values and amplitude in FP32, round the table to
     /// the input dtype, then apply FP32 products and sums before one output cast.
     InputTableFloat32Products,
 }
 
 impl RotaryArithmetic {
+    /// Whether products round at the input precision before addition.
+    pub const fn rounds_input_products(self) -> bool {
+        matches!(self, Self::InputProducts | Self::VectorInputProducts)
+    }
+
     /// Whether absolute positions advance with the recurrent FP32 angle equation.
     pub const fn is_recurrent(self) -> bool {
         matches!(self, Self::RecurrentFloat32 | Self::RecurrentFloat32Paired)
@@ -4722,6 +4729,16 @@ pub enum AttentionArithmetic {
     /// Round QK products and scaled/masked scores to the query dtype. Compute
     /// softmax in FP32, then round probabilities before the value product.
     InputScores,
+    /// Float32 arithmetic with independent per-head matrix products where
+    /// available. Tiled or paged operations may retain their FP32 reduction.
+    BatchedFloat32,
+}
+
+impl AttentionArithmetic {
+    /// Whether score, softmax and value products all use FP32.
+    pub const fn uses_float32(self) -> bool {
+        matches!(self, Self::Float32 | Self::BatchedFloat32)
+    }
 }
 
 /// One backend-native scaled-dot-product attention request.

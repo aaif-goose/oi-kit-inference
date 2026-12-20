@@ -33,7 +33,10 @@ pub(super) fn forward(
         }
         let length = input.dim(-2);
         let input_table = match (arithmetic, input.dtype()) {
-            (RotaryArithmetic::InputProducts, Dtype::Float32) => false,
+            (
+                RotaryArithmetic::InputProducts | RotaryArithmetic::VectorInputProducts,
+                Dtype::Float32,
+            ) => false,
             (
                 RotaryArithmetic::InputTableFloat32Products,
                 Dtype::Bfloat16 | Dtype::Float16 | Dtype::Float32,

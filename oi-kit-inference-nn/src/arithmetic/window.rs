@@ -27,24 +27,36 @@
 // ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 // DEALINGS IN THE SOFTWARE.
 
-//! Explicit F32 range reduction and fused polynomial for periodic Hann coefficients.
+//! Explicit F32 range reduction and fused polynomial for periodic Hann coefficients and rotary tables.
 
-/// This specialization is used only for Hann arguments in `[0, 2*pi]`, within
-/// SLEEF's small-range branch. It has no arbitrary-angle fallback or native
-/// vector-ABI dependence. Products outside the explicit `mul_add`s round in F32.
+/// Range-reduced FP32 sine and cosine for vector-style rotary tables.
+/// Larger arguments use system range reduction.
+pub fn vector_sin_cos(angle: f32) -> (f32, f32) {
+    if angle.abs() > 15.0 {
+        return angle.sin_cos();
+    }
+    let quadrant = 2 * (angle * std::f32::consts::FRAC_1_PI).round_ties_even() as i32;
+    (reduced_sine(angle, quadrant, 2), cosine(angle))
+}
+
+#[inline(always)]
+fn cosine(angle: f32) -> f32 {
+    let quadrant = 2 * ((angle * std::f32::consts::FRAC_1_PI - 0.5).round_ties_even() as i32) + 1;
+    reduced_sine(angle, quadrant, 0)
+}
+
+/// SLEEF small-range polynomial. Products outside explicit FMAs round in FP32.
 #[allow(
     clippy::excessive_precision,
     reason = "Keep the coefficients directly comparable to the pinned SLEEF source"
 )]
 #[cfg_attr(target_arch = "x86_64", inline(always))]
-fn cosine(mut angle: f32) -> f32 {
-    let quadrant =
-        2 * ((angle * (1.0 / std::f64::consts::PI) as f32 - 0.5).round_ties_even() as i32) + 1;
+fn reduced_sine(mut angle: f32, quadrant: i32, negate: i32) -> f32 {
     angle = (quadrant as f32).mul_add(-3.1414794921875f32 * 0.5, angle);
     angle = (quadrant as f32).mul_add(-0.00011315941810607910156f32 * 0.5, angle);
     angle = (quadrant as f32).mul_add(-1.9841872589410058936e-09f32 * 0.5, angle);
     let square = angle * angle;
-    if quadrant & 2 == 0 {
+    if quadrant & 2 == negate {
         angle = -angle;
     }
     let mut polynomial = 2.6083159809786593541503e-06f32;

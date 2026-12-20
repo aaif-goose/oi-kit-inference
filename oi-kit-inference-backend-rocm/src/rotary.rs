@@ -171,7 +171,9 @@ impl RocmRotary {
         let spec = &self.spec;
         let recurrent = spec.arithmetic.is_recurrent();
         let rounding = match spec.arithmetic {
-            RotaryArithmetic::InputProducts => RotaryRounding::InputProducts,
+            RotaryArithmetic::InputProducts | RotaryArithmetic::VectorInputProducts => {
+                RotaryRounding::InputProducts
+            }
             RotaryArithmetic::InputTableFloat32Products => RotaryRounding::InputTable,
             RotaryArithmetic::Native
             | RotaryArithmetic::Float32Products
@@ -236,7 +238,9 @@ impl RocmRotary {
         let arithmetic = self.spec.arithmetic;
         let round_table = matches!(
             arithmetic,
-            RotaryArithmetic::InputProducts | RotaryArithmetic::InputTableFloat32Products
+            RotaryArithmetic::InputProducts
+                | RotaryArithmetic::VectorInputProducts
+                | RotaryArithmetic::InputTableFloat32Products
         );
         let prepare = |value: &RocmTensor| -> Result<RocmTensor, Error> {
             let value = if round_table {
@@ -303,7 +307,7 @@ impl RocmRotary {
         };
         let product = |x: &RocmTensor, table: &RocmTensor| -> Result<RocmTensor, Error> {
             let value = x.multiply(table, context)?;
-            if arithmetic == RotaryArithmetic::InputProducts {
+            if arithmetic.rounds_input_products() {
                 value
                     .cast_dtype(dtype, context)?
                     .cast_dtype(compute, context)

@@ -331,6 +331,26 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-architectures/src/decoder/topology.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/lfm3/block.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-rocm/src/attention.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-rocm/src/cache/paged.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-rocm/src/rotary.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-nn/src/arithmetic.rs",
       "all": true
     },
@@ -368,6 +388,14 @@
     },
     {
       "prefix": "oi-kit-inference-backend-candle/src/grouped/",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-candle/src/metal_f32.metal",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-candle/src/metal_f32.rs",
       "all": true
     },
     {
@@ -1196,6 +1224,10 @@
       "tags": [
         "moshi-checkpoint"
       ]
+    },
+    {
+      "path": "validation/generated_checkpoints/glimmer_packed.py",
+      "tags": ["muse-glimmer-15"]
     },
     {
       "prefix": "oi-kit-inference-architectures/src/muse/",

@@ -165,8 +165,7 @@ pub(crate) fn text_with_scopes(
                     value_width: positive(geometry.value_dimensions())?,
                     input_scores: config.attention_arithmetic()
                         == oi_kit_inference_nn::AttentionArithmetic::InputScores,
-                    float32_attention: config.attention_arithmetic()
-                        == oi_kit_inference_nn::AttentionArithmetic::Float32,
+                    float32_attention: config.attention_arithmetic().uses_float32(),
                     softcap: config.attention_softcap().is_some(),
                     sinks: config.learned_attention_sinks(),
                     projections: attention
