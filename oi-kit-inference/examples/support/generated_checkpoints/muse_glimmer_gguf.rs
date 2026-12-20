@@ -168,7 +168,9 @@ pub(super) fn projector(root: &Path, recipe: &str) -> Result<()> {
         .get(recipe)
         .context("unknown Glimmer projector profile")?;
     let ggml = recipe.contains("-ggml-org-");
+    let temporal = profile.globals.contains_key("v.patch_embd.weight.1");
     let text_recipe = match (ggml, profile.label.as_str()) {
+        _ if temporal => "muse-glimmer-gguf-15-q4-k",
         (true, "BF16") => "muse-glimmer-gguf-ggml-org-bf16",
         (true, _) => "muse-glimmer-gguf-ggml-org-q8-0",
         (false, "BF16") => "muse-glimmer-gguf-unsloth-bf16",
@@ -188,7 +190,14 @@ pub(super) fn projector(root: &Path, recipe: &str) -> Result<()> {
         ("clip.has_vision_encoder".into(), V::Bool(true)),
         (
             "clip.vision.projector_type".into(),
-            V::String("muse-glimmer".into()),
+            V::String(
+                if temporal {
+                    "muse-glimmer-1.5"
+                } else {
+                    "muse-glimmer"
+                }
+                .into(),
+            ),
         ),
         (
             "clip.vision.image_mean".into(),
@@ -232,7 +241,7 @@ pub(super) fn projector(root: &Path, recipe: &str) -> Result<()> {
     super::multimodal::compare_media_parts(
         &target.checkpoint,
         "muse_glimmer",
-        false,
+        temporal,
         false,
         Default::default(),
     )

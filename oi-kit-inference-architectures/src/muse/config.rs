@@ -1492,14 +1492,17 @@ impl DecoderPolicy {
         }
         let legacy = gguf_optional_string(metadata, "clip.projector_type")?;
         let vision_type = gguf_optional_string(metadata, "clip.vision.projector_type")?;
+        let projector = legacy.as_deref().or(vision_type.as_deref());
+        let temporal =
+            projector == Some("muse-glimmer-1.5") && self.identity == MuseIdentity::Glimmer;
         if legacy
             .as_ref()
             .zip(vision_type.as_ref())
             .is_some_and(|(first, second)| first != second)
-            || legacy.as_deref().or(vision_type.as_deref()) != Some("muse-glimmer")
+            || (!temporal && projector != Some("muse-glimmer"))
         {
             return Err(invalid(
-                "Muse projector clip.projector_type or clip.vision.projector_type must declare muse-glimmer; declarations must agree",
+                "Muse projector type declarations must agree and identify a compatible vision tower",
             ));
         }
         if gguf_optional_bool(metadata, "clip.has_vision_encoder")? != Some(true) {
@@ -1546,6 +1549,13 @@ impl DecoderPolicy {
                 .collect(),
             ..official_gguf_vision(self.hidden_size)
         };
+        if temporal {
+            vision.arithmetic = VisionArithmetic::Rounded;
+            vision.temporal_patch_size = 2;
+            vision.video_pool_factor = 2;
+            vision.input_policy = VisionInputPolicy::ImagesAndVideo;
+            vision.position_layout = VisionPositionLayout::Raster;
+        }
         vision.layer_norm_eps = epsilon;
         if self.identity == MuseIdentity::Spark {
             vision.perception_normalization = PerceptionNormalization::Float32 {

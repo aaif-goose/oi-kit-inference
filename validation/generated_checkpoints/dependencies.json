@@ -1402,12 +1402,14 @@
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/muse_glimmer_gguf.rs",
       "tags": [
+        "muse-glimmer-15",
         "muse-checkpoint"
       ]
     },
     {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/muse_glimmer_gguf_layouts.json",
       "tags": [
+        "muse-glimmer-15",
         "muse-checkpoint"
       ]
     },

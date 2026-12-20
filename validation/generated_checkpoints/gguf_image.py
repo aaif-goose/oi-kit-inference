@@ -565,7 +565,11 @@ def muse(reader, tensors, meta, vision, family, audio):
     for i, name in enumerate(("vision_adapter.fc1", "vision_adapter.fc2", "vision_projection")):
         out["model." + name + ".weight"] = vision.pop(f"mm.{i}.weight")
     prefix = "model.vision_tower."
-    out[prefix + "patch_embedder.patch_embedding.weight"] = vision.pop("v.patch_embd.weight").flatten(1)
+    patch = vision.pop("v.patch_embd.weight").flatten(1)
+    if meta.get("projector_type") == "muse-glimmer-1.5":
+        cfg["vision_config"].update(patch_temporal=2, use_ij_pos_encoding=True, video_compression_ratio=4)
+        patch = torch.cat([patch, vision.pop("v.patch_embd.weight.1").flatten(1)], dim=1)
+    out[prefix + "patch_embedder.patch_embedding.weight"] = patch
     out[prefix + "patch_embedder.position_embedding_table.weight"] = vision.pop("v.position_embd.weight")
 
     def pair(src, dst):

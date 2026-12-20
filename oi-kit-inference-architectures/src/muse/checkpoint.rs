@@ -436,9 +436,7 @@ pub(crate) fn source_linear_shapes(
             }
         }
         if let Some(vision) = &args.vision_config {
-            // Validate the released image-only storage contract, including the
-            // position table and adapter widths. Flatten the declared spatial
-            // kernel without the temporal folding used by SafeTensors.
+            // The prepared matrix spans all spatial kernels in temporal order.
             for tensor in vision_gguf_layouts(vision)? {
                 if tensor.shape.len() == 2 {
                     insert(tensor.canonical, tensor.shape)?;
@@ -450,7 +448,7 @@ pub(crate) fn source_linear_shapes(
                 .map_err(|error| error.to_string())?;
             insert(
                 spatial.weight.id.as_str().into(),
-                spatial.matrix_shape.to_vec(),
+                vec![spatial.matrix_shape[0], statics.patch.input as usize],
             )?;
             if let Some(audio) = &args.audio_config {
                 for tensor in audio_gguf_layouts(audio)? {
@@ -1882,15 +1880,14 @@ pub fn gguf_plan(args: &DecoderConfig) -> Result<GgufCheckpointPlan, String> {
     .map_err(|error| error.to_string())
 }
 
-// Image-only storage extensions reference the ordinary construction slots.
+// Projector storage extensions reference the ordinary construction slots.
 fn vision_gguf_layouts(vision: &super::VisionConfig) -> Result<Vec<DeclaredGgufTensor>, String> {
     use oi_kit_inference_nn::DeclareLogicalParameters;
     let declarations = vision.declaration();
     let statics = &declarations.statics;
     if statics.position.vocabulary != 1024 || statics.adapter.up.output != 4096 {
         return Err(
-            "published Muse image-only GGUF requires 1024 position rows and a 4096-wide adapter"
-                .into(),
+            "published Muse vision GGUF requires 1024 position rows and a 4096-wide adapter".into(),
         );
     }
     let mut tensors = Vec::new();
@@ -1986,6 +1983,15 @@ fn vision_gguf_layouts(vision: &super::VisionConfig) -> Result<Vec<DeclaredGgufT
     {
         bind(projection, vec![format!("mm.{index}.weight")], true, None)?;
     }
+    if vision.temporal_patch_size == 2 {
+        let spatial = statics.spatial_source().map_err(|e| e.to_string())?;
+        tensors.push(DeclaredGgufTensor {
+            canonical: format!("{}.1", spatial.weight.id.as_str()),
+            gguf: "v.patch_embd.weight.1".into(),
+            shape: spatial.kernel_shape.to_vec(),
+            operation: TensorOperation::Dense,
+        });
+    }
     Ok(tensors)
 }
 
@@ -2013,7 +2019,7 @@ pub fn projector_gguf_name_mapping(
     Ok(names)
 }
 
-/// Builds the official image-only sibling projector GGUF catalog.
+/// Builds the official sibling projector GGUF catalog.
 pub fn projector_gguf_plan(args: &DecoderConfig) -> Result<GgufCheckpointPlan, String> {
     let vision = args
         .vision_config
@@ -2048,26 +2054,41 @@ pub fn projector_gguf_recipes<C: RecipeCatalog + ?Sized>(
     let spec = &vision.declaration().statics;
     let spatial = spec.spatial_source().map_err(|error| error.to_string())?;
     let target = spatial.weight.id.as_str();
-    let source = first_existing(catalog, [target.to_owned(), "v.patch_embd.weight".into()])
-        .ok_or_else(|| "Muse-Glimmer projector patch kernel is missing".to_owned())?;
-    let metadata = catalog
-        .tensor_metadata(&source)
-        .map_err(|error| error.to_string())?;
-    if metadata.logical_shape != spatial.kernel_shape
-        && metadata.logical_shape != spatial.matrix_shape
-    {
-        return Err(format!(
-            "Muse-Glimmer projector patch kernel has invalid shape {:?}",
-            metadata.logical_shape
-        ));
-    }
-    Ok(BTreeMap::from([(
-        target.into(),
-        DerivedWeightRecipe::Reshape {
+    let frame = |suffix: &str| -> Result<DerivedWeightRecipe, String> {
+        let source = first_existing(
+            catalog,
+            [
+                format!("{target}{suffix}"),
+                format!("v.patch_embd.weight{suffix}"),
+            ],
+        )
+        .ok_or_else(|| format!("missing Muse spatial patch kernel {suffix:?}"))?;
+        let metadata = catalog
+            .tensor_metadata(&source)
+            .map_err(|error| error.to_string())?;
+        if metadata.logical_shape != spatial.kernel_shape
+            && metadata.logical_shape != spatial.matrix_shape
+        {
+            return Err(format!(
+                "invalid Muse patch kernel shape {:?}",
+                metadata.logical_shape
+            ));
+        }
+        Ok(DerivedWeightRecipe::Reshape {
             input: Box::new(DerivedWeightRecipe::source(source, TensorSelection::Full)),
             shape: spatial.matrix_shape.to_vec(),
+        })
+    };
+    // Each GGUF kernel contains one frame in channel-major order, matching pack_muse.
+    let recipe = match vision.temporal_patch_size {
+        1 => frame("")?,
+        2 => DerivedWeightRecipe::Concatenate {
+            axis: 1,
+            inputs: vec![frame("")?, frame(".1")?],
         },
-    )]))
+        _ => return Err("unsupported Muse GGUF temporal kernel count".into()),
+    };
+    Ok(BTreeMap::from([(target.into(), recipe)]))
 }
 
 fn safetensors_aliases(source: &str, canonical: &str) -> Vec<String> {

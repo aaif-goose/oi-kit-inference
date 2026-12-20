@@ -3146,6 +3146,11 @@ impl MuseProcessorPlan {
     pub fn from_gguf_metadata(
         metadata: &HashMap<String, MetadataValue>,
     ) -> Result<Self, ProcessorPlanError> {
+        let temporal = metadata
+            .get("clip.vision.projector_type")
+            .or_else(|| metadata.get("clip.projector_type"))
+            .and_then(MetadataValue::as_str)
+            == Some("muse-glimmer-1.5");
         let image = MuseVisualSource {
             frame_timestamp_format: MuseTimestampPolicy::Tenths,
             do_resize: true,
@@ -3159,7 +3164,7 @@ impl MuseProcessorPlan {
                 "clip.vision.patch_size",
                 "Muse-Glimmer",
             )?,
-            temporal_patch_size: 1,
+            temporal_patch_size: if temporal { 2 } else { 1 },
             merge_size: required_metadata_usize(
                 metadata,
                 "clip.vision.spatial_merge_size",
@@ -3202,10 +3207,16 @@ impl MuseProcessorPlan {
             _ => return Err(invalid("clip.has_audio_encoder must be a boolean")),
         };
 
+        let mut video = image.clone();
+        if temporal {
+            video.video_compression_ratio = 4;
+            video.max_video_frame_tokens = 256;
+            video.num_frames = 600;
+        }
         Ok(Self {
-            video: image.clone(),
+            video,
             image,
-            image_only: true,
+            image_only: !temporal,
             waveform,
         })
     }
