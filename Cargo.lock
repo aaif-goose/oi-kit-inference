@@ -2801,8 +2801,11 @@ dependencies = [
  "oi-kit-inference-gguf",
  "oi-kit-inference-nn-macros",
  "pulp",
+ "rand 0.10.5",
+ "rand_chacha 0.10.0",
  "rayon",
  "rustfft",
+ "serde",
  "thiserror 2.0.21",
 ]
 

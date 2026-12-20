@@ -29,6 +29,46 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/flash_pages.metal",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/flash_merge.metal",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/packed_product.metal",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/packed_transform.metal",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-mlx/src/backend/runtime/cache/native/paged_attention.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/packed_scores.metal",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/packed_values.metal",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-core/src/cache/mechanisms.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-mlx/src/backend/runtime/cache/native.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-core/src/execution.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-architectures/src/routed_text.rs",
       "all": true
     },

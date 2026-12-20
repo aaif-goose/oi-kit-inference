@@ -265,6 +265,19 @@ pub trait LiveCacheBackend:
     /// Native dependency retained until the consumer is ordered after it.
     type Event;
 
+    /// Fuses row conversion on the selected device. Returns None for the
+    /// portable fallback. The manager retains the immutable device table
+    /// for the exact codec layout across calls on this device.
+    fn convert_kv_rows(
+        _tensor: &Self::Tensor,
+        _codec: &oi_kit_inference_nn::kv_encoding::KvRowCodec,
+        _encode: bool,
+        _table: &mut Option<Self::Tensor>,
+        _queue: &Self::Queue,
+    ) -> Result<Option<Self::Tensor>, BackendFailure> {
+        Ok(None)
+    }
+
     /// Reads tensor geometry without submitting work.
     fn shape(tensor: &Self::Tensor) -> &[i32];
     /// Reads the physical storage encoding.
@@ -436,13 +449,60 @@ impl AttentionScan {
     }
 }
 
+/// One sealed attention page and the lease protecting its physical storage.
+pub struct CacheAttentionPage<T, L> {
+    /// Absolute positions in this page.
+    pub positions: std::ops::Range<i64>,
+    /// Key and value operands in the negotiated layout.
+    pub tensors: [T; 2],
+    /// The backend retains this owner through completion or recovery.
+    pub lease: L,
+}
+
 /// Native numerical operations over the exact blocks supplied by a cache scan.
 pub trait CacheAttentionAccumulator<T, Q> {
+    /// Accept physical rows for the compressed operands on all sweeps.
+    /// Dense operands and transient suffixes are always logical tensors.
+    /// Declining keeps the ordinary decoded contract for the whole scan.
+    fn bind_packed_kv(&mut self, _binding: oi_kit_inference_nn::kv_encoding::PackedKv<T>) -> bool {
+        false
+    }
+
     /// Returns the fixed numerical sweep plan.
     fn scan(&self) -> AttentionScan;
 
     /// Prepares the next sweep of the same page ranges.
     fn begin_pass(&mut self, index: usize, queue: &Q) -> Result<(), BackendFailure>;
+
+    /// Whether this accumulator can submit several resident pages together.
+    fn supports_page_batch(&self) -> bool {
+        false
+    }
+
+    /// Page visits handled by fused split-KV attention across all sweeps.
+    fn fused_pages(&self) -> u64 {
+        0
+    }
+
+    /// Preserve page order, numerical recurrence and lease lifetimes across a
+    /// bounded group. Return the scratch estimate for the whole submission.
+    fn accumulate_pages<L: 'static>(
+        &mut self,
+        pages: Vec<CacheAttentionPage<T, L>>,
+        queue: &Q,
+    ) -> Result<u64, BackendFailure> {
+        let mut peak = 0;
+        for page in pages {
+            peak = peak.max(self.accumulate(
+                CacheAttentionInput::SealedPage,
+                page.positions,
+                page.tensors.each_ref(),
+                queue,
+                page.lease,
+            )?);
+        }
+        Ok(peak)
+    }
 
     /// Accumulates one selected block and reports its native scratch usage.
     /// Takes ownership of any source lease until native work settles.
@@ -721,10 +781,16 @@ pub trait BlockAttentionStorage: CacheTensorStorage {
 
 /// Numerical kernels and tensor operations used by portable paged attention.
 pub trait PagedKeyValueStorage:
-    BlockAttentionStorage
+    ResidentKeyValueStorage
+    + BlockAttentionStorage
     + LiveCacheSelectedReadBackend
     + LiveCacheReadSubmissionBackend<Event: 'static>
 {
+    /// Whether this queue supports append-only writes into private page capacity.
+    fn reserves_paged_tail(_queue: &Self::Queue) -> bool {
+        false
+    }
+
     /// Describes native memory for the selected paged append.
     fn describe_paged_append(
         invocation: &oi_kit_inference_nn::mechanism_memory::MechanismInvocation,

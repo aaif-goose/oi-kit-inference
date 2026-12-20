@@ -16,6 +16,7 @@ pub use oi_kit_inference_nn_macros::Parameterized;
 
 /// Ordered lookup and feedback summation over stacked codebooks.
 pub mod codebooks;
+pub mod kv_encoding;
 
 mod indexed_attention;
 mod read_only_attention;
