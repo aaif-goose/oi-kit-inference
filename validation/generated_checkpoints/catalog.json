@@ -15719,6 +15719,33 @@
       ]
     },
     {
+      "id": "muse-glimmer-15-text-safetensors-bf16",
+      "family": "muse_glimmer",
+      "profile": "muse-glimmer-mixed-attention-media",
+      "format": "safetensors",
+      "quantization": "BF16",
+      "recipe": "muse-glimmer-15-text-bf16",
+      "reference_inputs": ["image", "video", "video-sampled", "text"],
+      "tags": [
+        "muse-glimmer-15",
+        "visual-processor",
+        "muse-checkpoint",
+        "image-video"
+      ],
+      "sources": [
+        {
+          "publisher": "official",
+          "repository": "meta-models/Muse-Glimmer-1.5-30B",
+          "revision": "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json",
+            "processor_config.json"
+          ]
+        }
+      ]
+    },
+    {
       "id": "muse-glimmer-gguf-ggml-org-bf16",
       "family": "muse_glimmer",
       "profile": "muse-glimmer-gguf-text",

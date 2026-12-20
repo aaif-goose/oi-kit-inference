@@ -62,6 +62,8 @@ def prompt_processor(family, config, **components):
         vision = dict(image_processor=tr.MuseGlimmerImageProcessor, video_processor=tr.MuseGlimmerVideoProcessor)
         if family == "muse_spark":
             return bind(tr.MuseSparkProcessor, **vision, feature_extractor=tr.MuseSparkFeatureExtractor)
+        if getattr(config.vision_config, "video_compression_ratio", 1) > 1:
+            return bind(publisher_sources.glimmer15("processing").MuseGlimmerProcessor, **vision)
         return bind(tr.MuseGlimmerProcessor, **vision)
     if family.startswith("qwen") or family == "lfm3_vl":
         cls = tr.Lfm3VlProcessor if family == "lfm3_vl" else tr.Qwen3VLProcessor
@@ -350,6 +352,9 @@ class Media:
                 temporal_patch_size=vc.patch_temporal,
                 merge_size=vc.merge_size,
             )
+            if video and getattr(vc, "video_compression_ratio", 1) > 1:
+                cls = publisher_sources.glimmer15("video_processing").MuseGlimmerVideoProcessor
+                settings["video_compression_ratio"] = vc.video_compression_ratio
             if projector is not None:
                 settings.update(image_mean=projector["image_mean"], image_std=projector["image_std"])
             return cls(**(settings | options | sampling))

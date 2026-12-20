@@ -192,6 +192,7 @@ pub struct PreparedCompositeIngress<T> {
     media: Vec<IngressKind>,
     pixels: Option<T>,
     grid: Vec<(i32, i32, i32)>,
+    video: Vec<bool>,
     waveform: Option<T>,
     audio_segments: Vec<super::audio::execution::AudioSegment>,
 }
@@ -225,6 +226,7 @@ impl<T> PreparedCompositeIngress<T> {
         self.pixels.as_ref().map(|pixels| VisionInput {
             pixels,
             grid: &self.grid,
+            video: &self.video,
         })
     }
 }
@@ -249,6 +251,7 @@ where
     let mut media = Vec::with_capacity(prepared.len());
     let mut pixels = Vec::new();
     let mut grid = Vec::new();
+    let mut video = Vec::new();
     let mut waveforms = Vec::new();
     let mut audio_segments = Vec::new();
     for (part, plan) in prepared.parts().iter().zip(admitted.parts()) {
@@ -280,7 +283,9 @@ where
                     carry: super::audio::execution::AudioCarry::NewClip,
                 });
             }
-            MuseInputPartPlan::Vision { ingress, .. } => {
+            MuseInputPartPlan::Vision {
+                ingress, modality, ..
+            } => {
                 let oi_kit_inference_core::PreparedInputPayload::Tensor(value) = part.payload()
                 else {
                     return Err(Error::backend(
@@ -294,6 +299,10 @@ where
                 tokens.push(B::Tensor::full_i32(token, &[1, count], context)?);
                 media.push(IngressKind::Vision);
                 pixels.push(value.clone());
+                video.extend(std::iter::repeat_n(
+                    *modality == oi_kit_inference_core::InputModality::Video,
+                    ingress.patch_grid.len(),
+                ));
                 grid.extend_from_slice(&ingress.patch_grid);
             }
         }
@@ -313,6 +322,7 @@ where
         media,
         pixels,
         grid,
+        video,
         waveform,
         audio_segments,
     })

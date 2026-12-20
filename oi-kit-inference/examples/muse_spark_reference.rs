@@ -367,11 +367,13 @@ fn main() -> Result<(), Box<dyn Error>> {
             ]
         };
         let active_media = media.as_ref().filter(|_| step == 0);
+        let video_flags = vec![false; grid.len()];
         let input = muse::ModelInput {
             parts: &parts,
             vision: active_media.map(|(pixels, _)| muse::VisionInput {
                 pixels,
                 grid: &grid,
+                video: &video_flags,
             }),
             audio: active_media
                 .map(|(_, waveform)| muse::audio::execution::AudioInput::Continuation(waveform)),
