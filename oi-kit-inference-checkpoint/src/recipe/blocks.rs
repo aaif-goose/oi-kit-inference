@@ -90,68 +90,37 @@ impl BlockEncoding {
             .collect::<Result<Vec<_>, _>>()?;
         let output = self.infer(&meta).map_err(|_| invalid())?;
         let size = usize::try_from(output.byte_len()).map_err(|_| invalid())?;
-        let data = inputs
+        let operands = inputs
             .iter()
             .zip(&meta)
             .map(|(input, metadata)| {
-                let mut bytes = Vec::with_capacity(
-                    usize::try_from(metadata.byte_len()).map_err(|_| invalid())?,
-                );
-                fn read(
-                    x: &Recipe,
-                    source: &dyn CheckpointSource,
-                    bytes: &mut Vec<u8>,
-                ) -> Result<(), StoreError> {
-                    match x {
-                        Recipe::Source { key, selection } => {
-                            let lease = source.acquire_lease(TensorReadRequest {
-                                key: key.clone(),
-                                selection: selection.clone(),
-                                policy: ReadPolicy::RequireBounded,
-                            })?;
-                            bytes.extend_from_slice(lease.encoded_bytes().ok_or_else(|| {
-                                StoreError::InvalidPreparation(
-                                    "expected addressable packed matrix".into(),
-                                )
-                            })?);
-                        }
-                        Recipe::Concatenate { axis: 0, inputs }
-                        | Recipe::Stack { axis: 0, inputs } => {
-                            for child in inputs {
-                                read(child, source, bytes)?;
-                            }
-                        }
-                        Recipe::Reshape { input, .. } => read(input, source, bytes)?,
-                        _ => {
-                            return Err(StoreError::InvalidPreparation(
-                                "expected row-local packed matrix operands".into(),
-                            ))
-                        }
-                    }
-                    Ok(())
-                }
-                read(input, source, &mut bytes)?;
-                if bytes.len() as u64 != metadata.byte_len() {
+                let size = usize::try_from(metadata.byte_len()).map_err(|_| invalid())?;
+                let operand = Operand::read(input, source, size)?;
+                if operand.bytes()?.len() != size {
                     return Err(invalid());
                 }
-                Ok(bytes)
+                Ok(operand)
             })
+            .collect::<Result<Vec<_>, _>>()?;
+        let data = operands
+            .iter()
+            .map(Operand::bytes)
             .collect::<Result<Vec<_>, _>>()?;
         let half_at =
             |i: usize, j: usize| f16::from_le_bytes([data[i][2 * j], data[i][2 * j + 1]]).to_f32();
         let global = if self == Self::NvFp4 {
-            f32::from_le_bytes(data[2].as_slice().try_into().map_err(|_| invalid())?)
+            f32::from_le_bytes(data[2].try_into().map_err(|_| invalid())?)
         } else {
             1.0
         };
         if !global.is_finite() || global <= 0. {
             return Err(invalid());
         }
-        let mut bytes = Vec::with_capacity(size);
-        for (i, group) in data[0]
-            .chunks_exact(self.group() / self.per_byte())
-            .enumerate()
-        {
+        let mut bytes = vec![0u8; size];
+        let packed = self.group() / self.per_byte();
+        let decoded = self.group() * 2;
+        let decode = |(i, output): (usize, &mut [u8])| -> Result<(), StoreError> {
+            let group = &data[0][i * packed..(i + 1) * packed];
             let scale = match self {
                 Self::NvFp4 => crate::fp8::decode_e4m3(data[1][i]) * global,
                 Self::MxFp8 => 2.0_f32.powi(i32::from(data[1][i]) - 127),
@@ -165,7 +134,10 @@ impl BlockEncoding {
             if !scale.is_finite() || !offset.is_finite() {
                 return Err(invalid());
             }
-            for &b in group {
+            for (&b, pair) in group
+                .iter()
+                .zip(output.chunks_exact_mut(2 * self.per_byte()))
+            {
                 for lane in 0..self.per_byte() {
                     let q = (b >> (4 * lane)) & 15;
                     let value = match self {
@@ -182,10 +154,33 @@ impl BlockEncoding {
                     if !rounded.is_finite() {
                         return Err(invalid());
                     }
-                    bytes.extend_from_slice(&rounded.to_le_bytes());
+                    pair[2 * lane..2 * lane + 2].copy_from_slice(&rounded.to_le_bytes());
                 }
             }
+            Ok(())
+        };
+        // Disjoint output groups use the same scale index as their source.
+        // Bound each task to at least 256 KiB of work, with no worker-local
+        // matrix copies. Small tensors and non-Unix hosts decode serially.
+        #[cfg(unix)]
+        if size >= 4 * 1024 * 1024 && rayon::current_num_threads() > 1 {
+            use rayon::prelude::*;
+            bytes
+                .par_chunks_exact_mut(decoded)
+                .enumerate()
+                .with_min_len(256 * 1024 / decoded)
+                .try_for_each(decode)?;
+        } else {
+            bytes
+                .chunks_exact_mut(decoded)
+                .enumerate()
+                .try_for_each(decode)?;
         }
+        #[cfg(not(unix))]
+        bytes
+            .chunks_exact_mut(decoded)
+            .enumerate()
+            .try_for_each(decode)?;
         let key = "decoded.weight".to_owned();
         MemoryWeightStore::from_safetensors([(
             key.clone(),
@@ -198,5 +193,75 @@ impl BlockEncoding {
             selection: TensorSelection::Full,
             policy: ReadPolicy::RequireBounded,
         })
+    }
+}
+
+/// Borrow a single bounded span directly. A non-contiguous partition needs
+/// one assembled operand, with only one additional leaf lease live at a time.
+enum Operand {
+    Direct(CheckpointLease),
+    Joined(Vec<u8>),
+}
+
+impl Operand {
+    fn bytes(&self) -> Result<&[u8], StoreError> {
+        match self {
+            Self::Direct(lease) => lease.encoded_bytes().ok_or_else(|| {
+                StoreError::InvalidPreparation("expected addressable packed matrix".into())
+            }),
+            Self::Joined(bytes) => Ok(bytes),
+        }
+    }
+
+    fn acquire(
+        source: &dyn CheckpointSource,
+        key: &str,
+        selection: &TensorSelection,
+    ) -> Result<Self, StoreError> {
+        Ok(Self::Direct(source.acquire_lease(TensorReadRequest {
+            key: key.to_owned(),
+            selection: selection.clone(),
+            policy: ReadPolicy::RequireBounded,
+        })?))
+    }
+
+    fn read(
+        input: &Recipe,
+        source: &dyn CheckpointSource,
+        size: usize,
+    ) -> Result<Self, StoreError> {
+        match input {
+            Recipe::Source { key, selection } => Self::acquire(source, key, selection),
+            Recipe::Reshape { input, .. } => Self::read(input, source, size),
+            _ => {
+                let mut bytes = Vec::with_capacity(size);
+                Self::append(input, source, &mut bytes)?;
+                Ok(Self::Joined(bytes))
+            }
+        }
+    }
+
+    fn append(
+        input: &Recipe,
+        source: &dyn CheckpointSource,
+        bytes: &mut Vec<u8>,
+    ) -> Result<(), StoreError> {
+        match input {
+            Recipe::Source { key, selection } => {
+                bytes.extend_from_slice(Self::acquire(source, key, selection)?.bytes()?)
+            }
+            Recipe::Concatenate { axis: 0, inputs } | Recipe::Stack { axis: 0, inputs } => {
+                for child in inputs {
+                    Self::append(child, source, bytes)?;
+                }
+            }
+            Recipe::Reshape { input, .. } => Self::append(input, source, bytes)?,
+            _ => {
+                return Err(StoreError::InvalidPreparation(
+                    "expected row-local packed matrix operands".into(),
+                ))
+            }
+        }
+        Ok(())
     }
 }
