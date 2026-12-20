@@ -15746,6 +15746,61 @@
       ]
     },
     {
+      "id": "muse-glimmer-gguf-15-q4-k",
+      "family": "muse_glimmer",
+      "profile": "muse-glimmer-gguf-text",
+      "format": "gguf",
+      "quantization": "Q4_K",
+      "recipe": "muse-glimmer-gguf-15-q4-k",
+      "reference_inputs": [
+        "text"
+      ],
+      "tags": [
+        "muse-checkpoint",
+        "muse-glimmer-15"
+      ],
+      "sources": [
+        {
+          "publisher": "official",
+          "repository": "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+          "revision": "916bf4e6737f6e99751310a7d4c569f21da516aa",
+          "files": [
+            "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "muse-glimmer-projector-15",
+      "family": "muse_glimmer",
+      "profile": "muse-glimmer-gguf-projector",
+      "format": "gguf",
+      "quantization": "Q4_1/Q8_0",
+      "recipe": "muse-glimmer-projector-15",
+      "reference_inputs": [
+        "image",
+        "video",
+        "video-sampled"
+      ],
+      "tags": [
+        "visual-processor",
+        "image-video",
+        "muse-checkpoint",
+        "muse-glimmer-15"
+      ],
+      "sources": [
+        {
+          "publisher": "official",
+          "repository": "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+          "revision": "916bf4e6737f6e99751310a7d4c569f21da516aa",
+          "files": [
+            "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+            "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf"
+          ]
+        }
+      ]
+    },
+    {
       "id": "muse-glimmer-gguf-ggml-org-bf16",
       "family": "muse_glimmer",
       "profile": "muse-glimmer-gguf-text",
