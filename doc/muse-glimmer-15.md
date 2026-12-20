@@ -108,6 +108,25 @@ comparisons. Its 1.5 media reference pins Transformers revision
 `db29288bb61f29535a855fa8611cf7c6d4b2c74e`. Generated results are separate
 from the released-weight measurements above.
 
+The generated INT4 target with DFlash2 passes MLX CPU Ring loopback with
+two tensor ranks, two pipeline stages and combined 2×2 execution. Each
+rank compares seven speculative rounds with 17 rejected proposals and
+checks committed output against target-only generation. This exercises
+rollback on one host. It provides no evidence for accepted proposals
+across ranks or physical multi-GPU execution.
+
+Use the [generated checkpoint environment](../validation/VALIDATION.md)
+and set `OI_REFERENCE_PYTHON` to its Python executable.
+
+```sh
+cargo build --locked --profile conformance -p oi-kit-inference --no-default-features \
+  --features mlx,distributed,image,audio,tensor-capture --example generated_checkpoint
+for topology in 2x1x1 1x2x1 2x2x1; do
+  target/conformance/examples/generated_checkpoint muse-glimmer-15-draft-int4 \
+    --backend mlx --device cpu:0 --ring "$topology" || exit 1
+done
+```
+
 For the same GGUF target and prompt, teacher-forced continuation
 `100,200,300,400` gives greedy IDs `946,2325,200,858,198` and maximum absolute
 error 0.00006009 over the five compared rows. Replace `--decode-steps 4` with

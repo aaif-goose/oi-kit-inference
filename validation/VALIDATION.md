@@ -870,8 +870,12 @@ It records admission separately from end-to-end session execution.
 
 Generated-checkpoint CI runs every selected case on a single device.
 The `ring-loopback` tag marks cases that also support an optional local
-two-rank run. Three Flash Next DFlash2 GGUF and six VoiceChat facade cases
-use tensor parallelism. The two Qwen3.5 GGUF cases with an attached MTP
+two-rank run. The Glimmer 1.5 INT4 DFlash2 case, three Flash Next DFlash2
+GGUF cases and six VoiceChat facade cases use tensor parallelism.
+Glimmer shares a single generated target and draft across ranks and compares
+target-only and assisted generation. Its single-rank run also checks media
+and selector scores against the publisher reference.
+The two Qwen3.5 GGUF cases with an attached MTP
 tail also carry `ring-pipeline`. Their two stages run controlled speculative
 generation against the target to verify that both ranks own the shared
 normalization and vocabulary parameters. The ordinary run independently
