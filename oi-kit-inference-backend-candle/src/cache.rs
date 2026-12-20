@@ -47,6 +47,8 @@ pub struct CandleCacheBuffer {
 /// Immutable storage for a visible key/value prefix and reserved capacity.
 #[derive(Clone, Debug)]
 pub struct CandleCachePrefix {
+    // Each suffix is written at most once, even across cloned checkpoints.
+    frontier: std::sync::Arc<std::sync::atomic::AtomicI32>,
     backing: CandleTensor,
     length: i32,
 }
@@ -137,6 +139,55 @@ impl LiveCacheBackend for CandleCacheStorage {
     type Device = CandleCacheDevice;
     type Queue = CandleContext;
     type Event = ();
+
+    #[cfg(feature = "metal")]
+    fn convert_kv_rows(
+        tensor: &Self::Tensor,
+        codec: &oi_kit_inference_nn::kv_encoding::KvRowCodec,
+        encode: bool,
+        table: &mut Option<Self::Tensor>,
+        queue: &Self::Queue,
+    ) -> Result<Option<Self::Tensor>, BackendFailure> {
+        use crate::metal::{size, Launch};
+        if !tensor.value.device().is_metal() {
+            return Ok(None);
+        }
+        queue.validate_tensor_device(tensor)?;
+        let Some((shape, rows)) = codec
+            .native_shape(Self::shape(tensor), &Self::dtype(tensor), encode)
+            .map_err(BackendFailure::from_error)?
+        else {
+            return Ok(None);
+        };
+        let (dtype, pack, unpack) = match codec.header()[2] {
+            1 => (DType::F32, "kv_pack_f32", "kv_unpack_f32"),
+            2 => (DType::F16, "kv_pack_f16", "kv_unpack_f16"),
+            _ => (DType::BF16, "kv_pack_bf16", "kv_unpack_bf16"),
+        };
+        if table.is_none() {
+            let values = codec.transform_table();
+            *table = Some(
+                CandleTensor::from_f32_slice(&values, &[values.len() as i32], queue)
+                    .map_err(BackendFailure::from_error)?,
+            );
+        }
+        let params = table.as_ref().unwrap();
+        queue.validate_tensor_device(params)?;
+        let shape =
+            candle_core::Shape::from(shape.into_iter().map(|x| x as usize).collect::<Vec<_>>());
+        CandleTensor::wrap(
+            Launch {
+                kernel: if encode { pack } else { unpack },
+                shape: &shape,
+                dtype: if encode { DType::U8 } else { dtype },
+                grid: size(rows as usize * 32),
+                group: 32,
+            }
+            .binary(&tensor.value, &params.value, []),
+        )
+        .map(Some)
+        .map_err(BackendFailure::from_error)
+    }
 
     fn shape(tensor: &CandleTensor) -> &[i32] {
         tensor.shape()
@@ -432,14 +483,21 @@ impl ResidentKeyValueStorage for CandleCacheStorage {
         let backing = if capacity == length {
             Self::compact_tokens(tensor, queue)?
         } else {
+            // Padding a strided view can return a transposed concatenation.
+            // A reserved suffix needs a contiguous destination for slice_set.
             CandleTensor::wrap(
                 tensor
                     .value
-                    .pad_with_zeros(2, 0, (capacity - length) as usize),
+                    .pad_with_zeros(2, 0, (capacity - length) as usize)
+                    .and_then(|padded| padded.contiguous()),
             )
             .map_err(BackendFailure::from_error)?
         };
-        Ok(CandleCachePrefix { backing, length })
+        Ok(CandleCachePrefix {
+            backing,
+            length,
+            frontier: std::sync::Arc::new(std::sync::atomic::AtomicI32::new(length)),
+        })
     }
 
     fn append_prefixes<const N: usize>(
@@ -450,6 +508,37 @@ impl ResidentKeyValueStorage for CandleCacheStorage {
         appends
             .into_iter()
             .map(|(prefix, update)| {
+                use std::sync::atomic::Ordering;
+                let count = update.dim(2);
+                if Self::can_append_prefix_without_copy(prefix, count) {
+                    queue.validate_tensor_device(update)?;
+                    queue.validate_tensor_device(&prefix.backing)?;
+                    let end = prefix.length + count;
+                    if prefix
+                        .frontier
+                        .compare_exchange(prefix.length, end, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        let src = update
+                            .value
+                            .contiguous()
+                            .map_err(|e| BackendFailure::from_error(Error::other_source(e)))?;
+                        let written =
+                            prefix
+                                .backing
+                                .value
+                                .slice_set(&src, 2, prefix.length as usize);
+                        if let Err(error) = queue.synchronize() {
+                            queue.quarantine((src, prefix.clone(), update.clone()));
+                            return Err(error);
+                        }
+                        written.map_err(|e| BackendFailure::from_error(Error::other_source(e)))?;
+                        return Ok(CandleCachePrefix {
+                            length: end,
+                            ..prefix.clone()
+                        });
+                    }
+                }
                 let committed = Self::prefix_view(prefix, queue)?;
                 let joined = Self::concatenate_tokens(&[&committed, update], 2, queue)?;
                 Self::new_prefix(&joined, capacity, queue)
@@ -474,6 +563,7 @@ impl ResidentKeyValueStorage for CandleCacheStorage {
         }
         Ok(CandleCachePrefix {
             backing: prefix.backing.clone(),
+            frontier: prefix.frontier.clone(),
             length,
         })
     }
@@ -490,8 +580,14 @@ impl ResidentKeyValueStorage for CandleCacheStorage {
             * (capacity - prefix.length as u64)
     }
 
-    fn can_append_prefix_without_copy(_: &Self::Prefix, _: i32) -> bool {
-        false
+    fn can_append_prefix_without_copy(prefix: &Self::Prefix, count: i32) -> bool {
+        prefix.backing.value.device().is_metal()
+            && count > 0
+            && prefix.length == prefix.frontier.load(std::sync::atomic::Ordering::Acquire)
+            && prefix
+                .length
+                .checked_add(count)
+                .is_some_and(|n| n <= Self::prefix_capacity(prefix))
     }
 }
 

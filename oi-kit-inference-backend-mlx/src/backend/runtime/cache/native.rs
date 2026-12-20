@@ -86,6 +86,86 @@ impl LiveCacheBackend for MlxCacheBackend {
     type Queue = Stream;
     type Event = Event;
 
+    #[cfg(all(feature = "metal", not(feature = "cuda")))]
+    fn convert_kv_rows(
+        tensor: &Self::Tensor,
+        codec: &oi_kit_inference_nn::kv_encoding::KvRowCodec,
+        encode: bool,
+        table: &mut Option<Self::Tensor>,
+        queue: &Self::Queue,
+    ) -> Result<Option<Self::Tensor>, BackendFailure> {
+        use safemlx::fast::{CustomKernelConfig, MetalKernel};
+        use std::cell::RefCell;
+        thread_local! { static KERNELS:RefCell<[Option<MetalKernel>;2]>=const{RefCell::new([None,None])}; }
+        if queue
+            .get_device()
+            .and_then(|d| d.get_type())
+            .map_err(BackendFailure::from_error)?
+            != DeviceType::Gpu
+        {
+            return Ok(None);
+        }
+        let Some((shape, rows)) = codec
+            .native_shape(tensor.shape(), &Self::dtype(tensor), encode)
+            .map_err(BackendFailure::from_error)?
+        else {
+            return Ok(None);
+        };
+        let params = table.get_or_insert_with(|| {
+            let values = codec.transform_table();
+            Array::from_slice(&values, &[values.len() as i32])
+        });
+        let dtype = match codec.header()[2] {
+            1 => Dtype::Float32,
+            2 => Dtype::Float16,
+            _ => Dtype::Bfloat16,
+        };
+        let config = CustomKernelConfig::new()
+            .with_grid([rows * 32, 1, 1])
+            .with_thread_group([32, 1, 1])
+            .with_output_arg(shape, if encode { Dtype::Uint8 } else { dtype });
+        KERNELS
+            .with_borrow_mut(|kernels| {
+                let kernel = &mut kernels[usize::from(encode)];
+                if kernel.is_none() {
+                    let (name, body) = if encode {
+                        (
+                            "kv_pack_rows",
+                            r#"
+                    threadgroup float a[512], b[512]; threadgroup uint c[512];
+                    uint id=thread_position_in_grid.x;
+                    kv_pack(input,params,output,id/32,id%32,a,b,c);
+                "#,
+                        )
+                    } else {
+                        (
+                            "kv_unpack_rows",
+                            r#"
+                    threadgroup float a[512], b[512];
+                    uint id=thread_position_in_grid.x;
+                    kv_unpack(input,params,output,id/32,id%32,a,b);
+                "#,
+                        )
+                    };
+                    *kernel = Some(MetalKernel::new(
+                        name,
+                        ["input", "params"],
+                        ["output"],
+                        body,
+                        oi_kit_inference_nn::kv_encoding::METAL_SOURCE,
+                        true,
+                        false,
+                    )?);
+                }
+                kernel
+                    .as_ref()
+                    .unwrap()
+                    .apply_one_device([tensor, &*params], &config, queue)
+            })
+            .map(Some)
+            .map_err(BackendFailure::from_error)
+    }
+
     fn shape(tensor: &Array) -> &[i32] {
         tensor.shape()
     }
