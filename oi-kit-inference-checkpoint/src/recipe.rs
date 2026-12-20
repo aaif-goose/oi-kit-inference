@@ -1812,6 +1812,35 @@ fn push_selection(
     }
     match recipe {
         DerivedWeightRecipe::DecodeBlocks { format, inputs } => {
+            // A row-parallel shard may cut through a quantization group. Read
+            // the enclosing groups and trim only after applying their scales.
+            if let TensorSelection::Range {
+                axis: 1,
+                start,
+                end,
+            } = selection
+            {
+                let group = format.group();
+                let first = start / group * group;
+                let last = end
+                    .checked_next_multiple_of(group)
+                    .ok_or(RecipeError::ArithmeticOverflow("packed column range"))?;
+                if first != start || last != end {
+                    let aligned = TensorSelection::Range {
+                        axis: 1,
+                        start: first,
+                        end: last,
+                    };
+                    return Ok(DerivedWeightRecipe::Select {
+                        input: Box::new(push_selection(recipe, store, aligned)?),
+                        selection: TensorSelection::Range {
+                            axis: 1,
+                            start: start - first,
+                            end: end - first,
+                        },
+                    });
+                }
+            }
             let inputs = inputs
                 .iter()
                 .enumerate()
@@ -1826,9 +1855,7 @@ fn push_selection(
                             axis: 1,
                             start,
                             end,
-                        } if start.is_multiple_of(format.group())
-                            && end.is_multiple_of(format.group()) =>
-                        {
+                        } => {
                             let divisor = if index == 0 {
                                 format.per_byte()
                             } else {
