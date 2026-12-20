@@ -129,6 +129,10 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-checkpoint/src/recipe/blocks.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-checkpoint/src/gguf_store/decoded_view.rs",
       "tags": ["qwen4-exp-packed-recurrent-output"]
     },

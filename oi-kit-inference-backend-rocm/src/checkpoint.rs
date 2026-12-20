@@ -302,7 +302,8 @@ fn preflight_catalog(
                 DerivedWeightRecipe::Source { key, .. } => {
                     validate_source(encoding(key).map_err(Error::from)?)?;
                 }
-                DerivedWeightRecipe::Reshape { .. }
+                DerivedWeightRecipe::DecodeBlocks { .. }
+                | DerivedWeightRecipe::Reshape { .. }
                 | DerivedWeightRecipe::Transpose { .. }
                 | DerivedWeightRecipe::SubtractOne { .. }
                 | DerivedWeightRecipe::Concatenate { .. }

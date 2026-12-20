@@ -134,7 +134,8 @@ fn validate_recipe_node(
                 "checkpoint source requires an unsupported encoding",
             )),
         },
-        DerivedWeightRecipe::Reshape { .. }
+        DerivedWeightRecipe::DecodeBlocks { .. }
+        | DerivedWeightRecipe::Reshape { .. }
         | DerivedWeightRecipe::Transpose { .. }
         | DerivedWeightRecipe::SubtractOne { .. }
         | DerivedWeightRecipe::Concatenate { .. }

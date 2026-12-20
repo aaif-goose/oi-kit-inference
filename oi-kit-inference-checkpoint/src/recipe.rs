@@ -802,10 +802,18 @@ impl RecipeMetadata {
     }
 }
 
+mod blocks;
+pub use blocks::BlockEncoding;
+
 /// Typed operations needed to derive a runtime parameter from checkpoint tensors.
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
 #[allow(missing_docs)]
 pub enum DerivedWeightRecipe {
+    /// Decode row-local block storage and its companions into one BF16 matrix.
+    DecodeBlocks {
+        format: BlockEncoding,
+        inputs: Vec<Self>,
+    },
     /// Decode E4M3 finite-number bytes and multiply by one positive F32 scalar.
     /// Activations remain outside this checkpoint-only transformation.
     DecodeTensorFp8 {
@@ -909,7 +917,9 @@ impl DerivedWeightRecipe {
             Self::DecodeTensorFp8 { weight, scale } | Self::ScaleF32 { weight, scale } => {
                 ([Some(weight), Some(scale)], &[])
             }
-            Self::Concatenate { inputs, .. } | Self::Stack { inputs, .. } => ([None, None], inputs),
+            Self::DecodeBlocks { inputs, .. }
+            | Self::Concatenate { inputs, .. }
+            | Self::Stack { inputs, .. } => ([None, None], inputs),
             Self::DecodeAffine { operands, .. } => ([None, None], operands.as_slice()),
             Self::Select { input, .. }
             | Self::Reshape { input, .. }
@@ -1235,6 +1245,21 @@ impl DerivedWeightRecipe {
                     RecipeError::ArithmeticOverflow("unary recipe peak materialization bytes"),
                 )?))
             }
+            Self::DecodeBlocks { inputs, .. } => inputs.iter().try_fold(
+                output_bytes
+                    .checked_mul(2)
+                    .ok_or(RecipeError::InvalidBlockEncoding)?,
+                |bytes, child| {
+                    bytes
+                        .checked_add(
+                            child
+                                .peak_materialization_bytes(catalog)?
+                                .checked_mul(2)
+                                .ok_or(RecipeError::InvalidBlockEncoding)?,
+                        )
+                        .ok_or(RecipeError::InvalidBlockEncoding)
+                },
+            ),
             Self::DecodeAffine { operands, .. } => {
                 let output_and_workspace = output_bytes
                     .checked_mul(2)
@@ -1332,6 +1357,27 @@ impl DerivedWeightRecipe {
                     return Err(RecipeError::InvalidF32Scale);
                 }
                 Ok(weight)
+            }
+            Self::DecodeBlocks { format, inputs } => {
+                fn row_source(node: &DerivedWeightRecipe) -> bool {
+                    match node {
+                        DerivedWeightRecipe::Source { .. } => true,
+                        DerivedWeightRecipe::Reshape { input, .. } => row_source(input),
+                        DerivedWeightRecipe::Concatenate { axis: 0, inputs }
+                        | DerivedWeightRecipe::Stack { axis: 0, inputs } => {
+                            inputs.iter().all(row_source)
+                        }
+                        _ => false,
+                    }
+                }
+                if !inputs.iter().all(row_source) {
+                    return Err(RecipeError::InvalidBlockEncoding);
+                }
+                let meta = inputs
+                    .iter()
+                    .map(|x| x.infer_erased(catalog))
+                    .collect::<Result<Vec<_>, _>>()?;
+                format.infer(&meta)
             }
             Self::DecodeAffine { format, operands } => {
                 let [weight, scales, biases] = operands.as_ref();
@@ -1523,6 +1569,10 @@ fn selected_shape(
 
 fn expand_indexed_sources(recipe: DerivedWeightRecipe) -> DerivedWeightRecipe {
     match recipe {
+        DerivedWeightRecipe::DecodeBlocks { format, inputs } => DerivedWeightRecipe::DecodeBlocks {
+            format,
+            inputs: inputs.into_iter().map(expand_indexed_sources).collect(),
+        },
         DerivedWeightRecipe::DecodeAffine { format, operands } => {
             let [weight, scales, biases] = *operands;
             DerivedWeightRecipe::DecodeAffine {
@@ -1631,6 +1681,13 @@ fn normalize_bounded_source_ranges(
     store: &dyn RecipeCatalog,
 ) -> Result<DerivedWeightRecipe, RecipeError> {
     Ok(match recipe {
+        DerivedWeightRecipe::DecodeBlocks { format, inputs } => DerivedWeightRecipe::DecodeBlocks {
+            format,
+            inputs: inputs
+                .into_iter()
+                .map(|x| normalize_bounded_source_ranges(x, store))
+                .collect::<Result<_, _>>()?,
+        },
         DerivedWeightRecipe::DecodeAffine { format, operands } => {
             let [weight, scales, biases] = *operands;
             DerivedWeightRecipe::DecodeAffine {
@@ -1754,6 +1811,45 @@ fn push_selection(
         return Ok(recipe.clone());
     }
     match recipe {
+        DerivedWeightRecipe::DecodeBlocks { format, inputs } => {
+            let inputs = inputs
+                .iter()
+                .enumerate()
+                .map(|(index, child)| {
+                    if index == 2 && *format == BlockEncoding::NvFp4 {
+                        return Ok(child.clone());
+                    }
+                    let selected = match &selection {
+                        TensorSelection::Range { axis: 0, .. }
+                        | TensorSelection::Indices { axis: 0, .. } => selection.clone(),
+                        TensorSelection::Range {
+                            axis: 1,
+                            start,
+                            end,
+                        } if start.is_multiple_of(format.group())
+                            && end.is_multiple_of(format.group()) =>
+                        {
+                            let divisor = if index == 0 {
+                                format.per_byte()
+                            } else {
+                                format.group()
+                            };
+                            TensorSelection::Range {
+                                axis: 1,
+                                start: start / divisor,
+                                end: end / divisor,
+                            }
+                        }
+                        _ => return Err(RecipeError::InvalidBlockEncoding),
+                    };
+                    push_selection(child, store, selected)
+                })
+                .collect::<Result<_, _>>()?;
+            Ok(DerivedWeightRecipe::DecodeBlocks {
+                format: *format,
+                inputs,
+            })
+        }
         DerivedWeightRecipe::DecodeAffine { format, operands } => {
             let axis = match &selection {
                 TensorSelection::Range { axis, .. } | TensorSelection::Indices { axis, .. } => {
@@ -2564,6 +2660,9 @@ fn element_count(shape: &[usize], context: &'static str) -> Result<u64, RecipeEr
 #[derive(Debug, Clone, thiserror::Error)]
 #[allow(missing_docs)]
 pub enum RecipeError {
+    /// A packed matrix and its companion tensors do not form complete groups.
+    #[error("invalid packed matrix geometry, dtype, or group selection")]
+    InvalidBlockEncoding,
     #[error("4-bit word widening requires a U32 matrix")]
     InvalidFourBitWordSource,
     #[error("MXFP4 word lowering requires a terminal F4 source or view with a nonzero width divisible by 8")]

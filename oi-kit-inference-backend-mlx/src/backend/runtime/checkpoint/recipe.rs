@@ -333,7 +333,8 @@ pub(crate) fn preflight_mlx_recipe_metadata<C: RecipeCatalog + ?Sized>(
                 | DerivedWeightRecipe::View { dtype, .. } => {
                     mlx_dtype(dtype)?;
                 }
-                DerivedWeightRecipe::Reshape { .. }
+                DerivedWeightRecipe::DecodeBlocks { .. }
+                | DerivedWeightRecipe::Reshape { .. }
                 | DerivedWeightRecipe::WidenFourBitWords { .. }
                 | DerivedWeightRecipe::ReciprocalF32Scale { .. }
                 | DerivedWeightRecipe::NegLog { .. }
@@ -482,7 +483,9 @@ impl RecipeExecution for MlxRecipeExecution<'_> {
         let mut operands = operands.into_iter();
         let mut next = || operands.next().expect("validated recipe operand");
         match recipe {
-            Source { .. } => unreachable!("source nodes use the import callback"),
+            Source { .. } | DecodeBlocks { .. } => {
+                unreachable!("source nodes use the import callback")
+            }
             Select { selection, .. } => {
                 let array = next();
                 match selection {
