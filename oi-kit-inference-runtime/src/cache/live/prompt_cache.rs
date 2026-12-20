@@ -117,6 +117,11 @@ pub struct CacheRestore<M: LiveCacheBackend> {
 impl<M: LiveCacheBackend> CacheRestore<M> {
     /// Starts constructing a cache for restored pages.
     pub fn new(options: PagedCacheOptions, stream: &Queue<M>) -> Result<Self, CacheResidencyError> {
+        if !options.kv_compression().is_dense() {
+            return Err(CacheResidencyError::ArrayMismatch(
+                "prompt import requires dense KV storage".into(),
+            ));
+        }
         let manager = CacheResidencyManager::new(options)?;
         manager.bind_transfer_device(stream)?;
         Ok(Self {
@@ -206,6 +211,7 @@ impl<M: LiveCacheBackend> PromptCacheBlockRestore for CacheRestore<M> {
             };
             let mut state = self.manager.lock()?;
             let record = CacheBlockRecord {
+                kv_layout: None,
                 publication: next_page_publication(),
                 physical: LiveCacheBlockStorage::disk(
                     id.clone(),
@@ -358,6 +364,11 @@ impl<M: LiveCacheBackend> CacheResidencyManager<M> {
         descriptor: &PromptCacheDescriptor,
         state_arrays: Vec<PromptCacheStateArray<M::Tensor>>,
     ) -> Result<CacheExport<M>, CacheResidencyError> {
+        if !self.options().kv_compression().is_dense() {
+            return Err(CacheResidencyError::ArrayMismatch(
+                "prompt export requires dense KV storage".into(),
+            ));
+        }
         let (records, unsealed_streams, device) = {
             let state = self.lock()?;
             let mut records = Vec::new();

@@ -206,7 +206,7 @@ const CACHE_DTYPES: [(StoredDtype, &str, u64); 14] = [
     (StoredDtype::C64, "Complex64", 8),
 ];
 
-fn dtype_name(dtype: StoredDtype) -> Result<&'static str, CacheResidencyError> {
+pub(super) fn dtype_name(dtype: StoredDtype) -> Result<&'static str, CacheResidencyError> {
     CACHE_DTYPES
         .iter()
         .find_map(|(encoding, name, _)| (*encoding == dtype).then_some(*name))
@@ -508,6 +508,7 @@ mod acquisition;
 mod io;
 mod lifecycle;
 pub(crate) use lifecycle::catalog_metadata_bytes;
+mod encoding;
 mod persistence;
 pub(crate) mod prompt_cache;
 mod reporting;

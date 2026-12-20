@@ -34,7 +34,19 @@ impl<M: LiveCacheBackend> CacheResidencyManager<M> {
         if self.options().process_sampling_enabled() {
             sample_process::<M>(&mut state.telemetry.report);
         }
-        Ok(state.telemetry.report.clone())
+        let mut report = state.telemetry.report.clone();
+        drop(state);
+        let tables = self
+            .inner
+            .kv_tables
+            .lock()
+            .map_err(|_| CacheResidencyError::ManagerPoisoned)?;
+        report.kv_direct_blocks = tables.direct;
+        report.kv_fused_pages = tables.fused;
+        report.kv_transform_bytes = tables.bytes;
+        report.kv_native_conversions = tables.native;
+        report.kv_host_conversions = tables.host;
+        Ok(report)
     }
 
     /// Records selected reads immediately; later failures do not erase activity.

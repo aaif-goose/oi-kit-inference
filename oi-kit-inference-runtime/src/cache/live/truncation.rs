@@ -38,7 +38,11 @@ impl<M: LiveCacheBackend> PreparedTruncation<M> {
         let mut change = Self::tail(stream, MutableCacheTail { bytes: 0, end });
         change.trim_pages = true;
         if let Some((lease, arrays)) = crossing {
-            validate_block_arrays::<M>(&arrays, end - lease.id().start)?;
+            validate_block_arrays::<M>(
+                &arrays,
+                end - lease.id().start,
+                lease.manager.options().kv_compression(),
+            )?;
             M::settle_tensors(&arrays.arrays())?;
             change.replacement = Some(Replacement {
                 id: CacheBlockId {
@@ -174,6 +178,10 @@ impl<M: LiveCacheBackend> CacheResidencyManager<M> {
                 change.stream,
                 change.tail,
             );
+            let kv_layout = change
+                .lease
+                .as_ref()
+                .and_then(|lease| state.blocks[lease.id()].kv_layout);
             for (id, _) in removed {
                 state.blocks.remove(&id);
             }
@@ -190,6 +198,7 @@ impl<M: LiveCacheBackend> CacheResidencyManager<M> {
                 state.blocks.insert(
                     id,
                     CacheBlockRecord {
+                        kv_layout,
                         physical,
                         publication: replacement.publication,
                         bytes: replacement.bytes,
