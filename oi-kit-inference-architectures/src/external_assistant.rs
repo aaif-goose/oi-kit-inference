@@ -783,6 +783,13 @@ impl ExternalAssistantArchitecture for MuseAssistantArchitecture {
     ) -> &AssistantParameterDeclarations {
         definition.parameter_declarations()
     }
+    fn source_recipes(
+        definition: &Self::ParameterDefinition,
+        _catalog: &dyn RecipeCatalog,
+    ) -> Result<BTreeMap<String, oi_kit_inference_checkpoint::recipe::DerivedWeightRecipe>, String>
+    {
+        definition.packed_recipes()
+    }
 }
 
 /// Fully inspected, architecture-typed assistant materialization input.
@@ -2187,7 +2194,13 @@ where
     let mut tasks = Vec::new();
     for (name, declared) in &declarationss.parameters {
         let source_extension = admitted.extensions.get(name);
-        let (sources, source_shape, encoding, derived) = if let Some(key) = admitted.resolve(name) {
+        // A packed operand may have the same name as its logical output.
+        let direct = admitted.resolve(name).filter(|_| {
+            !source_extension.is_some_and(|c| {
+                c.role == oi_kit_inference_checkpoint::schema::TensorRole::RecipeInput
+            })
+        });
+        let (sources, source_shape, encoding, derived) = if let Some(key) = direct {
             let source = store
                 .source_metadata(&key)
                 .map_err(|error| error.to_string())?;

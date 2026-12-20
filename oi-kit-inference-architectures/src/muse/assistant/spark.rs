@@ -60,6 +60,7 @@ enum DraftSource {
 /// Normalized released geometry without backend tensors or inference policy.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SparkAssistantConfig {
+    pub(crate) package: Option<crate::muse::checkpoint::packed::Package>,
     identity: SparkAssistantIdentity,
     equation: SparkAssistantEquation,
     proposal_layout: ProposalLayout,
@@ -82,10 +83,45 @@ pub struct SparkAssistantConfig {
 
 /// Invalid source declaration or incompatible assistant/target pairing.
 #[derive(Debug, thiserror::Error)]
-#[error("invalid Muse Spark assistant: {0}")]
+#[error("invalid Muse assistant: {0}")]
 pub struct SparkAssistantError(String);
 
 impl SparkAssistantConfig {
+    // Both serializations declare the same convolution, attention and selector geometry.
+    // The target binding independently checks the shared dimensions.
+    fn checked_geometry(self) -> Result<Self, SparkAssistantError> {
+        if !self.glimmer() {
+            return Ok(self);
+        }
+        let widths = [
+            self.hidden,
+            self.intermediate,
+            self.query_heads,
+            self.kv_heads,
+            self.head_dim,
+            self.context,
+            self.window,
+            self.vocabulary,
+        ];
+        if widths.iter().any(|&v| v == 0 || v > i32::MAX as usize)
+            || !self.hidden.is_multiple_of(16)
+            || !self.intermediate.is_multiple_of(16)
+            || !self.query_heads.is_multiple_of(self.kv_heads)
+            || !self.head_dim.is_multiple_of(2)
+            || self.window > self.context
+            || self.vocabulary < 16
+            || self.mask_token as usize >= self.vocabulary
+            || (self.vocabulary == 202048 || self.hidden == 6656)
+                && (widths != [6656, 19968, 32, 8, 128, 1048576, 2048, 202048]
+                    || self.mask_token != 201818)
+        {
+            return Err(SparkAssistantError(
+                "invalid Glimmer DFlash2 dimensions or mask".into(),
+            ));
+        }
+        Ok(self)
+    }
+
     /// Recognizes an authoritative assistant declaration before ordinary target discovery.
     /// Complete parsing still validates the exact marker, model type and geometry.
     pub fn declared_by(value: &Value) -> bool {
@@ -151,6 +187,10 @@ impl SparkAssistantConfig {
             .ok_or_else(|| fail("draft policy is absent"))?;
         let glimmer = identity == SparkAssistantIdentity::DFlash2
             && value.get("num_target_layers").and_then(Value::as_u64) == Some(52);
+        let hidden = integer(value, "hidden_size")?;
+        let vocabulary = integer(value, "vocab_size")?;
+        let context = integer(value, "max_position_embeddings")?;
+        let window = integer(value, "sliding_window")?;
         let (
             equation,
             proposal_layout,
@@ -242,7 +282,6 @@ impl SparkAssistantConfig {
                     ("conv_kernel_size", 2.into()),
                     ("selector_rank", 256.into()),
                     ("selector_top_k", 16.into()),
-                    ("mask_token_id", 201818.into()),
                     ("target_layer_ids", serde_json::json!([1, 13, 25, 37, 49])),
                 ] {
                     exact(nested, name, expected)?;
@@ -271,12 +310,13 @@ impl SparkAssistantConfig {
                         top_k: 16,
                     },
                     ProposalLayout::AnchorThenMasks,
-                    19968,
-                    32,
-                    8,
-                    128,
+                    integer(value, "intermediate_size")?,
+                    integer(value, "num_attention_heads")?,
+                    integer(value, "num_key_value_heads")?,
+                    integer(value, "head_dim")?,
                     16,
-                    201818,
+                    u32::try_from(integer(nested, "mask_token_id")?)
+                        .map_err(|_| fail("invalid mask token"))?,
                     vec![1, 13, 25, 37, 49],
                 )
             }
@@ -321,19 +361,23 @@ impl SparkAssistantConfig {
                 )
             }
         };
-        for (name, expected) in [
-            ("hidden_size", if glimmer { 6656 } else { 8192 }),
-            ("intermediate_size", intermediate),
-            ("num_hidden_layers", 5),
-            ("num_attention_heads", query_heads),
-            ("num_key_value_heads", kv_heads),
-            ("head_dim", head_dim),
-            ("vocab_size", 202048),
-            ("max_position_embeddings", 1048576),
-            ("sliding_window", 2048),
-        ] {
-            if integer(value, name)? != expected {
-                return Err(fail(&format!("{name} differs from the released geometry")));
+        if integer(value, "num_hidden_layers")? != 5 {
+            return Err(fail("expected five assistant layers"));
+        }
+        if !glimmer {
+            for (name, expected) in [
+                ("hidden_size", 8192),
+                ("intermediate_size", intermediate),
+                ("num_attention_heads", query_heads),
+                ("num_key_value_heads", kv_heads),
+                ("head_dim", head_dim),
+                ("vocab_size", 202048),
+                ("max_position_embeddings", 1048576),
+                ("sliding_window", 2048),
+            ] {
+                if integer(value, name)? != expected {
+                    return Err(fail(&format!("{name} differs from the released geometry")));
+                }
             }
         }
         for (name, expected) in [
@@ -349,29 +393,40 @@ impl SparkAssistantConfig {
             exact(value, name, expected)?;
         }
         if !glimmer || value.get("draft_vocab_size").is_some() {
-            exact(value, "draft_vocab_size", 202048.into())?;
+            exact(value, "draft_vocab_size", vocabulary.into())?;
         }
         if (!glimmer || value.get("attention_dropout").is_some())
             && value.get("attention_dropout").and_then(Value::as_f64) != Some(0.0)
         {
             return Err(fail("inference dropout must be zero"));
         }
-        Ok(Self {
+        let package = if glimmer {
+            value
+                .get("quantization_config")
+                .filter(|q| !q.is_null())
+                .map(|q| crate::muse::checkpoint::packed::Package::parse(q, true))
+                .transpose()
+                .map_err(SparkAssistantError)?
+        } else {
+            None
+        };
+        Self {
+            package,
             identity,
             equation,
             proposal_layout,
-            hidden: if glimmer { 6656 } else { 8192 },
+            hidden,
             intermediate,
             layers: 5,
             query_heads,
             kv_heads,
             head_dim,
-            vocabulary: 202048,
+            vocabulary,
             block_size,
             mask_token,
             capture_layers,
-            context: 1048576,
-            window: 2048,
+            context,
+            window,
             source: if glimmer {
                 DraftSource::Glimmer
             } else {
@@ -379,7 +434,8 @@ impl SparkAssistantConfig {
             },
             rope_theta: 500_000.0,
             rms_epsilon: 1e-5,
-        })
+        }
+        .checked_geometry()
     }
 
     pub(crate) fn is_flash_next_gguf(
@@ -502,15 +558,6 @@ impl SparkAssistantConfig {
         }
         if glimmer
             && (layers != 5
-                || (hidden == 6656
-                    && (integer("dflash.feed_forward_length")? != 19968
-                        || context != 1048576
-                        || vocabulary != 202048
-                        || mask_token != 201818
-                        || query_heads != 32
-                        || kv_heads != 8
-                        || head_dim != 128
-                        || window != 2048))
                 || block_size != 16
                 || group_size != 16
                 || rank != 256
@@ -521,7 +568,8 @@ impl SparkAssistantConfig {
         {
             return Err(invalid("Glimmer 1.5 geometry"));
         }
-        Ok(Self {
+        Self {
+            package: None,
             identity: SparkAssistantIdentity::DFlash2,
             equation: SparkAssistantEquation::ConvolutionSelector {
                 taps: integer("dflash.conv_kernel_size")?,
@@ -549,7 +597,8 @@ impl SparkAssistantConfig {
             },
             rope_theta: positive_float("dflash.rope.freq_base")?,
             rms_epsilon: positive_float("dflash.attention.layer_norm_rms_epsilon")?,
-        })
+        }
+        .checked_geometry()
     }
 
     pub(crate) const fn flash_next(&self) -> bool {
@@ -682,6 +731,11 @@ impl SparkAssistantConfig {
                 } else {
                     MuseIdentity::Spark
                 }
+            || (self.glimmer()
+                && (target.package != self.package
+                    || target.intermediate_size as usize != self.intermediate
+                    || target.num_attention_heads as usize != self.query_heads
+                    || target.head_dim as usize != self.head_dim))
             || target.hidden_size as usize != self.hidden
             || target.vocab_size as usize != self.vocabulary
             || target.num_hidden_layers != if self.glimmer() { 52 } else { 62 }

@@ -51,6 +51,11 @@ pub(super) fn safetensors_plan(
         tensor.linear_format = encoding;
         tensors.push(tensor);
     }
+    if let MuseAssistantConfig::Spark(config) = config {
+        if let Some(package) = config.released().package {
+            package.expand(&mut tensors)?;
+        }
+    }
     let name = match config {
         MuseAssistantConfig::Glimmer(_) => "Muse-Glimmer DFlash SafeTensors",
         MuseAssistantConfig::GemmaDFlash(_) => return Err("Gemma DFlash requires GGUF".into()),
