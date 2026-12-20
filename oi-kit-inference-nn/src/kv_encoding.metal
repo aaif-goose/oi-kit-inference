@@ -150,3 +150,200 @@ inline void kv_unpack(Input src, Params table, device T *dst,
                       uint row, uint lane, threadgroup float *z, threadgroup float *signs) {
     kv_decode<T>(src,table,dst+size_t(row)*uint(table[0]),row,lane,z,signs);
 }
+
+// Each SIMD group shares one reconstructed key across a tile of query rows.
+// A bank covers the consecutive query heads that share a KV head.
+template<typename T, typename Query, typename Input, typename Params, typename Args,typename Output>
+inline void kv_scores(Query q, Input keys, Params table, Args args, device Output *out,
+                      uint id, threadgroup T *k, threadgroup float *z, threadgroup float *signs) {
+    #pragma clang fp reassociate(off)
+    uint lane=id%32, group=id/32, width=args[0], rows=args[1], d=uint(table[0]);
+    uint key=group%width, tile=group/width, tiles=(rows+31)/32;
+    uint bank=tile/tiles, start=(tile%tiles)*32;
+    kv_decode<T,true>(keys,table,k,bank*width+key,lane,z,signs);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint r=start;r<min(start+32,rows);++r) {
+        size_t row=size_t(bank)*rows+r;
+        float sum=0;
+        if (args[2]) {
+            if (lane==0) for (uint i=0;i<d;++i) sum+=float(q[row*d+i])*float(k[i]);
+        } else {
+            for (uint i=lane;i<d;i+=32) sum+=float(q[row*d+i])*float(k[i]);
+            sum+=simd_shuffle_down(sum,16);
+            sum+=simd_shuffle_down(sum,8);
+            sum+=simd_shuffle_down(sum,4);
+            float a=simd_shuffle(sum,1), b=simd_shuffle(sum,2), c=simd_shuffle(sum,3);
+            sum=(sum+a)+(b+c);
+        }
+        if (lane==0) out[row*width+key]=Output(sum);
+    }
+}
+
+// Decode with one SIMD group per output coordinate. Only affine rows and
+// FP32 Hadamard rows in the rotated basis support independent channel reads.
+template<typename T, typename Prob, typename Input, typename Params, typename Args>
+inline void kv_parallel_product(Prob p, Input values, Params table, Args args,
+                                device float *out, uint id) {
+    uint lane=id%32, i=id/32, width=args[0], rows=args[1];
+    uint d=uint(table[0]), stride=uint(table[1]), tag=uint(table[3]), bits=tag&15;
+    uint row=i/d, bank=row/rows, bit=(i%d)*bits, shift=bit%8;
+    uint mask=(1u<<bits)-1;
+    float sum=0;
+    for (uint j=lane;j<width;j+=32) {
+        auto src=values+(size_t(bank)*width+j)*stride;
+        auto data=src+(tag>=128 ? 8 : 12);
+        uint code=uint(data[bit/8])>>shift;
+        if (shift+bits>8) code|=uint(data[bit/8+1])<<(8-shift);
+        code&=mask;
+        float first=kv_read_float(src+4);
+        float value=tag>=128 ? first*table[5+code]
+                             : mix(first,kv_read_float(src+8),float(code)/float(mask));
+        sum+=float(p[size_t(row)*width+j])*float(T(value));
+    }
+    sum=simd_sum(sum);
+    if (lane==0) out[i]=sum;
+}
+
+// Eight SIMD groups reconstruct eight values into local memory.
+// Each thread keeps ordered sums across tiles. Even the partial final
+// tile has all groups participate in the decoder's threadgroup barriers.
+template<bool Ordered=true, typename T, typename Prob, typename Input, typename Params, typename Prev, typename Args>
+inline void kv_values(Prob p, Input values, Params table, Prev previous, Args args,
+                      device float *out, uint id, threadgroup T *v,
+                      threadgroup float *z, threadgroup float *signs) {
+    #pragma clang fp reassociate(off)
+    uint width=args[0], rows=args[1], lanes=args[2], first=args[3], interleaved=args[4];
+    uint d=uint(table[0]), tid=id%256, simd=tid/32, group=id/256;
+    uint count=rows*d, tiles=(count+1023)/1024, bank=group/tiles;
+    // A small decode bank fits in one threadgroup per reduction lane.
+    // The four groups visit disjoint columns and need no cross-group merge.
+    if (Ordered && count<=256 && width>=32) {
+        bank=group/4;
+        uint l=group%4;
+        if (l>=lanes) return;
+        size_t i=size_t(bank)*count+tid;
+        float sum=tid<count ? previous[i*lanes+l] : 0;
+        uint limit=lanes==1 ? width : interleaved;
+        uint offset=(l+lanes-first)%lanes;
+        uint n=limit>offset ? 1+(limit-1-offset)/lanes : 0;
+        uint total=n+(l==0 ? width-limit : 0);
+        for (uint start=0;start<total;start+=8) {
+            uint j=start+simd;
+            uint key=j<n ? offset+j*lanes : limit+j-n;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            kv_decode<T,true>(values,table,v+simd*d,bank*width+min(key,width-1),
+                         tid%32,z+simd*d,signs+simd*d);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid<count) {
+                for (uint t=0;t<min(8u,total-start);++t) {
+                    uint col=start+t;
+                    uint k=col<n ? offset+col*lanes : limit+col-n;
+                    sum+=float(p[(i/d)*width+k])*float(v[t*d+tid%d]);
+                }
+            }
+        }
+        if (tid<count) out[i*lanes+l]=sum;
+        return;
+    }
+    uint pos=(group%tiles)*1024+tid;
+    size_t base=size_t(bank)*count;
+    float sums[4][4];
+    for (uint j=0;j<4;++j) {
+        uint i=pos+j*256;
+        if (i<count) for (uint l=0;l<lanes;++l) sums[j][l]=Ordered ? previous[(base+i)*lanes+l] : 0.f;
+    }
+    for (uint start=0;start<width;start+=8) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        kv_decode<T,true>(values,table,v+simd*d,bank*width+min(start+simd,width-1),
+                     tid%32,z+simd*d,signs+simd*d);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j=0;j<4;++j) {
+            uint i=pos+j*256;
+            if (i>=count) continue;
+            size_t row=(base+i)/d;
+            for (uint t=0;t<min(8u,width-start);++t) {
+                uint key=start+t;
+                uint l=lanes==1 || key>=interleaved ? 0 : (first+key)%4;
+                sums[j][l]+=float(p[row*width+key])*float(v[t*d+i%d]);
+            }
+        }
+    }
+    for (uint j=0;j<4;++j) {
+        uint i=pos+j*256;
+        if (i<count) for (uint l=0;l<lanes;++l) out[(base+i)*lanes+l]=sums[j][l];
+    }
+}
+
+// FP32 dense rows have tag zero. Affine and rotated centroid rows can
+// address each coordinate independently without materializing a page.
+template<typename Table>
+inline float kv_channel(device const uchar *page, Table table, uint tag, uint d, uint row, uint i) {
+    if (!tag) return reinterpret_cast<device const float *>(page)[size_t(row)*d+i];
+    auto src=page+size_t(row)*uint(table[1]);
+    uint bits=tag&15, mask=(1u<<bits)-1, bit=i*bits, shift=bit%8;
+    auto data=src+(tag>=128 ? 8 : 12);
+    uint code=uint(data[bit/8])>>shift;
+    if (shift+bits>8) code|=uint(data[bit/8+1])<<(8-shift);
+    code&=mask;
+    float first=kv_read_float(src+4);
+    return tag>=128 ? first*table[5+code] : mix(first,kv_read_float(src+8),float(code)/float(mask));
+}
+
+template<typename Q, typename K, typename V, typename A, typename M, typename S>
+inline void kv_flash(Q q,K kt,V vt,A args,M maximum,S mass,
+                     device const uchar *thread *keys, device const uchar *thread *values,
+                     device float *out,uint id) {
+    uint lane=id%32, group=id/32, width=args[0], d=args[1], rows=args[2], splits=args[3];
+    uint split=group%splits, pairs=(rows+1)/2, bank=group/splits/pairs;
+    uint first=2*((group/splits)%pairs), count=min(2u,rows-first);
+    uint entry=args[8+split], page=entry>>16, start=entry&65535;
+    uint head=bank*rows+first, mode=args[7];
+    float scale=as_type<float>(int(args[6]));
+    float query[2][4], acc[2][4]={{0}}, high[2]={-INFINITY,-INFINITY}, sum[2]={0,0};
+    for(uint r=0;r<count;++r) for(uint i=0;i<d/32;++i)
+        query[r][i]=q[(head+r)*d+lane+i*32];
+    for(uint t=start;t<min(start+32,width);++t) {
+        float dots[2]={0,0}, val[4];
+        for(uint i=0;i<d/32;++i) {
+            uint j=lane+i*32;
+            float key=kv_channel(keys[page],kt,args[4],d,bank*width+t,j);
+            if(mode!=1) val[i]=kv_channel(values[page],vt,args[5],d,bank*width+t,j);
+            for(uint r=0;r<count;++r) dots[r]+=key*query[r][i];
+        }
+        for(uint r=0;r<count;++r) {
+            float score=simd_sum(dots[r])*scale;
+            float factor=1, weight;
+            if(mode==2) {
+                weight=exp(score-maximum[head+r])/mass[head+r];
+            }else{
+                float next=max(high[r],score);
+                factor=t==start?0:exp(high[r]-next);
+                weight=exp(score-next);
+                high[r]=next;
+                sum[r]=sum[r]*factor+weight;
+            }
+            if(mode!=1) for(uint i=0;i<d/32;++i) acc[r][i]=acc[r][i]*factor+val[i]*weight;
+        }
+    }
+    for(uint r=0;r<count;++r) {
+        uint base=((head+r)*splits+split)*(d+2);
+        if(lane==0){out[base]=mode==2?0:high[r];out[base+1]=sum[r];}
+        for(uint i=0;i<d/32;++i) out[base+2+lane+i*32]=acc[r][i];
+    }
+}
+
+template<typename P,typename A>
+inline void kv_merge_splits(P partials,A args,device float *out,uint id){
+    uint lane=id%32,index=id/32,stride=args[1]+2,channel=index%stride,splits=args[3];
+    uint base=(index/stride)*splits*stride;
+    float high=-INFINITY;
+    for(uint s=lane;s<splits;s+=32) high=max(high,partials[base+s*stride]);
+    high=simd_max(high);
+    float sum=0;
+    for(uint s=lane;s<splits;s+=32){
+        uint pos=base+s*stride;
+        sum+=partials[pos+channel]*exp(partials[pos]-high);
+    }
+    sum=simd_sum(sum);
+    if(lane==0)out[index]=channel==0?high:sum;
+}

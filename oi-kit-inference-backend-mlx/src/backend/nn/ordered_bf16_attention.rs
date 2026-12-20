@@ -1,5 +1,6 @@
 //! Bounded Metal reductions that preserve contiguous BF16 attention order.
 
+use oi_kit_inference_nn::kv_encoding::PackedKv;
 use safemlx::{error::Exception, ops::indexing::TryIndexOp, Array, Stream};
 
 /// One query per head. The four FP32 chains read the original cache strides
@@ -33,6 +34,7 @@ pub(super) fn decode_values(
 /// The retained normalization and value roots of a three-sweep attention scan.
 #[derive(Default)]
 pub(crate) struct OrderedBf16Attention {
+    pub(crate) packed: Option<(Array, i32)>,
     pub(crate) mass: Option<Array>,
     pub(crate) values: Option<Array>,
 }
@@ -74,6 +76,159 @@ impl OrderedBf16Attention {
         #[cfg(not(all(feature = "metal", not(feature = "cuda"))))]
         let _ = (queries, transposed_keys, reduction, stream);
         Ok(None)
+    }
+
+    pub(crate) fn transform(
+        x: &Array,
+        table: &Array,
+        inverse: bool,
+        stream: &Stream,
+    ) -> Result<Array, Exception> {
+        #[cfg(all(feature = "metal", not(feature = "cuda")))]
+        {
+            let threads = x.shape()[..3]
+                .iter()
+                .try_fold(32i32, |a, b| a.checked_mul(*b))
+                .ok_or_else(unsupported)?;
+            let config = safemlx::fast::CustomKernelConfig::new()
+                .with_template_arg_int("INVERSE", i32::from(inverse))
+                .with_grid([threads, 1, 1])
+                .with_thread_group([32, 1, 1])
+                .with_output_arg(x.shape(), x.dtype());
+            packed_transform_kernel::apply([x, table], &config, stream)
+        }
+        #[cfg(not(all(feature = "metal", not(feature = "cuda"))))]
+        {
+            let _ = (x, table, inverse, stream);
+            Err(unsupported())
+        }
+    }
+
+    #[cfg(all(feature = "metal", not(feature = "cuda")))]
+    pub(crate) fn flash<'a>(
+        plan: oi_kit_inference_nn::kv_encoding::FlashPages,
+        q: &'a Array,
+        params: [&'a Array; 2],
+        normalizer: [&'a Array; 2],
+        pages: &[[&'a Array; 2]],
+        stream: &Stream,
+    ) -> Result<Array, Exception> {
+        use oi_kit_inference_nn::kv_encoding::FlashPages;
+        use safemlx::fast::CustomKernelConfig;
+        thread_local! {static TABLES: std::cell::RefCell<Vec<(FlashPages,Array)>>=const{std::cell::RefCell::new(Vec::new())};}
+        let table = TABLES.with(|tables| {
+            let mut tables = tables.borrow_mut();
+            if let Some((_, a)) = tables.iter().find(|(p, _)| *p == plan) {
+                return a.clone();
+            }
+            let data = plan.table();
+            let a = Array::from_slice(&data, &[data.len() as i32]);
+            if tables.len() == 16 {
+                tables.remove(0);
+            }
+            tables.push((plan, a.clone()));
+            a
+        });
+        let mut inputs = [q; 22];
+        inputs[..6].copy_from_slice(&[
+            q,
+            params[0],
+            params[1],
+            &table,
+            normalizer[0],
+            normalizer[1],
+        ]);
+        for i in 0..8 {
+            let [k, v] = pages[i % pages.len()];
+            inputs[6 + i] = k;
+            inputs[14 + i] = v;
+        }
+        let config = |i: usize, shape| {
+            CustomKernelConfig::new()
+                .with_grid([plan.threads[i], 1, 1])
+                .with_thread_group([256, 1, 1])
+                .with_output_arg(shape, safemlx::Dtype::Float32)
+        };
+        let partials = flash_pages_kernel::apply(inputs, &config(0, plan.shape), stream)?;
+        let mut shape = plan.shape;
+        shape[2] = 1;
+        flash_merge_kernel::apply([&partials, &table], &config(1, shape), stream)
+    }
+
+    pub(crate) fn packed_scores(
+        q: &Array,
+        k: &Array,
+        binding: &PackedKv<Array>,
+        reduction: super::matrix::BatchedDotReduction,
+        stream: &Stream,
+    ) -> Result<Array, Exception> {
+        #[cfg(all(feature = "metal", not(feature = "cuda")))]
+        {
+            let grid = oi_kit_inference_nn::kv_encoding::PackedAttentionGrid::new(
+                &q.shape()[..3],
+                k.shape(),
+                binding.widths[1],
+            )
+            .ok_or_else(unsupported)?;
+            let table = binding.keys.as_ref().ok_or_else(unsupported)?;
+            let sequential = reduction == super::matrix::BatchedDotReduction::Sequential;
+            let args = Array::from_slice(&[k.dim(2), grid.rows, i32::from(sequential)], &[3]);
+            let config = safemlx::fast::CustomKernelConfig::new()
+                .with_template_arg_dtype("KV", packed_dtype(binding)?)
+                .with_grid([grid.score_threads, 1, 1])
+                .with_thread_group([32, 1, 1])
+                .with_output_arg([q.dim(0), q.dim(1), q.dim(2), k.dim(2)], q.dtype());
+            packed_scores_kernel::apply([q, k, table, &args], &config, stream)
+        }
+        #[cfg(not(all(feature = "metal", not(feature = "cuda"))))]
+        {
+            let _ = (q, k, binding, reduction, stream);
+            Err(unsupported())
+        }
+    }
+
+    pub(crate) fn packed_product(
+        p: &Array,
+        v: &Array,
+        binding: &PackedKv<Array>,
+        stream: &Stream,
+    ) -> Result<Array, Exception> {
+        #[cfg(all(feature = "metal", not(feature = "cuda")))]
+        {
+            let features = binding.widths[1];
+            let grid = oi_kit_inference_nn::kv_encoding::PackedAttentionGrid::new(
+                &p.shape()[..3],
+                v.shape(),
+                features,
+            )
+            .ok_or_else(unsupported)?;
+            let parallel = binding.parallel_product_threads(&grid);
+            let args = Array::from_slice(&[p.dim(3), grid.rows, 1, 0, 0], &[5]);
+            let config = safemlx::fast::CustomKernelConfig::new()
+                .with_template_arg_dtype("KV", packed_dtype(binding)?)
+                .with_template_arg_int("PARALLEL_VALUES", i32::from(parallel.is_some()))
+                .with_grid([parallel.unwrap_or(grid.product_threads), 1, 1])
+                .with_thread_group([256, 1, 1])
+                .with_output_arg(
+                    [p.dim(0), p.dim(1), p.dim(2), features],
+                    safemlx::Dtype::Float32,
+                );
+            packed_product_kernel::apply(
+                [
+                    p,
+                    v,
+                    binding.values.as_ref().ok_or_else(unsupported)?,
+                    &args,
+                ],
+                &config,
+                stream,
+            )
+        }
+        #[cfg(not(all(feature = "metal", not(feature = "cuda"))))]
+        {
+            let _ = (p, v, binding, stream);
+            Err(unsupported())
+        }
     }
 
     pub(crate) fn roots(&self) -> impl Iterator<Item = &Array> {
@@ -159,7 +314,7 @@ impl OrderedBf16Attention {
                 &probability_config,
                 stream,
             )?;
-            let features = values.dim(3);
+            let features = self.packed.as_ref().map_or(values.dim(3), |(_, v)| *v);
             let queries = scores.dim(2);
             let reduction = Bf16DotGeometry {
                 rows: u64::try_from(queries).map_err(|_| unsupported())?,
@@ -177,6 +332,38 @@ impl OrderedBf16Attention {
                 Some(values) => values.clone(),
                 None => safemlx::ops::zeros::<f32>(&shape, stream)?,
             };
+            if let Some((table, _)) = self
+                .packed
+                .as_ref()
+                .filter(|_| values.dtype() == Dtype::Uint8)
+            {
+                let grid = oi_kit_inference_nn::kv_encoding::PackedAttentionGrid::new(
+                    &scores.shape()[..3],
+                    values.shape(),
+                    features,
+                )
+                .ok_or_else(unsupported)?;
+                let args = Array::from_slice(
+                    &[
+                        scores.dim(3),
+                        grid.rows,
+                        lanes,
+                        page.first_lane as i32,
+                        page.interleaved as i32,
+                    ],
+                    &[5],
+                );
+                let config = CustomKernelConfig::new()
+                    .with_grid([grid.value_threads, 1, 1])
+                    .with_thread_group([256, 1, 1])
+                    .with_output_arg(shape, Dtype::Float32);
+                self.values = Some(packed_values_kernel::apply(
+                    [&probabilities, values, table, &previous, &args],
+                    &config,
+                    stream,
+                )?);
+                return Ok(());
+            }
             let geometry = Array::from_slice(
                 &[
                     rows,
@@ -233,7 +420,9 @@ fn row_count(scores: &Array) -> Result<i32, Exception> {
 
 #[cfg(all(feature = "metal", not(feature = "cuda")))]
 macro_rules! kernel {
-    ($module:ident, $name:literal, $source:literal, [$($input:literal),+], $output:literal, $contiguous:literal) => {
+    (@header) => {crate::backend::nn::arithmetic::metal_arithmetic_header()};
+    (@header $header:expr) => {$header};
+    ($module:ident, $name:literal, $source:literal, [$($input:literal),+], $output:literal, $contiguous:literal $(,$header:expr)?) => {
         mod $module {
             use super::*;
             use safemlx::fast::{CustomKernelConfig, MetalKernel};
@@ -256,7 +445,7 @@ macro_rules! kernel {
                             [$($input),+],
                             [$output],
                             include_str!($source),
-                            crate::backend::nn::arithmetic::metal_arithmetic_header(),
+                            kernel!(@header $($header)?),
                             $contiguous,
                             false,
                         )?);
@@ -320,4 +509,82 @@ kernel!(
     ["probs", "v"],
     "output",
     false
+);
+
+#[cfg(all(feature = "metal", not(feature = "cuda")))]
+kernel!(
+    packed_scores_kernel,
+    "packed_bf16_scores",
+    "packed_scores.metal",
+    ["q", "keys", "params", "geometry"],
+    "scores",
+    true,
+    oi_kit_inference_nn::kv_encoding::METAL_SOURCE
+);
+#[cfg(all(feature = "metal", not(feature = "cuda")))]
+kernel!(
+    packed_values_kernel,
+    "packed_bf16_values",
+    "packed_values.metal",
+    ["p", "values", "params", "previous", "geometry"],
+    "output",
+    true,
+    oi_kit_inference_nn::kv_encoding::METAL_SOURCE
+);
+
+#[cfg(all(feature = "metal", not(feature = "cuda")))]
+fn packed_dtype(binding: &PackedKv<Array>) -> Result<safemlx::Dtype, Exception> {
+    use oi_kit_inference_checkpoint::StoredDtype;
+    match binding.dtype {
+        StoredDtype::F32 => Ok(safemlx::Dtype::Float32),
+        StoredDtype::F16 => Ok(safemlx::Dtype::Float16),
+        StoredDtype::BF16 => Ok(safemlx::Dtype::Bfloat16),
+        _ => Err(unsupported()),
+    }
+}
+#[cfg(all(feature = "metal", not(feature = "cuda")))]
+kernel!(
+    packed_product_kernel,
+    "packed_page_product",
+    "packed_product.metal",
+    ["p", "values", "params", "geometry"],
+    "output",
+    true,
+    oi_kit_inference_nn::kv_encoding::METAL_SOURCE
+);
+
+#[cfg(all(feature = "metal", not(feature = "cuda")))]
+kernel!(
+    packed_transform_kernel,
+    "packed_transform",
+    "packed_transform.metal",
+    ["x", "params"],
+    "output",
+    true,
+    oi_kit_inference_nn::kv_encoding::METAL_SOURCE
+);
+
+#[cfg(all(feature = "metal", not(feature = "cuda")))]
+kernel!(
+    flash_pages_kernel,
+    "flash_pages",
+    "flash_pages.metal",
+    [
+        "query", "kt", "vt", "geometry", "maximum", "mass", "k0", "k1", "k2", "k3", "k4", "k5",
+        "k6", "k7", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"
+    ],
+    "output",
+    true,
+    oi_kit_inference_nn::kv_encoding::METAL_SOURCE
+);
+
+#[cfg(all(feature = "metal", not(feature = "cuda")))]
+kernel!(
+    flash_merge_kernel,
+    "flash_merge",
+    "flash_merge.metal",
+    ["partials", "geometry"],
+    "output",
+    true,
+    oi_kit_inference_nn::kv_encoding::METAL_SOURCE
 );

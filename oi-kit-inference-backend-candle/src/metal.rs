@@ -104,9 +104,11 @@ pub(crate) struct Launch<'a> {
 
 impl Launch<'_> {
     pub(crate) fn unary<const N: usize>(self, input: &Tensor, args: [u32; N]) -> Result<Tensor> {
-        input
-            .contiguous()?
-            .apply_op1_no_bwd(&Operator { launch: self, args })
+        input.contiguous()?.apply_op1_no_bwd(&Operator {
+            launch: self,
+            args,
+            fourth: None,
+        })
     }
 
     pub(crate) fn unary_strided<const N: usize>(
@@ -114,7 +116,11 @@ impl Launch<'_> {
         input: &Tensor,
         args: [u32; N],
     ) -> Result<Tensor> {
-        input.apply_op1_no_bwd(&Operator { launch: self, args })
+        input.apply_op1_no_bwd(&Operator {
+            launch: self,
+            args,
+            fourth: None,
+        })
     }
 
     pub(crate) fn binary<const N: usize>(
@@ -123,8 +129,14 @@ impl Launch<'_> {
         rhs: &Tensor,
         args: [u32; N],
     ) -> Result<Tensor> {
-        lhs.contiguous()?
-            .apply_op2_no_bwd(&rhs.contiguous()?, &Operator { launch: self, args })
+        lhs.contiguous()?.apply_op2_no_bwd(
+            &rhs.contiguous()?,
+            &Operator {
+                launch: self,
+                args,
+                fourth: None,
+            },
+        )
     }
 
     pub(crate) fn binary_strided<const N: usize>(
@@ -133,7 +145,14 @@ impl Launch<'_> {
         rhs: &Tensor,
         args: [u32; N],
     ) -> Result<Tensor> {
-        lhs.apply_op2_no_bwd(rhs, &Operator { launch: self, args })
+        lhs.apply_op2_no_bwd(
+            rhs,
+            &Operator {
+                launch: self,
+                args,
+                fourth: None,
+            },
+        )
     }
 
     pub(crate) fn ternary<const N: usize>(
@@ -146,10 +165,31 @@ impl Launch<'_> {
         first.contiguous()?.apply_op3_no_bwd(
             &second.contiguous()?,
             &third.contiguous()?,
-            &Operator { launch: self, args },
+            &Operator {
+                launch: self,
+                args,
+                fourth: None,
+            },
         )
     }
 
+    /// Candle exposes at most three operator inputs. Capture the fourth
+    /// read-only operand for the duration of this forward-only dispatch.
+    pub(crate) fn quaternary<const N: usize>(
+        self,
+        [a, b, c, d]: [&Tensor; 4],
+        args: [u32; N],
+    ) -> Result<Tensor> {
+        a.contiguous()?.apply_op3_no_bwd(
+            &b.contiguous()?,
+            &c.contiguous()?,
+            &Operator {
+                launch: self,
+                args,
+                fourth: Some(&d.contiguous()?),
+            },
+        )
+    }
     pub(crate) fn run<const N: usize>(
         self,
         inputs: &[(&MetalStorage, &Layout)],
@@ -184,6 +224,7 @@ impl Launch<'_> {
 }
 
 struct Operator<'a, const N: usize> {
+    fourth: Option<&'a Tensor>,
     launch: Launch<'a>,
     args: [u32; N],
 }
@@ -250,13 +291,57 @@ impl<const N: usize> CustomOp3 for Operator<'_, N> {
         third: &MetalStorage,
         third_layout: &Layout,
     ) -> Result<(MetalStorage, Shape)> {
-        self.launch.run(
-            &[
-                (first, first_layout),
-                (second, second_layout),
-                (third, third_layout),
-            ],
-            self.args,
-        )
+        let inputs = [
+            (first, first_layout),
+            (second, second_layout),
+            (third, third_layout),
+        ];
+        if let Some(tensor) = self.fourth {
+            let (storage, layout) = tensor.storage_and_layout();
+            let candle_core::Storage::Metal(storage) = &*storage else {
+                candle_core::bail!("expected Metal operand")
+            };
+            if storage.device().id() != first.device().id() {
+                candle_core::bail!("Metal operand device mismatch")
+            }
+            self.launch.run(
+                &[inputs[0], inputs[1], inputs[2], (storage, layout)],
+                self.args,
+            )
+        } else {
+            self.launch.run(&inputs, self.args)
+        }
+    }
+}
+
+/// Bind an ordered set of page views without concatenating their storage.
+pub(crate) struct PageLaunch<'a> {
+    pub launch: Launch<'a>,
+    pub pages: &'a [Tensor],
+}
+impl CustomOp1 for PageLaunch<'_> {
+    fn name(&self) -> &'static str {
+        self.launch.kernel
+    }
+    fn cpu_fwd(&self, _: &CpuStorage, _: &Layout) -> Result<(CpuStorage, Shape)> {
+        candle_core::bail!("Metal pages require a GPU")
+    }
+    fn metal_fwd(&self, input: &MetalStorage, layout: &Layout) -> Result<(MetalStorage, Shape)> {
+        let guards = self
+            .pages
+            .iter()
+            .map(Tensor::storage_and_layout)
+            .collect::<Vec<_>>();
+        let mut inputs = vec![(input, layout)];
+        for (guard, view) in &guards {
+            let candle_core::Storage::Metal(storage) = &**guard else {
+                candle_core::bail!("invalid Metal page")
+            };
+            if storage.device().id() != input.device().id() {
+                candle_core::bail!("Metal page device mismatch")
+            }
+            inputs.push((storage, *view));
+        }
+        self.launch.run(&inputs, [])
     }
 }

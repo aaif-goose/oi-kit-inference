@@ -19,11 +19,19 @@ struct MlxCacheAttention {
     relative: Option<crate::backend::nn::relative_attention::RelativeAttentionKernel>,
     score_bytes_per_position: u64,
     retained_read: bool,
+    fused: u64,
 }
 
 impl oi_kit_inference_core::cache::mechanisms::CacheAttentionAccumulator<Array, Stream>
     for MlxCacheAttention
 {
+    fn bind_packed_kv(
+        &mut self,
+        binding: oi_kit_inference_nn::kv_encoding::PackedKv<Array>,
+    ) -> bool {
+        self.accumulator.bind_packed(binding)
+    }
+
     fn scan(&self) -> AttentionScan {
         self.accumulator.scan()
     }
@@ -32,6 +40,54 @@ impl oi_kit_inference_core::cache::mechanisms::CacheAttentionAccumulator<Array, 
         self.accumulator
             .begin_pass(pass, stream)
             .map_err(BackendFailure::from_error)
+    }
+
+    fn supports_page_batch(&self) -> bool {
+        !self.retained_read && self.relative.is_none()
+    }
+
+    fn fused_pages(&self) -> u64 {
+        self.fused
+    }
+    fn accumulate_pages<L: 'static>(
+        &mut self,
+        pages: Vec<oi_kit_inference_core::cache::mechanisms::CacheAttentionPage<Array, L>>,
+        stream: &Stream,
+    ) -> Result<u64, BackendFailure> {
+        let pages = std::rc::Rc::new(pages);
+        super::with_cache_read(stream, pages.clone(), || {
+            #[cfg(all(feature = "metal", not(feature = "cuda")))]
+            if MlxCacheBackend::reserves_paged_tail(stream) {
+                if let Some(bytes) = self.accumulator.flash_pages(&pages, stream)? {
+                    self.fused += pages.len() as u64;
+                    return Ok(bytes);
+                }
+            }
+            let mut scratch = 0u64;
+            for (index, page) in pages.iter().enumerate() {
+                let [k, v] = &page.tensors;
+                let block = KeyValueAttentionBlock::unleased(
+                    page.positions.start,
+                    page.positions.end,
+                    k.clone(),
+                    v.clone(),
+                );
+                self.accumulator.accumulate_grouped(
+                    &block,
+                    None,
+                    index + 1 == pages.len(),
+                    stream,
+                )?;
+                let scores = self
+                    .score_bytes_per_position
+                    .saturating_mul(page.positions.end.abs_diff(page.positions.start));
+                scratch = scratch
+                    .saturating_add(scores)
+                    .saturating_add(self.accumulator.tile_workspace_peak())
+                    .saturating_add(self.accumulator.ordered_workspace_bytes(scores));
+            }
+            Ok(scratch)
+        })
     }
 
     fn accumulate(
@@ -137,6 +193,7 @@ impl MlxCacheAttention {
             accumulator,
             relative: None,
             retained_read: false,
+            fused: 0,
             score_bytes_per_position: queries.dim(0) as u64
                 * queries.dim(1) as u64
                 * queries.dim(2) as u64
@@ -166,6 +223,10 @@ impl oi_kit_inference_core::cache::mechanisms::BlockAttentionStorage for MlxCach
 }
 
 impl PagedKeyValueStorage for MlxCacheBackend {
+    fn reserves_paged_tail(stream: &Stream) -> bool {
+        cfg!(all(feature = "metal", not(feature = "cuda")))
+            && stream.get_device().and_then(|d| d.get_type()).ok() == Some(safemlx::DeviceType::Gpu)
+    }
     fn describe_paged_append(
         invocation: &oi_kit_inference_nn::mechanism_memory::MechanismInvocation,
     ) -> Result<
