@@ -1723,6 +1723,15 @@ fn muse_vision(
         ));
     }
     let merge = nonzero_positive(vision.merge_size, "Muse vision merge size")?;
+    let merge = if input.modality() == InputModality::Video {
+        checked_mul(
+            merge,
+            nonzero_positive(vision.video_pool_factor, "Muse video pooling width")?,
+            "Muse video merge width",
+        )?
+    } else {
+        merge
+    };
     let mut patches = 0u64;
     let mut positions = 0u64;
     for entry in grid.values.as_chunks::<3>().0 {

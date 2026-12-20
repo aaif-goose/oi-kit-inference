@@ -71,9 +71,12 @@ def build(publisher, path, family, prompt, modality, media, companion):
         cls = AutoModelForImageTextToText._model_mapping[type(cfg)]
         model = bindings.converted(cls, cfg, raw)
         return model, inputs(model, family, prompt, modality, media, path, projector)
-    model = AutoModelForImageTextToText.from_config(
-        cfg, attn_implementation="eager", experts_implementation="eager", dtype=torch.float32
-    )
+    factory = AutoModelForImageTextToText.from_config
+    if family == "muse_glimmer" and config["vision_config"].get("use_ij_pos_encoding"):
+        import publisher_sources
+
+        factory = publisher_sources.glimmer15("modeling").MuseGlimmerForConditionalGeneration._from_config
+    model = factory(cfg, attn_implementation="eager", experts_implementation="eager", dtype=torch.float32)
     if family == "inkling":
         weights = raw if path.is_file() else publisher.inkling(raw, text, quant)
     else:

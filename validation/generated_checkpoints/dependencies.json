@@ -1196,6 +1196,7 @@
     {
       "prefix": "oi-kit-inference-architectures/src/muse/",
       "tags": [
+        "muse-glimmer-15",
         "muse-checkpoint",
         "gemma4-assistant",
         "dflash2-text-commit-rollback"

@@ -142,7 +142,7 @@ impl Encoding {
             Self::Affine4G32 => {
                 return Some(WeightQuantization::Affine(
                     AffineQuantization::new(32, 4).expect("fixture encoding"),
-                ))
+                ));
             }
             Self::Affine5 => 5,
             Self::Affine6 => 6,
@@ -2317,7 +2317,10 @@ fn exercise(args: &crate::Args) -> Result<()> {
     #[cfg(feature = "image")]
     if recipe.starts_with("muse-spark-mlx-")
         || recipe.starts_with("muse-glimmer-mlx-")
-        || recipe == "muse-glimmer-text-bf16"
+        || matches!(
+            recipe,
+            "muse-glimmer-text-bf16" | "muse-glimmer-15-text-bf16"
+        )
     {
         multimodal::compare_media_parts(
             &fixture.checkpoint,

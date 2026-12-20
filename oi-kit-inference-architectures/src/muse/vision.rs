@@ -122,12 +122,15 @@ pub struct VisionInput<'a, T> {
     pub pixels: &'a T,
     /// Packed media grids in `(time, height, width)` order.
     pub grid: &'a [(i32, i32, i32)],
+    /// One flag per grid. A single temporal group may still represent video.
+    pub video: &'a [bool],
 }
 
 /// Parameter-free placement values retained between vision blocks.
 #[derive(Debug, Clone)]
 pub struct VisionState<T> {
     grid: Vec<(i32, i32, i32)>,
+    video: Vec<bool>,
     full_chunks: Vec<i32>,
     window_chunks: Vec<i32>,
     window_permutation: Vec<i32>,
@@ -611,6 +614,26 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> VisionSta
                 self.patch_input_width, shape
             )));
         }
+        if input.video.len() != input.grid.len() {
+            return Err(Error::backend(
+                "Muse vision modality count differs from grid count",
+            ));
+        }
+        for (&(_, h, w), &video) in input.grid.iter().zip(input.video) {
+            if video {
+                let width = self
+                    .config
+                    .merge_size
+                    .checked_mul(self.config.video_pool_factor)
+                    .filter(|&v| v > 0)
+                    .ok_or_else(|| Error::backend("invalid Muse video pooling geometry"))?;
+                if h % width != 0 || w % width != 0 {
+                    return Err(Error::backend(
+                        "Muse video grid is not pool- and merge-divisible",
+                    ));
+                }
+            }
+        }
         validate_patch_grid(input.grid, self.config.merge_size, Some(shape[0]))
             .map_err(Error::backend)?;
         Ok(())
@@ -664,6 +687,7 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> VisionSta
             hidden,
             VisionState {
                 grid: input.grid.to_vec(),
+                video: input.video.to_vec(),
                 full_chunks,
                 window_chunks: window.chunk_lengths,
                 window_permutation: window.permutation,
@@ -711,7 +735,14 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> VisionSta
             &hidden,
             context,
         )?;
-        let hidden = pixel_shuffle(&hidden, &state.grid, self.config.merge_size, context)?;
+        let hidden = pixel_shuffle(
+            &hidden,
+            &state.grid,
+            &state.video,
+            self.config.video_pool_factor,
+            self.config.merge_size,
+            context,
+        )?;
         hook(
             VisionObservation::Readout(VisionReadoutPhase::PixelShuffle),
             &hidden,
@@ -957,19 +988,39 @@ fn apply_rotary<T: Tensor>(
 fn pixel_shuffle<T: Tensor>(
     hidden: &T,
     grid: &[(i32, i32, i32)],
+    video: &[bool],
+    pool: i32,
     factor: i32,
     context: &T::Context,
 ) -> Result<T, Error> {
     let dimensions = hidden.dim(1);
     let mut offset = 0;
     let mut outputs = Vec::with_capacity(grid.len());
-    for &(time, height, width) in grid {
+    for (&(time, height, width), &is_video) in grid.iter().zip(video) {
         let count = time * height * width;
         let chunk = hidden.index(
             &[Index::Range(offset, offset + count), Index::Full],
             context,
         )?;
-        let mut permutation = Vec::with_capacity(count as usize);
+        // Pool each frame in raster order after post-norm, before pixel shuffle.
+        let (chunk, height, width) = if is_video && pool > 1 {
+            let element = chunk
+                .element_type()
+                .ok_or_else(|| Error::backend("unknown Muse video precision"))?;
+            let h = height / pool;
+            let w = width / pool;
+            let wide = chunk
+                .cast_float(oi_kit_inference_nn::TensorElementType::F32, context)?
+                .reshape(&[time * h, pool, w, pool, dimensions], context)?;
+            let columns = T::mean_axis(&wide, 3, false, context)?;
+            let pooled = T::mean_axis(&columns, 1, false, context)?
+                .reshape(&[time * h * w, dimensions], context)?
+                .cast_float(element, context)?;
+            (pooled, h, w)
+        } else {
+            (chunk, height, width)
+        };
+        let mut permutation = Vec::with_capacity((time * height * width) as usize);
         for frame in 0..time {
             for outer_y in 0..height / factor {
                 for outer_x in 0..width / factor {
@@ -986,7 +1037,7 @@ fn pixel_shuffle<T: Tensor>(
                 }
             }
         }
-        let permutation = T::from_i32_slice(&permutation, &[count], context)?;
+        let permutation = T::from_i32_slice(&permutation, &[time * height * width], context)?;
         let output_count = time * (height / factor) * (width / factor);
         outputs.push(
             chunk

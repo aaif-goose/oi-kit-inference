@@ -155,6 +155,24 @@ for path, digest in {**nemo["files_sha256"], **nemo["generated_components"]}.ite
             digest,
         )
 
+# Transformers PR 52262 supplies Glimmer 1.5 spatial pooling and marker expansion.
+for component, digest in {
+    "modeling": "24fbbfe527b0bf06cdc5f07819464d77d96416daa4e66ef1c6d15ec580cd752c",
+    "video_processing": "c3ff2efa5a792b6a00ad8322b0dcd0ea8d0e0b4fcfc5cc1a01a2ce7abdf5839c",
+    "processing": "7827416ae09d00fad6c0528ce5129bdf8c6e8cab483251027e52f47cc72d4192",
+}.items():
+    FILES[f"glimmer15_{component}.py"] = (
+        "https://raw.githubusercontent.com/huggingface/transformers/"
+        "db29288bb61f29535a855fa8611cf7c6d4b2c74e/src/transformers/models/muse_glimmer/"
+        f"{component}_muse_glimmer.py",
+        digest,
+    )
+
+
+def glimmer15(component):
+    return module(f"glimmer15_{component}.py", {"__package__": "transformers.models.muse_glimmer"})
+
+
 ROOT = Path(sys.prefix) / "oi-publishers"
 
 

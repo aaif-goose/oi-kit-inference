@@ -2909,6 +2909,9 @@ const fn default_muse_temporal() -> usize {
     2
 }
 
+const fn default_muse_compression() -> usize {
+    1
+}
 const fn default_muse_merge() -> usize {
     2
 }
@@ -2973,6 +2976,8 @@ struct MuseVisualSource {
     temporal_patch_size: usize,
     #[serde(default = "default_muse_merge")]
     merge_size: usize,
+    #[serde(default = "default_muse_compression")]
+    video_compression_ratio: usize,
     #[serde(default = "default_muse_image_tokens")]
     max_image_tokens: usize,
     #[serde(default = "default_muse_video_tokens")]
@@ -3081,6 +3086,11 @@ impl MuseProcessorPlan {
         config: &crate::muse::DecoderConfig,
     ) -> Result<(), ProcessorPlanError> {
         if let Some(vision) = &config.vision_config {
+            if self.video.video_compression_ratio != (vision.video_pool_factor as usize).pow(2) {
+                return Err(invalid(
+                    "Muse video processor compression differs from the vision tower",
+                ));
+            }
             for source in [&self.image, &self.video] {
                 if source.patch_size != vision.patch_size as usize
                     || source.temporal_patch_size != vision.temporal_patch_size as usize
@@ -3156,6 +3166,7 @@ impl MuseProcessorPlan {
                 "Muse-Glimmer",
             )?,
             max_image_tokens: default_muse_image_tokens(),
+            video_compression_ratio: 1,
             max_video_frame_tokens: default_muse_video_tokens(),
             num_frames: default_muse_video_frames(),
             fps: default_muse_video_fps(),
@@ -3293,6 +3304,11 @@ impl MuseProcessorPlan {
 }
 
 fn validate_muse(source: &MuseVisualSource, kind: &str) -> Result<(), ProcessorPlanError> {
+    if !matches!(source.video_compression_ratio, 1 | 4 | 16)
+        || (kind == "image" && source.video_compression_ratio != 1)
+    {
+        return Err(invalid("invalid Muse visual compression ratio"));
+    }
     if source.patch_size == 0
         || source.temporal_patch_size == 0
         || source.merge_size == 0
@@ -3332,6 +3348,7 @@ fn muse_transform(
     let patch_multiple = source
         .patch_size
         .checked_mul(source.merge_size)
+        .and_then(|width| width.checked_mul(source.video_compression_ratio.isqrt()))
         .ok_or_else(|| invalid("Muse-Glimmer resize multiple overflow"))?;
     let (target_height, target_width) =
         muse_smart_resize(height, width, patch_multiple, max_tokens)?;

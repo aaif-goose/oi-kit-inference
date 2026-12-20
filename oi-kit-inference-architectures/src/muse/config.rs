@@ -273,6 +273,8 @@ pub struct VisionPolicy {
     pub temporal_patch_size: i32,
     /// Spatial merge edge.
     pub merge_size: i32,
+    /// Spatial average-pooling width before video patch merging.
+    pub video_pool_factor: i32,
     /// Learned position-table height.
     pub position_height: i32,
     /// Learned position-table width.
@@ -386,6 +388,9 @@ struct VisionSource {
     patch_size: i32,
     patch_temporal: i32,
     merge_size: i32,
+    #[serde(default)]
+    use_ij_pos_encoding: bool,
+    video_compression_ratio: Option<i32>,
     pos_emb_height: i32,
     pos_emb_width: i32,
     max_position_embeddings: i32,
@@ -1032,12 +1037,12 @@ impl DecoderPolicy {
                         || "none".into(),
                         |vision| {
                             format!(
-                                "{}:{}:{}:{}:{}:{}:{}:{}:{}:{:?}:{}:{}:{}:{:?}:{:?}:{:?}:{:?}",
+                                "{}:{}:{}:{}:{:?}:{}:{}:{}:{}:{:?}:{}:{}:{}:{:?}:{:?}:{:?}:{:?}",
                                 vision.hidden_size,
                                 vision.layer_count(),
                                 vision.patch_size,
                                 vision.temporal_patch_size,
-                                vision.merge_size,
+                                (vision.merge_size, vision.video_pool_factor),
                                 vision.position_height,
                                 vision.position_width,
                                 vision.layer_norm_eps,
@@ -1858,15 +1863,26 @@ fn vision_config(
             "vision rotary declaration differs from its Muse identity",
         ));
     }
+    let video_pool_factor = match source.video_compression_ratio.unwrap_or(1) {
+        1 => 1,
+        4 if identity == MuseIdentity::Glimmer => 2,
+        16 if identity == MuseIdentity::Glimmer => 4,
+        _ => return Err(invalid("unsupported Muse video compression ratio")),
+    };
+    source
+        .merge_size
+        .checked_mul(video_pool_factor)
+        .ok_or_else(|| invalid("Muse spatial merge width overflow"))?;
     VisionConfig::new(VisionPolicy {
         input_policy: VisionInputPolicy::ImagesAndVideo,
         arithmetic: match identity {
-            MuseIdentity::Glimmer => VisionArithmetic::Native,
-            MuseIdentity::Spark => VisionArithmetic::Rounded,
+            MuseIdentity::Glimmer if video_pool_factor == 1 => VisionArithmetic::Native,
+            MuseIdentity::Glimmer | MuseIdentity::Spark => VisionArithmetic::Rounded,
         },
+        video_pool_factor,
         position_layout: match identity {
-            MuseIdentity::Glimmer => VisionPositionLayout::Raster,
-            MuseIdentity::Spark => VisionPositionLayout::TransposedRaster,
+            MuseIdentity::Glimmer if source.use_ij_pos_encoding => VisionPositionLayout::Raster,
+            _ => VisionPositionLayout::TransposedRaster,
         },
         hidden_size: source.hidden_size,
         intermediate_size: source.intermediate_size,
@@ -1898,6 +1914,7 @@ fn official_gguf_vision(language_hidden_size: i32) -> VisionPolicy {
         num_heads: 16,
         patch_size: 14,
         temporal_patch_size: 1,
+        video_pool_factor: 1,
         merge_size: 2,
         position_height: 32,
         position_width: 32,

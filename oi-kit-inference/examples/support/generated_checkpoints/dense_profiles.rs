@@ -51,11 +51,12 @@ pub(super) fn gemma4_large_text(moe: bool) -> Value {
 }
 
 pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
+    let glimmer_15 = recipe == "muse-glimmer-15-text-bf16";
     let glimmer_mlx = recipe.strip_prefix("muse-glimmer-mlx-");
     let diffusion_mlx = recipe.strip_prefix("diffusion-gemma-mlx-");
     let recipe = if diffusion_mlx.is_some() {
         "diffusion-gemma-text-bf16"
-    } else if glimmer_mlx.is_some() {
+    } else if glimmer_mlx.is_some() || glimmer_15 {
         "muse-glimmer-text-bf16"
     } else {
         recipe
@@ -592,6 +593,11 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
         | "nemotron-labs-diffusion-text-bf16" => DenseStorage::Bf16,
         _ => DenseStorage::Bf16WithF32Reference,
     };
+    if glimmer_15 {
+        config["vision_config"]["use_ij_pos_encoding"] = true.into();
+        config["vision_config"]["video_compression_ratio"] = 4.into();
+        config["text_config"]["max_position_embeddings"] = 1048576.into();
+    }
     if let Some(bits) = affine {
         config["quantization"] = json!({"group_size": 64, "bits": bits});
         let kimi = family == ModelKind::KimiLinear;
@@ -902,14 +908,21 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
         super::multimodal::write_gemma_video_processor(&fixture.checkpoint, &config)?;
     }
     if matches!(recipe, "muse-glimmer-text-bf16" | "muse-spark-media-bf16") {
-        write_muse_media_metadata(&fixture.checkpoint, family == ModelKind::MuseSpark)?;
+        write_muse_media_metadata(
+            &fixture.checkpoint,
+            family == ModelKind::MuseSpark,
+            glimmer_15,
+        )?;
     }
     Ok(fixture)
 }
 
-fn write_muse_media_metadata(path: &Path, audio: bool) -> Result<()> {
+fn write_muse_media_metadata(path: &Path, audio: bool, glimmer_15: bool) -> Result<()> {
     let visual = json!({"patch_size": 2, "temporal_patch_size": 2, "merge_size": 2});
     let mut processor = json!({"image_processor": visual, "video_processor": visual});
+    if glimmer_15 {
+        processor["video_processor"]["video_compression_ratio"] = 4.into();
+    }
     if audio {
         processor["feature_extractor"] = json!({
             "feature_extractor_type": "MuseSparkFeatureExtractor", "feature_size": 1,
@@ -1029,7 +1042,7 @@ fn muse_spark_nvfp4(root: &Path, mut config: Value, unsloth: bool) -> Result<Fix
     let checkpoint = root.join("muse-spark");
     fixtures::write_safetensors(&checkpoint, &config, 2, true, &weights)?;
     if unsloth {
-        write_muse_media_metadata(&checkpoint, true)?;
+        write_muse_media_metadata(&checkpoint, true, false)?;
     } else {
         write_muse_tokenizer(&checkpoint)?;
     }
@@ -1227,7 +1240,7 @@ fn muse_glimmer_mlx(root: &Path, mut config: Value, profile: &str) -> Result<Fix
         .map(|(name, weights)| (name.clone(), weights.iter().collect()))
         .collect();
     fixtures::write_safetensors_groups(&checkpoint, &config, true, groups)?;
-    write_muse_media_metadata(&checkpoint, false)?;
+    write_muse_media_metadata(&checkpoint, false, false)?;
     Ok(Fixture {
         reference_checkpoint: checkpoint.clone(),
         checkpoint,
@@ -1428,7 +1441,7 @@ fn muse_spark_mlx(root: &Path, mut config: Value, profile: &'static str) -> Resu
         })
         .collect::<Result<Vec<_>>>()?;
     fixtures::write_safetensors(&path, &config, 2, true, &weights)?;
-    write_muse_media_metadata(&path, true)?;
+    write_muse_media_metadata(&path, true, false)?;
     Ok(Fixture {
         family: "muse_spark",
         reference_checkpoint: path.clone(),

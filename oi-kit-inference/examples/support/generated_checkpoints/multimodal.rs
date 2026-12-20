@@ -1673,6 +1673,13 @@ fn media_outputs(
         artifact.configuration().family() == family,
         "unexpected multimodal family"
     );
+    let pooled_video = family == "muse_glimmer"
+        && artifact
+            .configuration()
+            .json()
+            .and_then(|v| v.pointer("/vision_config/video_compression_ratio"))
+            .and_then(serde_json::Value::as_u64)
+            == Some(4);
     let (device, factory) = backend::selection()?;
     let plan = ExecutionPlan::fully_resident(device).with_media_companions(companions.clone());
     let mut session = PreparedTextModel::from_artifact(artifact, Default::default())?
@@ -1847,6 +1854,7 @@ fn media_outputs(
             let media_positions = match &part {
                 ChatPart::Audio(_) if family == "muse_spark" => Some(3),
                 ChatPart::Audio(_) => expected_audio_positions,
+                ChatPart::Video(_) if pooled_video => Some(1),
                 ChatPart::Video(_) if family == "gemma4" => Some(128),
                 _ if matches!(family, "muse_spark" | "muse_glimmer") && path.is_file() => Some(1),
                 _ if family == "gemma4" => Some(if path.is_file() { 49 } else { 64 }),
