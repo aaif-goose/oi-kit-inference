@@ -1639,42 +1639,52 @@ pub(super) fn glimmer_draft(root: &Path, recipe: &str, format: &str) -> Result<(
         integration::{MuseAssistantConfig, MuseAssistantParameterDefinition},
         spark::{SparkAssistantConfig, SparkAssistantLoadConfig},
     };
-    let target = generate(root, recipe)?;
-    #[cfg(feature = "image")]
-    super::multimodal::compare_media_parts(
-        &target.checkpoint,
-        target.family,
-        true,
-        false,
-        Default::default(),
-    )?;
-    #[cfg(not(feature = "image"))]
-    anyhow::ensure!(
-        cfg!(feature = "image"),
-        "Glimmer draft acceptance requires image"
-    );
-    let mut config = json!({
-        "architectures":["DFlash2DraftModel"], "model_type":"qwen3",
-        "hidden_size":256,"intermediate_size":512,"num_hidden_layers":5,
-        "num_attention_heads":4,"num_key_value_heads":2,"head_dim":64,
-        "vocab_size":64,"max_position_embeddings":1048576,"sliding_window":4,
-        "hidden_act":"silu","rms_norm_eps":1e-5,"num_target_layers":52,
-        "attention_bias":false,"tie_word_embeddings":false,"is_causal":false,
-        "use_sliding_window":true,"max_window_layers":5,"layer_types":vec!["sliding_attention";5],
-        "rope_parameters":{"rope_type":"default","rope_theta":500000.0},
-        "dflash_config":{"block_size":16,"mask_token_id":4,"target_layer_ids":[1,13,25,37,49],
-            "conv_kernel_size":2,"conv_group_size":16,"selector_rank":256,"selector_top_k":16}
-    });
-    let args = MuseAssistantConfig::Spark(SparkAssistantLoadConfig::new(
-        SparkAssistantConfig::from_hf_value(&config)?,
-    ));
-    let plan = MuseAssistantParameterDefinition::new(&args)
-        .and_then(|d| d.safetensors_plan())
-        .map_err(anyhow::Error::msg)?;
-    let weights = glimmer_weights(&mut config, format, &plan, true);
+    let target = root.join("glimmer-packed");
     let draft = root.join("glimmer-assistant");
-    fixtures::write_safetensors(&draft, &config, 1, false, &weights)?;
-    // The released draft borrows its tokenizer from the target.
-    std::fs::remove_file(draft.join("tokenizer.json"))?;
-    super::speculative::compare_selector_request(&target.checkpoint, &draft, None, "draft")
+    let write = || -> Result<()> {
+        generate(root, recipe)?;
+        // Publish the template with the checkpoint before any rank opens it.
+        #[cfg(feature = "image")]
+        super::multimodal::write_chat_template(&target)?;
+        let mut config = json!({
+            "architectures":["DFlash2DraftModel"], "model_type":"qwen3",
+            "hidden_size":256,"intermediate_size":512,"num_hidden_layers":5,
+            "num_attention_heads":4,"num_key_value_heads":2,"head_dim":64,
+            "vocab_size":64,"max_position_embeddings":1048576,"sliding_window":4,
+            "hidden_act":"silu","rms_norm_eps":1e-5,"num_target_layers":52,
+            "attention_bias":false,"tie_word_embeddings":false,"is_causal":false,
+            "use_sliding_window":true,"max_window_layers":5,"layer_types":vec!["sliding_attention";5],
+            "rope_parameters":{"rope_type":"default","rope_theta":500000.0},
+            "dflash_config":{"block_size":16,"mask_token_id":4,"target_layer_ids":[1,13,25,37,49],
+                "conv_kernel_size":2,"conv_group_size":16,"selector_rank":256,"selector_top_k":16}
+        });
+        let args = MuseAssistantConfig::Spark(SparkAssistantLoadConfig::new(
+            SparkAssistantConfig::from_hf_value(&config)?,
+        ));
+        let plan = MuseAssistantParameterDefinition::new(&args)
+            .and_then(|d| d.safetensors_plan())
+            .map_err(anyhow::Error::msg)?;
+        let weights = glimmer_weights(&mut config, format, &plan, true);
+        fixtures::write_safetensors(&draft, &config, 1, false, &weights)?;
+        // The released draft borrows its tokenizer from the target.
+        std::fs::remove_file(draft.join("tokenizer.json"))?;
+        Ok(())
+    };
+    #[cfg(all(feature = "mlx", feature = "distributed"))]
+    crate::ring::prepare_shared(root, write)?;
+    #[cfg(not(all(feature = "mlx", feature = "distributed")))]
+    write()?;
+    if crate::selected_ring_rank().is_none() {
+        #[cfg(feature = "image")]
+        super::multimodal::compare_media_parts(
+            &target,
+            "muse_glimmer",
+            true,
+            false,
+            Default::default(),
+        )?;
+        #[cfg(not(feature = "image"))]
+        anyhow::bail!("Glimmer draft acceptance requires image");
+    }
+    super::speculative::compare_selector_request(&target, &draft, None, "draft")
 }

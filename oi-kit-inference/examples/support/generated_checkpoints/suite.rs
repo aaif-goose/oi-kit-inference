@@ -2001,7 +2001,11 @@ fn exercise(args: &crate::Args) -> Result<()> {
             "safetensors",
             dense_profiles::glimmer_encoding(format),
         )?;
-        return dense_profiles::glimmer_draft(scratch.path(), recipe, format);
+        #[cfg(all(feature = "mlx", feature = "distributed"))]
+        let root = args.ring_workdir.as_deref().unwrap_or(scratch.path());
+        #[cfg(not(all(feature = "mlx", feature = "distributed")))]
+        let root = scratch.path();
+        return dense_profiles::glimmer_draft(root, recipe, format);
     }
     if let Some(encoding) = muse_glimmer_gguf::auxiliary_encoding(recipe)? {
         arguments.validate_case("muse_glimmer", "gguf", encoding)?;

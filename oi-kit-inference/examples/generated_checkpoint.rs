@@ -155,6 +155,7 @@ fn run() -> Result<()> {
     let recipe = args.recipe.as_deref().unwrap_or_default();
     let voicechat = recipe.starts_with("voicechat-facade-");
     let ring_eligible = recipe.starts_with("flash-next-dflash2-gguf-")
+        || recipe == "muse-glimmer-15-draft-int4"
         || voicechat
         || matches!(
             recipe,
