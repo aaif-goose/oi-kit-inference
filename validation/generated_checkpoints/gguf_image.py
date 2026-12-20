@@ -544,11 +544,23 @@ def inkling2(reader, tensors, meta, vision):
 def muse(reader, tensors, meta, vision, family, audio):
     text, out = gguf_text.translate(reader, tensors, family)
     arch = reader.fields["general.architecture"].contents()
+    tokens = None
+
+    def token_id(key, spelling):
+        nonlocal tokens
+        if field := reader.fields.get(f"{arch}.{key}"):
+            return field.contents()
+        # The released 1.5 bundle identifies the two placeholders only
+        # through the tokenizer. The still-image slot is the patch token.
+        if tokens is None:
+            tokens = reader.fields["tokenizer.ggml.tokens"].contents()
+        return tokens.index(spelling)
+
     cfg = {
         "model_type": family,
         "text_config": text,
-        "image_token_id": reader.fields[arch + ".image_token_id"].contents(),
-        "video_token_id": reader.fields[arch + ".video_token_id"].contents(),
+        "image_token_id": token_id("image_token_id", "<|patch|>"),
+        "video_token_id": token_id("video_token_id", "<|video|>"),
         "out_hidden_size": vision["mm.0.weight"].shape[1],
         "projector_hidden_size": vision["mm.1.weight"].shape[0],
         "vision_config": {

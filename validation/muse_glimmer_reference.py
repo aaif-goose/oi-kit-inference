@@ -48,27 +48,57 @@ def verify(path, *, assistant=False):
     raise ValueError(f"no complete Glimmer 1.5 artifact in {path}")
 
 
-def load_target(path):
+def load_target(path, *, media=False):
     release = verify(path)
     policy = None
-    if path.is_file():
+    if path.is_file() and media:
+        import gguf_image
+
+        (projector,) = path.parent.glob("mmproj-*.gguf")
+        inventory = json.loads(Path(__file__).with_name("muse_glimmer_inventory.json").read_text())
+        with projector.open("rb") as source:
+            if hashlib.file_digest(source, "sha256").hexdigest() != inventory[release]["files"][projector.name]["sha256"]:
+                raise ValueError("projector digest mismatch")
+        (outer, weights), _ = gguf_image.translate(path, "muse_glimmer", publisher.read_gguf)
+        config = outer["text_config"]
+    elif path.is_file():
         config, weights = gguf_text.translate(*publisher.read_gguf(path), "muse_glimmer")
     else:
         outer, raw = publisher.safetensors(path)
         config = outer["text_config"]
         for key in list(raw):
-            if key.startswith("model.vision"):
+            if not media and key.startswith("model.vision"):
                 del raw[key]
         policy = publisher.glimmer_policy("muse_glimmer", raw, outer.get("quantization_config"))
         weights = publisher.convert_weights(raw, config, None)
+        if media:
+            weights.update({k: v for k, v in raw.items() if k.startswith("model.vision")})
         del raw
         for key in list(weights):
             weights[key] = weights[key].float()
     residuals = publisher.muse_weights(config, weights)
-    cfg = AutoConfig.for_model("muse_glimmer", text_config=config, out_hidden_size=config["hidden_size"])
+    if media:
+        import publisher_sources
+
+        cfg = AutoConfig.for_model("muse_glimmer", **{
+            k: outer[k] for k in ("text_config", "vision_config", "image_token_id", "video_token_id",
+                                  "out_hidden_size", "projector_hidden_size", "projector_hidden_act") if k in outer
+        })
+        factory = publisher_sources.glimmer15("modeling").MuseGlimmerForConditionalGeneration._from_config
+    else:
+        cfg = AutoConfig.for_model("muse_glimmer", text_config=config, out_hidden_size=config["hidden_size"])
+        factory = AutoModelForImageTextToText.from_config
     with torch.device("meta"):
-        model = AutoModelForImageTextToText.from_config(cfg, attn_implementation="eager")
-    model.model.vision_tower = model.model.vision_adapter = model.model.vision_projection = None
+        model = factory(cfg, attn_implementation="eager")
+    if media:
+        for name in ("vision_tower", "vision_adapter", "vision_projection"):
+            prefix = f"model.{name}."
+            state = {k.removeprefix(prefix): weights.pop(k) for k in list(weights) if k.startswith(prefix)}
+            publisher.bindings.load(getattr(model.model, name), state, assign=True)
+        tower = model.model.vision_tower
+        tower.rotary_emb = type(tower.rotary_emb)(tower.config)
+    else:
+        model.model.vision_tower = model.model.vision_adapter = model.model.vision_projection = None
     publisher.bindings.load(model.lm_head, {"weight": weights.pop("lm_head.weight")}, assign=True)
     text = model.model.language_model
     publisher.bindings.load(text, {k.removeprefix("model."): v for k, v in weights.items()}, assign=True)
@@ -83,10 +113,20 @@ def compare(probe, atol, draft, capture):
     report = json.loads(probe.read_text())
     output = report["output"]
     observed = load_file(probe.with_name(output["tensor_file"]))
-    release, model = load_target(Path(report["model"]["checkpoint_path"]))
+    prepared = report["input"].get("prepared_reference")
+    inputs = {}
+    if prepared:
+        import muse_glimmer_media
+
+        if draft:
+            raise ValueError("the selector comparison requires a text prompt")
+        inputs = muse_glimmer_media.replay(
+            Path(prepared), report["input"]["token_ids"], output["fed_token_ids"]
+        )
+    release, model = load_target(Path(report["model"]["checkpoint_path"]), media=bool(prepared))
     run = publisher.run_sequence(
         torch, model, torch.device("cpu"), report["input"]["token_ids"], output["fed_token_ids"],
-        capture=True, require_cache_length=True, capture_all_prefill=True,
+        capture=True, require_cache_length=True, capture_all_prefill=True, prefill_kwargs=inputs,
     )
     native = torch.cat([observed["prefill.logits"], observed["decode.logits"]]).float()
     reference = torch.cat([run.prefill_logits[-1:], run.decode_logits])
