@@ -24,6 +24,105 @@ finish the reply earlier. Pico keeps its iOS memory-warning handling and
 cooperative request cancellation. A loaded generation forecast uses the same
 ceiling when estimating request memory.
 
+## Live KV compression
+
+Ordinary and controlled sessions use the same paged attention store. Dense
+storage is the default. To compress only the live keys and values of an
+existing execution plan, select finite paging limits and an encoding for
+each operand.
+
+```rust
+use oi_kit_inference_core::{KvCompression, KvEncoding, PagedStatePlan};
+
+let plan = plan
+    .with_paged_state(PagedStatePlan::new(128, 512 << 20, 128 << 20)?)
+    .with_kv_compression(KvCompression {
+        keys: KvEncoding::TurboQuantProd4,
+        values: KvEncoding::TurboQuant3,
+    });
+```
+
+`KvCompression::uniform(KvEncoding::AffineInt4)` selects the same encoding
+for both operands. `PagedCacheOptions::with_kv_compression` exposes the same
+choice to low-level callers. A zero host residency limit keeps the pages on
+device. MLX and Candle on Apple Metal pack and reconstruct vectors up to
+512 channels on the GPU. Each layout uploads its immutable transform table
+once per manager. CPU execution, other accelerators and larger affine rows
+use the host fallback, which synchronizes conversion transfers. Budget for
+transform tables and decoded attention workspace in addition to retained
+pages. Cold memory forecasts do not apply a compression discount.
+
+`PagedStatePlan::adaptive` chooses a physical page size from the expected
+context and budgets. It selects 512 positions for contexts of at least
+2,048 tokens with at least 128 MiB and 128 positions otherwise. Larger pages increase prefill workspace
+and require an explicit size, for example 2,048 positions. Explicit plans
+retain their configured size. Eligible full-attention Metal caches reserve
+up to 32 additional positions on a partial page for single-token writes.
+Device accounting includes spare capacity. Branches expose only committed
+rows and cannot independently overwrite the same suffix.
+
+Both the execution plan and paged options accept
+`with_kv_compression_schedule(KvCompressionSchedule::AfterPrefill)`.
+The default is `Immediate`. For full-attention KV, the runtime can retain
+a dense private prefix across multi-token appends. Scans visit page-sized
+slices. Staging requires aggregate device cache usage after growth to fit
+half the configured device budget and a pool reservation for the new
+allocation during concatenation. A single-token update, insufficient
+headroom or explicit finalization converts the prefix. Subsequent appends
+encode incrementally. This policy uses submission length, so a one-token
+prompt remainder triggers conversion and an initial multi-token speculative
+update can continue staging. Sliding and key-only streams encode immediately.
+Snapshots retain the current representation and frontier.
+
+MLX and Candle Metal read compressed FP32, FP16 and BF16 operands directly
+in paged attention. Keys and values can independently be dense or packed.
+Both head widths must fit 256 channels and packed keys require a multiple
+of 32. The manager must have a device table for each compressed operand.
+The device uses the original KV precision when reconstructing a row and
+the attention request controls score and probability rounding. Ordered BF16
+products require matching BF16 cache precision. Unsupported layouts and
+missing tables use the ordinary page decoder. Transient suffixes remain
+dense. Truncation and snapshots keep physical rows. Device-only single-token
+decode can batch page completions within a sweep. Independent packed value
+coordinates can use a parallel FP32 sum. Floating-point results may differ
+from a sequential sum even with the same stored rows.
+
+The `kv_cache_bench` example accepts a SafeTensors directory or GGUF file
+and a plain-text sample. It uses the artifact tokenizer and teacher forcing,
+measures completed inference separately from score extraction, and reports
+each run as JSON. `--page 0` (the default) selects adaptive paging from the prefill length.
+A positive value fixes the physical page size. `--chunk` limits tokens per prefill submission. The
+benchmark checks the final cache frontier against the full replay length.
+`--codecs int8,int4,tq4,tq3,prod4` selects which compressed runs follow the
+dense baseline. Profiles `k8v4`, `k8h4` and `k8h3` pair affine INT8 keys
+with affine INT4, Hadamard4 and Hadamard3 values respectively. `kh3` keeps
+dense keys, `h4h3` uses Hadamard4 keys and both use Hadamard3 values.
+`h3` and `h4` select symmetric Hadamard encodings. The corresponding dense-rotation controls
+are `k8t4`, `k8t3`, `kt3`, `t4t3`, `tq3` and `tq4`. `--defer` requests
+AfterPrefill and `--budget-mib` sets the device limit. The first decode
+includes conversion and the decode-only quality metrics include warmup
+steps. Cache peaks measure admitted logical storage. Compressed trials require direct attention reads and zero
+host conversions. The first run includes cold initialization. Use subsequent
+runs to compare warm latency. The dense and compressed runs share page size,
+token IDs and cache limits. Quality metrics include KL divergence from
+dense next-token probabilities, greedy agreement and average negative log
+likelihood of the supplied continuations.
+
+```sh
+cargo run --release -p oi-kit-inference --no-default-features \
+  --features mlx,metal,candle-metal --example kv_cache_bench -- \
+  /path/to/checkpoint README.md --prefill 256 --decode 32 --warmup 4 --repeats 3
+```
+
+Compression is lossy and can change scores and generated tokens. It applies
+to F32, F16 and BF16 KV vectors, including the mutable tail. Append-only
+records, MLA latent state and nonpaged state retain their native layouts.
+Snapshots and speculative branches preserve encoded rows. Live spill retains
+the same physical bytes. Persisted prompt prefixes require dense logical
+tensors and carry no codec identity. Execution plans combining compression
+with prompt-cache persistence or without paging fail validation with
+`ExecutionPlanError::IncompatibleKvCompression`.
+
 ## Automatic prompt-cache reuse
 
 Ordinary, controlled, and observed generation share automatic prompt-cache

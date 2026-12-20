@@ -87,6 +87,7 @@ fn represented_payloads<M: CacheTensorStorage>(
         .collect()
 }
 
+#[track_caller]
 fn private_copy<R>(expected_bytes: u64, fork: impl FnOnce() -> R) -> R {
     let (result, traffic) = oi_kit_inference_core::cache::copy_profiling::measure_traffic(fork);
     assert!(
@@ -130,8 +131,10 @@ fn check_branches<
         drop(M::copy_tensor(keys, queue).unwrap())
     });
     drop(lease);
-    let snapshot = private_copy(8, || state.isolated_snapshot(queue).unwrap());
-    let prediction = private_copy(8, || state.fork_prediction_target_state(queue).unwrap());
+    // Forked attention shares immutable views. Each catalog still reserves
+    // enough space to replace its private tail on a divergent append.
+    let snapshot = private_copy(0, || state.isolated_snapshot(queue).unwrap());
+    let prediction = private_copy(0, || state.fork_prediction_target_state(queue).unwrap());
     for child in [&snapshot, &prediction] {
         assert_ne!(manager(child).session_id(), parent.session_id());
         assert_eq!(manager(child).pool(), parent.pool());
@@ -159,7 +162,7 @@ fn verify_native_fork_scaling<M: HybridCacheStorage>(queue: &M::Queue) {
         append(&mut state, 0..(2 * pages + 1) as i32, queue);
         let metadata = manager(&state).snapshot_estimate().unwrap();
         assert_eq!(metadata.retained_bytes - metadata.copy_bytes, sealed);
-        let fork = || private_copy(tail, || state.fork_prediction_target_state(queue).unwrap());
+        let fork = || private_copy(0, || state.fork_prediction_target_state(queue).unwrap());
         let first = fork();
         let second = fork();
         assert_eq!(
@@ -173,7 +176,7 @@ fn verify_native_fork_scaling<M: HybridCacheStorage>(queue: &M::Queue) {
         );
         drop((state, first, second));
         assert_eq!(pool.report().unwrap().current_device_bytes, 0);
-        println!("{pages} native pages, {sealed} sealed bytes, 0 sealed bytes copied, {tail} private bytes and {} catalog allowance per fork", metadata.copy_bytes);
+        println!("{pages} native pages, {sealed} sealed bytes, 0 sealed bytes copied, {tail} reserved bytes and {} catalog allowance per fork", metadata.copy_bytes);
     }
 }
 
@@ -833,6 +836,332 @@ where
     assert_eq!(directory.path().read_dir().unwrap().count(), 0);
 }
 
+/// A retained scan and a dense realization must see the same encoded history
+/// across partial appends, a crossing-page rollback and publisher teardown.
+fn encoded_history<B, M>(queue: &M::Queue, dtype: TensorElementType)
+where
+    B: NeuralBackend<Tensor = M::Value>,
+    M: HybridCacheStorage,
+{
+    use oi_kit_inference_core::{KvCompression, KvEncoding::*};
+    let arithmetic = if dtype == TensorElementType::Bf16 {
+        oi_kit_inference_nn::AttentionArithmetic::InputScores
+    } else {
+        oi_kit_inference_nn::AttentionArithmetic::Fused
+    };
+    for compression in [
+        KvCompression {
+            keys: Hadamard4,
+            values: Hadamard3,
+        },
+        KvCompression {
+            keys: AffineInt8,
+            values: Hadamard3,
+        },
+        KvCompression::uniform(AffineInt8),
+        KvCompression::uniform(AffineInt4),
+        KvCompression {
+            keys: TurboQuant3,
+            values: TurboQuant4,
+        },
+        KvCompression {
+            keys: TurboQuantProd4,
+            values: TurboQuant3,
+        },
+        KvCompression {
+            keys: Dense,
+            values: AffineInt4,
+        },
+    ] {
+        let defer = compression.keys == Hadamard4;
+        let spill = compression.keys == AffineInt4;
+        let directory = tempfile::tempdir().unwrap();
+        let host = 4 * M::host_capacity_bound(4 * 2 * 44).unwrap();
+        let pool = oi_kit_inference_runtime::cache::CacheResidencyPool::new(
+            oi_kit_inference_runtime::cache::CachePoolLimits::new(
+                1 << 20,
+                host * 8,
+                1 << 20,
+                1 << 20,
+            )
+            .unwrap(),
+        );
+        // Resident decode crosses a complete batch, a partial batch and a
+        // tail. Odd page lengths exercise partial SIMD reductions.
+        let options = if spill {
+            PagedCacheOptions::new(4, 2048, host, 1)
+                .unwrap()
+                .with_live_disk(directory.path(), 1 << 20, 1)
+                .unwrap()
+        } else {
+            PagedCacheOptions::new(37, 1 << 20, 0, 1).unwrap()
+        };
+        let options = options
+            .with_pool(pool.clone())
+            .unwrap()
+            .with_full_attention(true)
+            .with_kv_compression(compression)
+            .with_kv_compression_schedule(if defer {
+                oi_kit_inference_core::KvCompressionSchedule::AfterPrefill
+            } else {
+                Default::default()
+            });
+        let manager = CacheResidencyManager::<M>::new(options).unwrap();
+
+        let mut state = KeyValueState::<M>::paged(
+            layout(LayerCachePolicy::key_value(AttentionPolicy::Full, 2, 64).unwrap()),
+            manager,
+            None,
+        )
+        .unwrap();
+        let tensor = |start: i32, len: i32| {
+            let data: Vec<_> = (start * 128..(start + len) * 128)
+                .map(|i| (i as f32 * 0.13).sin())
+                .collect();
+            let tensor = M::Value::from_f32_slice(&data, &[1, len, 2, 64], queue)
+                .unwrap()
+                .transpose_axes(&[0, 2, 1, 3], queue)
+                .unwrap();
+            if dtype != TensorElementType::F32 {
+                tensor.cast_float(dtype, queue).unwrap()
+            } else {
+                tensor
+            }
+        };
+        let cache = state.layer(0).unwrap();
+        let total = if spill { 10 } else { 373 };
+        for (start, len) in [(0, 3), (3, total - 3)] {
+            cache
+                .update_for_attention(tensor(start, len), tensor(start + 2, len), queue)
+                .unwrap();
+        }
+
+        let KeyValueLayerState::Paged(cache) = cache else {
+            panic!("expected paged KV")
+        };
+        if defer {
+            assert_eq!(cache.tail_len(), total);
+        } else {
+            assert!(cache.report().unwrap().current_device_bytes < total as u64 * 128 * 2 * 4);
+        }
+        let prefix = if spill {
+            cache
+                .append(
+                    M::into_storage(tensor(10, 23)),
+                    M::into_storage(tensor(12, 23)),
+                    queue,
+                )
+                .unwrap();
+            assert!(cache.report().unwrap().current_disk_bytes > 0);
+            30
+        } else {
+            337
+        };
+        if !spill && compression.keys == AffineInt8 && compression.values == Hadamard3 {
+            // A truncated page must remain self-describing after the original
+            // cursor is gone. Opening an existing catalog must also preserve
+            // enough geometry to read before the next append.
+            cache.truncate(prefix - 2, queue).unwrap();
+            let probe = |cache: &oi_kit_inference_runtime::cache::PagedKeyValueCache<M>| {
+                let read = cache
+                    .read_transient(
+                        oi_kit_inference_nn::AttentionRequest {
+                            queries: tensor(1, 1),
+                            keys: tensor(2, 1),
+                            values: tensor(3, 1),
+                            arithmetic,
+                            scale: 0.125,
+                            mask: None,
+                            sinks: None,
+                            softcap: None,
+                        },
+                        queue,
+                    )
+                    .unwrap();
+                M::borrow_value(&read).to_f32_vec(queue).unwrap()
+            };
+            let expected = probe(cache);
+            *cache = oi_kit_inference_runtime::cache::PagedKeyValueCache::new(
+                cache.manager().clone(),
+                0,
+                None,
+            )
+            .unwrap();
+            assert_eq!(probe(cache), expected);
+            let saved = cache.checkpoint_clone_state().unwrap();
+            cache
+                .append(
+                    M::into_storage(tensor(99, 1)),
+                    M::into_storage(tensor(80, 1)),
+                    queue,
+                )
+                .unwrap();
+            cache
+                .append(
+                    M::into_storage(tensor(100, 1)),
+                    M::into_storage(tensor(81, 1)),
+                    queue,
+                )
+                .unwrap();
+            let branch_expected = probe(cache);
+            let held = pool
+                .reserve(oi_kit_inference_runtime::cache::CachePoolUsage {
+                    device_bytes: (1 << 20) - pool.report().unwrap().current_device_bytes,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert!(state.isolated_snapshot(queue).is_err());
+            drop(held);
+            let mut branch = state.isolated_snapshot(queue).unwrap();
+            let KeyValueLayerState::Paged(cache) = state.layer(0).unwrap() else {
+                unreachable!()
+            };
+            cache.restore_checkpoint(&saved, queue).unwrap();
+            assert_eq!(probe(cache), expected);
+            let KeyValueLayerState::Paged(child) = branch.layer(0).unwrap() else {
+                unreachable!()
+            };
+            assert_eq!(probe(child), branch_expected);
+            child
+                .append(
+                    M::into_storage(tensor(101, 1)),
+                    M::into_storage(tensor(82, 1)),
+                    queue,
+                )
+                .unwrap();
+            assert_eq!(probe(cache), expected);
+            child.finalize().unwrap();
+            let reopened = oi_kit_inference_runtime::cache::PagedKeyValueCache::new(
+                child.manager().clone(),
+                0,
+                None,
+            )
+            .unwrap();
+            assert_eq!(probe(&reopened), probe(child));
+        }
+        let KeyValueLayerState::Paged(cache) = state.layer(0).unwrap() else {
+            unreachable!()
+        };
+        if !spill {
+            // Replay a tentative suffix after rollback with a partially filled page.
+            for _ in 0..2 {
+                cache.truncate(prefix - 2, queue).unwrap();
+                for i in (prefix as i32 - 2)..prefix as i32 {
+                    cache
+                        .append(
+                            M::into_storage(tensor(i, 1)),
+                            M::into_storage(tensor(i + 2, 1)),
+                            queue,
+                        )
+                        .unwrap();
+                }
+            }
+        } else {
+            cache.truncate(prefix, queue).unwrap();
+        }
+        let cache = state.layer(0).unwrap();
+        let (k, v) = cache
+            .update_for_attention(
+                tensor(prefix as i32, 1),
+                tensor(prefix as i32 + 2, 1),
+                queue,
+            )
+            .unwrap();
+        let query = tensor(2, 1);
+        let request = |keys, values| oi_kit_inference_nn::AttentionRequest {
+            queries: query.clone(),
+            keys,
+            values,
+            arithmetic,
+            scale: 0.125,
+            mask: None,
+            sinks: None,
+            softcap: None,
+        };
+        let live = cache
+            .attention(request(k.clone(), v.clone()), queue)
+            .unwrap()
+            .to_f32_vec(queue)
+            .unwrap();
+        let read = cache.retain_attention(&k, &v, queue).unwrap();
+        drop(state);
+        let dense = read.materialize(queue).unwrap();
+        let (keys, values) = dense.operands();
+        let expected =
+            B::attention_with_sinks(request(keys.clone(), values.clone()), queue).unwrap();
+        let reference = expected.to_f32_vec(queue).unwrap();
+        let live_error = maximum_attention_error(&live, &reference);
+        assert!(
+            live_error < 1e-4,
+            "live {compression:?} {dtype:?} error {live_error}"
+        );
+        let actual = read
+            .attend::<B>(query, 0.125, arithmetic, None, queue)
+            .unwrap();
+        let retained_error =
+            maximum_attention_error(&actual.to_f32_vec(queue).unwrap(), &reference);
+        assert!(
+            retained_error < 1e-4,
+            "retained {compression:?} {dtype:?} error {retained_error}"
+        );
+    }
+}
+
+#[cfg(feature = "candle")]
+#[test]
+fn candle_encoded_history() {
+    use oi_kit_inference_backend_candle::{CandleCacheStorage, CandleContext, CandleNeuralBackend};
+    encoded_history::<CandleNeuralBackend, CandleCacheStorage>(
+        &CandleContext::cpu(),
+        TensorElementType::F32,
+    );
+}
+
+#[cfg(feature = "mlx")]
+#[test]
+fn mlx_encoded_history() {
+    use oi_kit_inference_backend_mlx::backend::{
+        nn::shared::MlxNeuralBackend, runtime::cache::MlxCacheBackend,
+    };
+    let queue =
+        safemlx::Stream::new_with_device(&safemlx::Device::new(safemlx::DeviceType::Cpu, 0));
+    encoded_history::<MlxNeuralBackend, MlxCacheBackend>(&queue, TensorElementType::F32);
+}
+
+#[cfg(all(feature = "mlx", feature = "metal", target_os = "macos"))]
+#[test]
+#[ignore = "requires Metal"]
+fn mlx_metal_encoded_history() {
+    use oi_kit_inference_backend_mlx::backend::{
+        nn::shared::MlxNeuralBackend, runtime::cache::MlxCacheBackend,
+    };
+    let queue =
+        safemlx::Stream::new_with_device(&safemlx::Device::new(safemlx::DeviceType::Gpu, 0));
+    for dtype in [
+        TensorElementType::F32,
+        TensorElementType::F16,
+        TensorElementType::Bf16,
+    ] {
+        encoded_history::<MlxNeuralBackend, MlxCacheBackend>(&queue, dtype);
+    }
+}
+
+#[cfg(all(feature = "candle-metal", target_os = "macos"))]
+#[test]
+#[ignore = "requires Metal"]
+fn candle_metal_encoded_history() {
+    use oi_kit_inference_backend_candle::{CandleCacheStorage, CandleContext, CandleNeuralBackend};
+    let plan = oi_kit_inference_core::DevicePlan::new("candle", "metal:0").unwrap();
+    let queue = CandleContext::open(&plan).unwrap();
+    for dtype in [
+        TensorElementType::F32,
+        TensorElementType::F16,
+        TensorElementType::Bf16,
+    ] {
+        encoded_history::<CandleNeuralBackend, CandleCacheStorage>(&queue, dtype);
+    }
+}
+
 fn state_owners<B, M>(queue: M::Queue, synchronize: impl Fn(&M::Queue))
 where
     B: NeuralBackend<Tensor = M::Value> + 'static,
@@ -856,7 +1185,7 @@ where
     .unwrap();
     append(&mut kv, 0..17, &queue);
     check_branches::<B, M, _>(&kv, manager, &queue);
-    let mut candidate = private_copy(8, || kv.transaction_candidate(&queue).unwrap());
+    let mut candidate = private_copy(0, || kv.transaction_candidate(&queue).unwrap());
     let sealed = payloads(manager(&kv), &queue);
     assert_eq!(payloads(manager(&candidate), &queue), sealed);
     let mut abandoned = private_copy(8, || kv.branch().unwrap());
@@ -893,7 +1222,7 @@ where
         .update_for_attention(prefix.clone(), prefix, &queue)
         .unwrap();
     check_branches::<B, M, _>(&hybrid, |state| state.residency_manager().unwrap(), &queue);
-    let backbone = private_copy(8, || hybrid.transaction_candidate(&queue).unwrap());
+    let backbone = private_copy(0, || hybrid.transaction_candidate(&queue).unwrap());
     assert_eq!(
         payloads(backbone.residency_manager().unwrap(), &queue),
         payloads(hybrid.residency_manager().unwrap(), &queue)
@@ -934,7 +1263,7 @@ where
     M::reclaim_copies();
     assert_eq!(left_pool.report().unwrap().current_device_bytes, baseline);
     for commit in [false, true] {
-        let branch = private_copy(16, || joint.branch().unwrap());
+        let branch = private_copy(0, || joint.branch().unwrap());
         let (left, right) = branch.parts();
         assert_eq!(
             payloads(left.residency_manager().unwrap(), &queue),
@@ -961,7 +1290,7 @@ where
     let retention = budget
         .reserve(SnapshotResourceKind::Snapshot, Some(estimate))
         .unwrap();
-    let saved = private_copy(16, || joint.copy_isolated(&retention).unwrap());
+    let saved = private_copy(0, || joint.copy_isolated(&retention).unwrap());
     joint.restore_isolated(saved).unwrap();
     assert_eq!(payloads(manager(joint.parts().1), &queue), expected_right);
 
@@ -985,7 +1314,7 @@ where
         PortablePredictionTargetState::<B, M, oi_kit_inference_core::BackendFailure>::from_state(
             source,
         );
-    let mut saved = private_copy(8, || live.settled_prediction_fork(&queue).unwrap());
+    let mut saved = private_copy(0, || live.settled_prediction_fork(&queue).unwrap());
     let mut restored: KeyValueState<M> = saved
         .settled_prediction_fork(&queue)
         .unwrap()
@@ -1210,8 +1539,8 @@ fn hybrid_streams<B: NeuralBackend<Tensor = M::Value>, M: HybridCacheStorage>(qu
         let source =
             represented_payloads(state.residency_manager().unwrap(), representation, &queue);
         assert_eq!(source.len(), 8);
-        let snapshot = private_copy(8, || state.isolated_snapshot(&queue).unwrap());
-        let prediction = private_copy(if compressed { 8 } else { 4 }, || {
+        let snapshot = private_copy(0, || state.isolated_snapshot(&queue).unwrap());
+        let prediction = private_copy(0, || {
             oi_kit_inference_runtime::DecoderPipelineState::<B>::fork_pipeline_state(&state, &queue)
                 .unwrap()
         });
@@ -1487,14 +1816,14 @@ fn prediction_lane_lists_fork_their_common_catalog_once() {
         );
         assert!(child.layer_block_ids(1, repr, 0, 5, 0).unwrap().is_empty());
     };
-    let single = private_copy(8, || lanes[0].isolated_snapshot(&queue).unwrap());
+    let single = private_copy(0, || lanes[0].isolated_snapshot(&queue).unwrap());
     check_single(
         single.residency_manager().unwrap(),
         CacheRepresentation::CompressedLatentRotary,
     );
     drop(single);
     let other_lane = lanes.pop().unwrap();
-    let subset = private_copy(8, || {
+    let subset = private_copy(0, || {
         <Sequential as PredictionStateLifecycle<CandleNeuralBackend, Materializer>>::snapshot(
             &lanes, &queue,
         )
@@ -1541,14 +1870,14 @@ fn prediction_lane_lists_fork_their_common_catalog_once() {
         lanes.push(lane);
     }
     let reservation = reserve();
-    let single = private_copy(8, || lanes[0].isolated_snapshot(&queue).unwrap());
+    let single = private_copy(0, || lanes[0].isolated_snapshot(&queue).unwrap());
     check_single(
         single.residency_manager().unwrap(),
         CacheRepresentation::KeyValue,
     );
     drop(single);
     let other_lane = lanes.pop().unwrap();
-    let subset = private_copy(8, || {
+    let subset = private_copy(0, || {
         <Pooling as PredictionStateLifecycle<CandleNeuralBackend, Materializer>>::snapshot(
             &lanes, &queue,
         )

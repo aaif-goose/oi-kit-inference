@@ -123,6 +123,110 @@ Scoped refinement receives a temporary projection of its rank-local attention cu
 The canonical state owner stays outside the model invocation. Expired projection
 clones cannot read subsequent cache contents.
 
+## Paged key and value encoding
+
+The [row codecs](../oi-kit-inference-nn/src/kv_encoding.rs) operate on
+individual head vectors. The runtime [conversion path](../oi-kit-inference-runtime/src/cache/live/encoding.rs)
+dispatches through `LiveCacheBackend::convert_kv_rows`. MLX and Candle
+bind the [shared Metal operator](../oi-kit-inference-nn/src/kv_encoding.metal)
+with one 32-lane SIMD group per head vector. The write kernel fuses
+statistics, transform, quantization and packing. The read kernel fuses
+unpacking and reconstruction. Both use FP32 arithmetic and a device table
+keyed by codec, width and scalar type. The portable fallback uses completed
+host transfers. Cache telemetry separates native and host conversions and
+reports the retained transform payload separately from KV pages.
+
+The runtime stores each packed operand as
+a U8 tensor with the original leading dimensions and token axis. A four-byte
+header identifies logical width, scalar type and encoding. Metadata and
+low-bit codes travel with each row, so a page cut or rollback only slices
+the token axis. The cache pool charges the physical tensor sizes. Before
+the first attention sweep the runtime supplies device tables for the
+compressed operands through `CacheAttentionAccumulator::bind_packed_kv`.
+An accepting accumulator receives physical rows for sealed pages and the
+mutable tail. Dense operands and transient suffixes retain their logical
+types. The same lease and completion rules apply to both representations.
+
+On MLX and Candle Metal, the score dot reconstructs keys and the weighted
+sum reconstructs values in threadgroup memory. A SIMD group shares a key
+across up to 32 query rows from the same KV head. Eight SIMD groups share
+a tile of eight values for prefill and for products requiring whole-row
+reconstruction. For single-token queries with up to eight query heads per
+KV head and at least 32 tokens on the page, the neutral grid selector can
+assign one SIMD group per output coordinate. Lanes read independent value
+coordinates at successive token positions and reduce their FP32 sums.
+This applies to affine rows and FP32 Hadamard values in the rotated basis.
+The changed summation order can change low bits. Ordered BF16 products
+retain their prescribed reduction lanes. The kernels restore FP32, FP16 or BF16 precision
+before the FP32 products. Online softmax merges page products. Rounded
+attention uses a separate probability sweep. Ordered BF16 attention keeps
+the full context's reduction lanes across page boundaries. For that path,
+when a bank has at most 256 output elements and the page contains at least
+32 tokens, each lane uses its own threadgroup. The maximum and mass sweeps
+skip V. `kv_direct_blocks` counts physical blocks once per successful sweep
+and excludes transient inputs. Fallback paths decode one page at a time
+and report the decoded operands as scratch.
+
+A sealed live KV page retains its logical K/V widths and original dtype
+alongside its physical shapes. Catalog forks and crossing-page truncations
+preserve this geometry. Reopening checks agreement across the selected rank's
+pages before decoding any rows. An unsealed tail belongs to its cursor and
+requires a checkpoint or explicit finalization before transfer of ownership.
+The raw page publication API rejects compressed KV without logical geometry.
+
+For ordinary single-token decode the runtime groups up to eight sealed
+device-only pages per submission, subject to accumulator support. The group
+limit is 16,384 positions for device budgets of at least 1 GiB and 4,096
+otherwise. A larger page runs alone. MLX evaluates the recurrence at the
+end of the group and keeps
+its leases together in the recovery scope. Candle synchronizes once and
+quarantines the group on completion failure. Scratch estimates sum the
+page estimates within a group for the general scan. Promotion, separate
+reconstruction, transient
+suffixes, private tails and multi-token prefill keep individual submissions.
+
+Fully visible pages without an explicit mask skip mask application. For
+single-query F32 attention with 64 or 128 channels, MLX and Candle on Metal
+share a split-KV kernel for uniform pages of 32 to 4,096 positions. The
+neutral operator validates geometry and builds a table of buffer slots and
+token offsets. Native bindings cache this immutable table independently
+of the leased buffers. Each SIMD group reads up to 32 tokens, sharing dense,
+affine or signed Hadamard K/V across up to two query heads. A second dispatch
+merges maxima, masses and weighted values. The native allocators manage
+temporary partials. The reduction order can affect rounding. Explicit masks,
+relative bias, score caps, sinks, sliding windows and ordered reductions use
+the general scan. `kv_fused_pages` counts page visits across sweeps including
+dense inputs.
+
+| Encoding | Payload bytes for width d | Metadata included in size |
+| --- | ---: | --- |
+| AffineInt8 | 12 + d | Header and FP32 minimum and maximum |
+| AffineInt4 | 12 + ceil(d / 2) | Header and FP32 minimum and maximum |
+| TurboQuant3 | 8 + ceil(3d / 8) | Header and FP32 norm |
+| TurboQuant4 | 8 + ceil(d / 2) | Header and FP32 norm |
+| Hadamard3 | 8 + ceil(3d / 8) | Header and FP32 norm |
+| Hadamard4 | 8 + ceil(d / 2) | Header and FP32 norm |
+| TurboQuantProd4 | 12 + ceil(d / 2) | Header, FP32 norm and residual norm |
+
+The [TurboQuant algorithms](https://arxiv.org/abs/2504.19874) use a shared
+seeded orthogonal rotation and Lloyd-Max centroids for the coordinate
+distribution of a uniform unit vector. PROD uses three centroid bits and
+one independent Gaussian projection sign per channel to correct the
+reconstruction for inner products. Each paged policy shares the transforms
+across matching layouts. The host implementation limits TurboQuant widths
+to 512 to bound the quadratic matrices. Affine widths fit a positive u16.
+Small vectors can cost more to encode than to store densely.
+
+Hadamard3 and Hadamard4 use the same centroid quantizer with a seeded
+sign vector followed by a normalized Walsh–Hadamard transform for
+power-of-two widths. Other widths use the corresponding dense TurboQuant
+rotation and row tag. For eligible FP32 Metal scans the backend transforms
+the query once per scan for packed Hadamard keys. It sums Hadamard values
+in their stored basis and applies the inverse to the final result. Each
+operand makes this choice independently. FP16 and BF16 reconstruct before
+rounding. Mixed scans with a transient dense suffix use ordinary decoding
+when a shared rotated basis would be required.
+
 ## Paged-cache teardown
 
 The portable execution owner closes admission and joins its disk and host-demotion workers before releasing execution resources. Each manager, fork and restored cache carries the execution owner's registration. Dropping the last manager handle signals its workers and returns while an active transfer can still finish. Standalone callers with their own execution lifetime open catalogs through `CacheExecutionContext::open` and drop the context outside native locks.
