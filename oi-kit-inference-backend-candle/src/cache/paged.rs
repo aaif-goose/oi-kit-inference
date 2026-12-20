@@ -147,6 +147,9 @@ impl oi_kit_inference_core::cache::mechanisms::BlockAttentionStorage for CandleC
 }
 
 impl PagedKeyValueStorage for CandleCacheStorage {
+    fn reserves_paged_tail(queue: &CandleContext) -> bool {
+        queue.device.is_metal()
+    }
     fn describe_paged_append(
         invocation: &MechanismInvocation,
     ) -> Result<MechanismMemoryContract, Error> {
@@ -294,10 +297,11 @@ impl RetainedHeadScan {
             let group = head / (heads / groups);
             let view = |t: &CandleTensor| t.wrap_view(t.value.narrow(1, group, 1));
             let (k, v) = (view(tensors[0])?, view(tensors[1])?);
-            workspace = workspace.saturating_add(scan.accumulate_page(
+            workspace = workspace.saturating_add(scan.accumulate_tile(
                 page.clone(),
                 selected.clone(),
                 [&k, &v],
+                true,
                 queue,
             )?);
         }
@@ -306,6 +310,16 @@ impl RetainedHeadScan {
 }
 
 impl CacheAttentionAccumulator<CandleTensor, CandleContext> for RetainedHeadScan {
+    fn bind_packed_kv(
+        &mut self,
+        binding: oi_kit_inference_nn::kv_encoding::PackedKv<CandleTensor>,
+    ) -> bool {
+        // All heads share the same arithmetic, dtype and channel geometry.
+        self.heads
+            .iter_mut()
+            .all(|head| head.bind_packed_kv(binding.clone()))
+    }
+
     fn scan(&self) -> AttentionScan {
         self.heads[0].scan()
     }
@@ -324,13 +338,27 @@ impl CacheAttentionAccumulator<CandleTensor, CandleContext> for RetainedHeadScan
         retention: impl Sized + 'static,
     ) -> Result<u64, BackendFailure> {
         let geometry = self.heads[0].geometry;
+        // A single query over packed values needs only one score per
+        // position. Keep the page reduction intact up to a bounded score
+        // tile, even when dense keys need several conversion tiles.
+        let tile = if self.heads[0].queries.dim(2) == 1
+            && self.heads[0]
+                .packed
+                .as_ref()
+                .is_some_and(|p| p.values.is_some())
+            && tensors[1].value.dtype() == DType::U8
+        {
+            512
+        } else {
+            32
+        };
         let mut scan_range = |range: Range<i64>| {
             (range.start..range.end)
-                .step_by(32)
+                .step_by(tile as usize)
                 .try_fold(0u64, |peak, start| {
                     self.tile(
                         positions.clone(),
-                        start..(start + 32).min(range.end),
+                        start..(start + tile).min(range.end),
                         tensors,
                         queue,
                     )
@@ -408,9 +436,11 @@ struct CandlePagedAttention {
     geometry: PagedAttentionGeometry,
     rounded: bool,
     bf16_scores: bool,
+    packed: Option<oi_kit_inference_nn::kv_encoding::PackedKv<CandleTensor>>,
     ordered: Option<OrderedAttention>,
     partial: Option<SoftmaxPartial<CandleTensor>>,
     value_pass: bool,
+    fused: u64,
     value: Option<NativeTensor>,
 }
 
@@ -485,10 +515,12 @@ impl CandlePagedAttention {
             arithmetic: input.arithmetic,
             bf16_scores,
             rounded: requires_value_pass(input.arithmetic) || bf16_scores,
+            packed: None,
             ordered,
             geometry,
             partial: None,
             value_pass: false,
+            fused: 0,
             value: None,
         })
     }
@@ -524,9 +556,11 @@ impl CandlePagedAttention {
             geometry,
             rounded: requires_value_pass(input.arithmetic),
             bf16_scores: false,
+            packed: None,
             ordered: None,
             partial: None,
             value_pass: false,
+            fused: 0,
             value: None,
         })
     }
@@ -587,6 +621,151 @@ impl CandlePagedAttention {
         tensors: [&CandleTensor; 2],
         queue: &CandleContext,
     ) -> Result<u64, Error> {
+        self.accumulate_tile(page, selected, tensors, false, queue)
+    }
+
+    fn prepare_query(&mut self) -> Result<(), Error> {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if let Some(p) = self.packed.as_mut().filter(|p| p.rotated[0]) {
+            self.queries = CandleTensor::wrap(metal::transform(
+                &self.queries.value,
+                &p.keys
+                    .as_ref()
+                    .ok_or_else(|| Error::backend("missing key table"))?
+                    .value,
+                false,
+            ))?;
+            p.rotated[0] = false;
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    fn flash_pages<L>(
+        &mut self,
+        pages: &[oi_kit_inference_core::cache::mechanisms::CacheAttentionPage<CandleTensor, L>],
+        queue: &CandleContext,
+    ) -> Result<Option<u64>, Error> {
+        if self.output_dtype != DType::F32
+            || !self.queries.value.device().is_metal()
+            || self.ordered.is_some()
+            || self.geometry.transient_context_start.is_some()
+            || self.mask.is_some()
+            || self.geometry.window.is_some()
+            || self.sinks.is_some()
+            || self.relative.is_some()
+            || self.softcap.is_some()
+        {
+            return Ok(None);
+        }
+        let Some(first) = pages.first() else {
+            return Ok(None);
+        };
+        let [k, v] = &first.tensors;
+        let mode = if self.value_pass {
+            2
+        } else {
+            i32::from(self.rounded)
+        };
+        let Some(plan) = oi_kit_inference_nn::kv_encoding::FlashPages::new(
+            self.queries.shape(),
+            k.shape(),
+            v.shape(),
+            pages.len(),
+            self.packed.as_ref(),
+            self.scale,
+            mode,
+        ) else {
+            return Ok(None);
+        };
+        for page in pages {
+            if page.positions.end > self.geometry.query_start + 1
+                || page.positions.end - page.positions.start != i64::from(k.dim(2))
+            {
+                return Ok(None);
+            }
+            for (i, t) in page.tensors.iter().enumerate() {
+                if t.shape() != first.tensors[i].shape()
+                    || t.value.dtype()
+                        != if plan.args[4 + i] == 0 {
+                            DType::F32
+                        } else {
+                            DType::U8
+                        }
+                {
+                    return Ok(None);
+                }
+            }
+        }
+        self.prepare_query()?;
+        let q = &*self.queries.value;
+        let params = [
+            self.packed
+                .as_ref()
+                .and_then(|p| p.keys.as_ref())
+                .map_or(q, |x| &*x.value),
+            self.packed
+                .as_ref()
+                .and_then(|p| p.values.as_ref())
+                .map_or(q, |x| &*x.value),
+        ];
+        let norm = if mode == 2 {
+            let prev = self
+                .partial
+                .as_ref()
+                .ok_or_else(|| Error::backend("missing normalization"))?;
+            [&*prev.maximum.value, &*prev.mass.value]
+        } else {
+            [q, q]
+        };
+        let inputs = pages
+            .iter()
+            .map(|p| p.tensors.each_ref().map(|t| &*t.value))
+            .collect::<Vec<_>>();
+        let result = metal::flash(plan, q, params, norm, &inputs).map_err(Error::other_source)?;
+        let y = result
+            .narrow(3, 2, plan.args[1] as usize)
+            .map_err(Error::other_source)?;
+        let bytes = (y.elem_count() * 4) as u64;
+        if mode == 2 {
+            self.value = Some(match &self.value {
+                Some(previous) => previous.add(&y).map_err(Error::other_source)?,
+                None => y,
+            });
+            return Ok(Some(plan.workspace() + 2 * bytes));
+        }
+        let partial = SoftmaxPartial {
+            maximum: CandleTensor::wrap(result.narrow(3, 0, 1))?,
+            mass: CandleTensor::wrap(result.narrow(3, 1, 1))?,
+            weighted_values: CandleTensor::wrap(Ok(y))?,
+        };
+        let scratch = softmax_partial_workspace(
+            CandleCacheStorage::bytes(&partial.maximum),
+            bytes,
+            self.partial.is_some(),
+        );
+        self.partial = Some(match self.partial.as_ref() {
+            None => partial,
+            Some(previous) => merge_softmax(
+                previous,
+                &partial,
+                queue,
+                |a, b, _| CandleTensor::wrap(a.value.broadcast_maximum(&b.value)),
+                |v, _| CandleTensor::wrap(v.value.exp()),
+            )?,
+        });
+        Ok(Some(plan.workspace() + scratch))
+    }
+
+    fn accumulate_tile(
+        &mut self,
+        page: Range<i64>,
+        selected: Range<i64>,
+        tensors: [&CandleTensor; 2],
+        retained: bool,
+        queue: &CandleContext,
+    ) -> Result<u64, Error> {
+        self.prepare_query()?;
         let product = |lhs: &NativeTensor, rhs: &NativeTensor, transpose_rhs| {
             #[cfg(all(feature = "metal", target_os = "macos"))]
             if crate::metal_f32::applies(lhs) && (!lhs.is_contiguous() || !rhs.is_contiguous()) {
@@ -623,8 +802,8 @@ impl CandlePagedAttention {
             };
             Ok::<_, candle_core::Error>((converted, bytes))
         };
-        let select = |tensor: &CandleTensor, dtype| {
-            let slice = tensor.value.narrow(2, start, width)?;
+        let select = |tensor: &CandleTensor, dtype, offset, count| {
+            let slice = tensor.value.narrow(2, offset, count)?;
             let (slice, converted_bytes) = convert(&slice, dtype)?;
             if converted_bytes != 0 {
                 oi_kit_inference_core::cache::copy_profiling::record_conversion(|| {
@@ -637,15 +816,55 @@ impl CandlePagedAttention {
             ))
         };
         let (scores, visible, values, score_operand_workspace) = (|| -> candle_core::Result<_> {
-            let (values, value_bytes) = select(tensors[1], product_dtype)?;
+            let direct = self
+                .packed
+                .as_ref()
+                .is_some_and(|p| p.values.is_some() && tensors[1].value.dtype() == DType::U8);
+            let (values, value_bytes) = if direct {
+                (tensors[1].value.narrow(2, start, width)?, 0)
+            } else {
+                select(tensors[1], product_dtype, start, width)?
+            };
             let score_operand_dtype = if self.bf16_scores {
                 DType::BF16
             } else {
                 product_dtype
             };
-            let (mut scores, score_operand_workspace) = {
-                let (keys, key_bytes) = select(tensors[0], score_operand_dtype)?;
-                let (queries, query_bytes) = convert(&self.queries.value, score_operand_dtype)?;
+            let dense_scores = || -> candle_core::Result<_> {
+                let (q, query_bytes) = convert(&self.queries.value, score_operand_dtype)?;
+                // Widen at most 32 keys at a time for packed single-query
+                // attention. Merge the tiny score rows before normalization,
+                // so conversion boundaries don't change softmax grouping.
+                if retained
+                    && direct
+                    && queries == 1
+                    && width > 32
+                    && tensors[0].value.dtype() != score_operand_dtype
+                    && !self.bf16_scores
+                {
+                    let mut parts = Vec::with_capacity(width.div_ceil(32));
+                    let mut peak = 0;
+                    for offset in (0..width).step_by(32) {
+                        let (keys, bytes) = select(
+                            tensors[0],
+                            score_operand_dtype,
+                            start + offset,
+                            32.min(width - offset),
+                        )?;
+                        peak = peak.max(bytes);
+                        parts.push(product(&q, &keys, true)?);
+                    }
+                    let scores = NativeTensor::cat(&parts, D::Minus1)?;
+                    let staging = scores
+                        .elem_count()
+                        .saturating_mul(scores.dtype().size_in_bytes());
+                    return Ok((
+                        scores,
+                        query_bytes.saturating_add(peak).saturating_add(staging),
+                    ));
+                }
+                let (keys, key_bytes) = select(tensors[0], score_operand_dtype, start, width)?;
+                let queries = q;
                 let (scores, native_workspace) = if self.bf16_scores {
                     let (scores, workspace) = crate::matmul::bf16_attention_page_scores(
                         &queries,
@@ -661,13 +880,36 @@ impl CandlePagedAttention {
                 } else {
                     (product(&queries, &keys, true)?, 0)
                 };
-                (
+                Ok((
                     scores,
                     key_bytes
                         .saturating_add(query_bytes)
                         .saturating_add(native_workspace),
-                )
+                ))
             };
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            let (mut scores, score_operand_workspace) = if let Some((binding, table)) = self
+                .packed
+                .as_ref()
+                .and_then(|p| p.keys.as_ref().map(|t| (p, t)))
+                .filter(|_| tensors[0].value.dtype() == DType::U8)
+            {
+                let keys = tensors[0].value.narrow(2, start, width)?;
+                let (q, bytes) = convert(&self.queries.value, score_operand_dtype)?;
+                let scores = metal::packed_scores(
+                    &q,
+                    &keys,
+                    &table.value,
+                    binding.widths[1] as usize,
+                    self.geometry.context_end,
+                    &binding.dtype,
+                )?;
+                (scores.to_dtype(DType::F32)?, bytes)
+            } else {
+                dense_scores()?
+            };
+            #[cfg(not(all(feature = "metal", target_os = "macos")))]
+            let (mut scores, score_operand_workspace) = dense_scores()?;
             if self.rounded {
                 scores = scores.to_dtype(dtype)?.to_dtype(product_dtype)?;
             }
@@ -687,6 +929,18 @@ impl CandlePagedAttention {
                 if self.rounded {
                     scores = scores.to_dtype(dtype)?.to_dtype(product_dtype)?;
                 }
+            }
+            if self.mask.is_none()
+                && (self.geometry.transient_context_start.is_some()
+                    || (self.geometry.window.is_none()
+                        && selected.end <= self.geometry.query_start.saturating_add(1)))
+            {
+                return Ok((
+                    scores.to_dtype(compute)?,
+                    None,
+                    values,
+                    score_operand_workspace.saturating_add(value_bytes),
+                ));
             }
             let visible = if self.geometry.transient_context_start.is_some() {
                 vec![1; queries * width]
@@ -737,7 +991,7 @@ impl CandlePagedAttention {
             let scores = visible.where_cond(&scores.to_dtype(compute)?, &masked)?;
             Ok((
                 scores,
-                visible.to_dtype(compute)?,
+                Some(visible.to_dtype(compute)?),
                 values,
                 score_operand_workspace.saturating_add(value_bytes),
             ))
@@ -761,6 +1015,19 @@ impl CandlePagedAttention {
             return Ok(scratch.saturating_add(ordered_scratch));
         }
 
+        let value_product = |weights: &NativeTensor| {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            if values.dtype() == DType::U8 {
+                let Some(binding) = &self.packed else {
+                    candle_core::bail!("missing packed layout")
+                };
+                let Some(table) = &binding.values else {
+                    candle_core::bail!("missing packed V table")
+                };
+                return metal::packed_product(weights, &values, &table.value, binding);
+            }
+            product(weights, &values, false)
+        };
         let safe_mass = |mass: &NativeTensor| {
             mass.gt(0.)?
                 .where_cond(mass, &NativeTensor::ones_like(mass)?)
@@ -773,17 +1040,20 @@ impl CandlePagedAttention {
                 .ok_or_else(|| Error::backend("attention needs its normalization pass"))?;
             let next = (|| {
                 let exponent = scores.broadcast_sub(&normalizer.maximum.value)?;
-                let probabilities = visible
-                    .gt(0.)?
-                    .where_cond(
+                let exponent = if let Some(visible) = &visible {
+                    visible.gt(0.)?.where_cond(
                         &exponent,
                         &NativeTensor::full(f32::NEG_INFINITY, scores.shape(), scores.device())?,
                     )?
+                } else {
+                    exponent
+                };
+                let probabilities = exponent
                     .exp()?
                     .broadcast_div(&safe_mass(&normalizer.mass.value)?)?
                     .to_dtype(dtype)?
                     .to_dtype(product_dtype)?;
-                let next = product(&probabilities, &values, false)?;
+                let next = value_product(&probabilities)?;
                 match &self.value {
                     Some(previous) => previous.add(&next),
                     None => Ok(next),
@@ -807,17 +1077,27 @@ impl CandlePagedAttention {
             let weights = scores
                 .broadcast_sub(&maximum.value)
                 .and_then(|x| x.exp())
-                .and_then(|x| x.mul(&visible))
+                .and_then(|x| match &visible {
+                    Some(mask) => x.mul(mask),
+                    None => Ok(x),
+                })
                 .map_err(Error::other_source)?;
             let mass = CandleTensor::wrap(weights.sum_keepdim(D::Minus1))?;
             let weighted_values = CandleTensor::wrap(if self.rounded {
                 NativeTensor::zeros(
-                    (batch, heads, queries, values.dims()[3]),
+                    (
+                        batch,
+                        heads,
+                        queries,
+                        self.packed
+                            .as_ref()
+                            .map_or(values.dims()[3], |p| p.widths[1] as usize),
+                    ),
                     compute,
                     &queue.device,
                 )
             } else {
-                product(&weights, &values, false)
+                value_product(&weights)
             })?;
             recurrence_workspace = softmax_partial_workspace(
                 CandleCacheStorage::bytes(&maximum),
@@ -845,6 +1125,31 @@ impl CandlePagedAttention {
 }
 
 impl CacheAttentionAccumulator<CandleTensor, CandleContext> for CandlePagedAttention {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    fn bind_packed_kv(
+        &mut self,
+        binding: oi_kit_inference_nn::kv_encoding::PackedKv<CandleTensor>,
+    ) -> bool {
+        if !self.queries.value.device().is_metal()
+            || (binding.rotated.contains(&true) && self.output_dtype != DType::F32)
+            || !binding.supports_grid(self.queries.dim(3))
+            || !matches!(
+                self.queries.value.dtype(),
+                DType::F16 | DType::F32 | DType::BF16
+            )
+            || (self.bf16_scores && binding.dtype != StoredDtype::BF16)
+        {
+            return false;
+        }
+        if let Some(OrderedAttention::Metal(metal)) = &mut self.ordered {
+            metal.packed = binding
+                .values
+                .as_ref()
+                .map(|t| ((*t.value).clone(), binding.widths[1] as usize));
+        }
+        self.packed = Some(binding);
+        true
+    }
     fn scan(&self) -> AttentionScan {
         if self.ordered.is_some() {
             AttentionScan::MaximumThenMassThenValues
@@ -877,28 +1182,65 @@ impl CacheAttentionAccumulator<CandleTensor, CandleContext> for CandlePagedAtten
         queue: &CandleContext,
         _retention: impl Sized + 'static,
     ) -> Result<u64, BackendFailure> {
-        let accumulated = (|| {
-            if let Some(suffix) = self.geometry.transient_context_start {
-                let mut peak = 0;
-                for selection in
-                    retained_page_ranges(positions.clone(), self.geometry.prefix, suffix)
-                {
-                    peak = peak.max(self.accumulate_page(
+        self.accumulate_pages(
+            vec![
+                oi_kit_inference_core::cache::mechanisms::CacheAttentionPage {
+                    positions,
+                    tensors: tensors.map(Clone::clone),
+                    lease: _retention,
+                },
+            ],
+            queue,
+        )
+    }
+
+    fn supports_page_batch(&self) -> bool {
+        self.queries.value.device().is_metal()
+    }
+
+    fn fused_pages(&self) -> u64 {
+        self.fused
+    }
+    fn accumulate_pages<L: 'static>(
+        &mut self,
+        pages: Vec<oi_kit_inference_core::cache::mechanisms::CacheAttentionPage<CandleTensor, L>>,
+        queue: &CandleContext,
+    ) -> Result<u64, BackendFailure> {
+        let accumulated = (|| -> Result<u64, Error> {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            if let Some(bytes) = self.flash_pages(&pages, queue)? {
+                self.fused += pages.len() as u64;
+                return Ok(bytes);
+            }
+            let mut scratch = 0u64;
+            for page in &pages {
+                let positions = page.positions.clone();
+                let tensors = page.tensors.each_ref();
+                if let Some(suffix) = self.geometry.transient_context_start {
+                    for selection in
+                        retained_page_ranges(positions.clone(), self.geometry.prefix, suffix)
+                    {
+                        scratch = scratch.saturating_add(self.accumulate_page(
+                            positions.clone(),
+                            selection,
+                            tensors,
+                            queue,
+                        )?);
+                    }
+                } else {
+                    scratch = scratch.saturating_add(self.accumulate_page(
                         positions.clone(),
-                        selection,
+                        positions,
                         tensors,
                         queue,
                     )?);
                 }
-                Ok(peak)
-            } else {
-                self.accumulate_page(positions.clone(), positions, tensors, queue)
             }
+            Ok(scratch)
         })();
         if let Err(error) = queue.synchronize() {
             queue.quarantine((
-                _retention,
-                tensors.map(Clone::clone),
+                pages,
                 self.queries.clone(),
                 self.mask.clone(),
                 self.sinks.clone(),
@@ -906,6 +1248,7 @@ impl CacheAttentionAccumulator<CandleTensor, CandleContext> for CandlePagedAtten
                 self.partial.take(),
                 self.value.take(),
                 self.ordered.take(),
+                self.packed.take(),
             ));
             return Err(error);
         }
@@ -916,7 +1259,12 @@ impl CacheAttentionAccumulator<CandleTensor, CandleContext> for CandlePagedAtten
         if let Some(ordered) = self.ordered {
             return ordered.finish(self.geometry.context_end, queue);
         }
-        let needs_completion = self.sinks.is_some() || self.relative.is_some();
+        let inverse = self
+            .packed
+            .as_ref()
+            .filter(|p| p.rotated[1])
+            .and_then(|p| p.values.clone());
+        let needs_completion = inverse.is_some() || self.sinks.is_some() || self.relative.is_some();
         let result = (|| {
             let value = if self.rounded {
                 self.value.as_ref().cloned().ok_or_else(|| {
@@ -937,6 +1285,12 @@ impl CacheAttentionAccumulator<CandleTensor, CandleContext> for CandlePagedAtten
                 })()
                 .map_err(BackendFailure::from_error)?
             };
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            let value = match inverse {
+                Some(t) => metal::transform(&value, &t.value, true)
+                    .map_err(|e| BackendFailure::from_error(Error::other_source(e)))?,
+                None => value,
+            };
             CandleTensor::wrap(value.to_dtype(self.output_dtype))
                 .map_err(BackendFailure::from_error)
         })();
@@ -948,6 +1302,7 @@ impl CacheAttentionAccumulator<CandleTensor, CandleContext> for CandlePagedAtten
                     self.queries,
                     self.partial,
                     self.value,
+                    self.packed,
                     result.ok(),
                 ));
                 return Err(error);

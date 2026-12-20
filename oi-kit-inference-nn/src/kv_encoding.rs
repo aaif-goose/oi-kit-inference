@@ -664,3 +664,101 @@ impl PackedAttentionGrid {
         })
     }
 }
+
+/// Checked device geometry for a bounded, fully visible single-query scan.
+/// A split covers at most 32 tokens. Each pair of adjacent GQA rows shares
+/// their physical key and value loads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlashPages {
+    /// Width, channels, GQA rows, split count, K/V tags, scale and sweep.
+    pub args: [i32; 8],
+    /// Logical partial layout [batch, query heads, splits, channels + 2].
+    pub shape: [i32; 4],
+    /// Threads for independent split and final reduction launches.
+    pub threads: [i32; 2],
+}
+impl FlashPages {
+    /// Builds a plan for contiguous, identically sized and laid-out pages.
+    /// Sweep zero is online, one computes normalization, two applies it.
+    pub fn new<T>(
+        q: &[i32],
+        k: &[i32],
+        v: &[i32],
+        pages: usize,
+        packed: Option<&PackedKv<T>>,
+        scale: f32,
+        sweep: i32,
+    ) -> Option<Self> {
+        let &[b, h, 1, d] = q else { return None };
+        let &[batch, heads, width, _] = k else {
+            return None;
+        };
+        if !(1..=8).contains(&pages)
+            || b != batch
+            || b <= 0
+            || heads <= 0
+            || h <= 0
+            || h % heads != 0
+            || !matches!(d, 64 | 128)
+            || !(32..=4096).contains(&width)
+            || v.len() != 4
+            || k[..3] != v[..3]
+            || !(0..=2).contains(&sweep)
+        {
+            return None;
+        }
+        let enc = match packed {
+            None => [KvEncoding::Dense; 2],
+            Some(p) if p.dtype == StoredDtype::F32 && p.widths == [d; 2] => {
+                [p.key_encoding, p.value_encoding]
+            }
+            _ => return None,
+        };
+        let mut tags = [0; 2];
+        for i in 0..2 {
+            if enc[i].turbo() && !enc[i].uses_hadamard(d as usize) {
+                return None;
+            }
+            if enc[i].packed_bytes(d as usize).ok()?.unwrap_or(d as usize) != [k, v][i][3] as usize
+            {
+                return None;
+            }
+            tags[i] = i32::from(enc[i].tag(d as usize));
+        }
+        let rows = h / heads;
+        let splits = (width + 31) / 32 * pages as i32;
+        let groups = b.checked_mul(heads)?.checked_mul((rows - 1) / 2 + 1)?;
+        let outputs = b.checked_mul(h)?.checked_mul(d + 2)?;
+        outputs.checked_mul(splits)?;
+        Some(Self {
+            args: [
+                width,
+                d,
+                rows,
+                splits,
+                tags[0],
+                tags[1],
+                scale.to_bits() as i32,
+                sweep,
+            ],
+            shape: [b, h, splits, d + 2],
+            threads: [
+                groups.checked_mul(splits)?.checked_mul(32)?,
+                outputs.checked_mul(32)?,
+            ],
+        })
+    }
+    /// Immutable device table. Each split references a bound page slot and
+    /// an offset, independently of the physical address of its current lease.
+    pub fn table(&self) -> Vec<i32> {
+        let per = (self.args[0] + 31) / 32;
+        self.args
+            .into_iter()
+            .chain((0..self.args[3]).map(|s| ((s / per) << 16) | ((s % per) * 32)))
+            .collect()
+    }
+    /// FP32 partials plus the merged output.
+    pub fn workspace(&self) -> u64 {
+        self.shape.into_iter().map(|x| x as u64).product::<u64>() * 4 + self.threads[1] as u64 / 8
+    }
+}
