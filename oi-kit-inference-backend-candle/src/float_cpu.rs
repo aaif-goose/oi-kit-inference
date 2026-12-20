@@ -467,7 +467,8 @@ pub(crate) fn explicit_rotary(
         _ => |value| value,
     };
     let product = |x: f32, rx: f32, cosine: f32, sine: f32| match arithmetic {
-        oi_kit_inference_nn::RotaryArithmetic::InputProducts => {
+        oi_kit_inference_nn::RotaryArithmetic::InputProducts
+        | oi_kit_inference_nn::RotaryArithmetic::VectorInputProducts => {
             round(x * round(cosine)) + round(rx * round(sine))
         }
         oi_kit_inference_nn::RotaryArithmetic::InputTableFloat32Products => {

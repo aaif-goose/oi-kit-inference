@@ -941,7 +941,8 @@ impl NeuralBackend for MlxNeuralBackend {
                 let scaled = compute(relative.queries.multiply(scale, context))?;
                 compute(matmul(&scaled, &transposed, context))?
             }
-            oi_kit_inference_nn::AttentionArithmetic::Float32 => {
+            oi_kit_inference_nn::AttentionArithmetic::Float32
+            | oi_kit_inference_nn::AttentionArithmetic::BatchedFloat32 => {
                 let queries = compute(relative.queries.as_dtype(Dtype::Float32, context))?;
                 let keys = compute(transposed.as_dtype(Dtype::Float32, context))?;
                 compute(compute(matmul(&queries, &keys, context))?.multiply(scale, context))?
@@ -993,7 +994,7 @@ impl NeuralBackend for MlxNeuralBackend {
         } else {
             probabilities
         };
-        if input.arithmetic == oi_kit_inference_nn::AttentionArithmetic::Float32 {
+        if input.arithmetic.uses_float32() {
             let values = compute(values.as_dtype(Dtype::Float32, context))?;
             let result = compute(matmul(probabilities, values, context))?;
             let values = compute_tensor(result.as_dtype(dtype, context))?;

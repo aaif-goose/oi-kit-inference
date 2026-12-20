@@ -275,6 +275,41 @@ pub(crate) fn bf16_affine_projection(
     bias: Option<&Array>,
     stream: &Stream,
 ) -> Result<Option<Array>, Exception> {
+    // Accelerate's one-row FP32 dot order depends on the weight address.
+    // Convert whole rows in bounded tiles and use aligned BLAS operands.
+    // Keep multi-row GEMM and reduced-precision arithmetic unchanged.
+    #[cfg(target_vendor = "apple")]
+    if input.dtype() == safemlx::Dtype::Float32
+        && weight.dtype() == safemlx::Dtype::Bfloat16
+        && bias.is_none()
+        && input.ndim() > 0
+        && input.size() > 0
+        && input.size() == input.dim(-1) as usize
+        && weight.ndim() == 2
+        && weight.dim(1) == input.dim(-1)
+        && weight.strides() == [input.size(), 1]
+        && stream.get_device()?.get_type()? == safemlx::DeviceType::Cpu
+    {
+        let width = input.size();
+        let mut shape = input.shape().to_vec();
+        *shape.last_mut().expect("nonempty projection shape") = weight.dim(0);
+        let x = input.contiguous(false, stream)?.into_evaluated()?;
+        let w = weight.clone().into_evaluated()?;
+        let tile = (262_144 / width).max(1) * width;
+        let mut values = Vec::with_capacity(weight.dim(0) as usize);
+        let mut wide = Vec::with_capacity(tile.min(weight.size()));
+        for rows in w.as_slice::<half::bf16>().chunks(tile) {
+            wide.clear();
+            wide.extend(rows.iter().map(|value| value.to_f32()));
+            values.extend(safemlx::ops::aligned_f32_projection(
+                x.as_slice::<f32>(),
+                &wide,
+                width,
+                false,
+            )?);
+        }
+        return Ok(Some(Array::from_slice(&values, &shape)));
+    }
     ordered_bf16_affine(input, weight, bias, false, stream)
 }
 

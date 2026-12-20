@@ -51,7 +51,12 @@ pub(super) fn gemma4_large_text(moe: bool) -> Value {
 }
 
 pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
-    let glimmer_15 = recipe == "muse-glimmer-15-text-bf16";
+    let glimmer_15 = recipe.starts_with("muse-glimmer-15-text-");
+    let packed = match recipe {
+        "muse-glimmer-15-text-int4" => Some(false),
+        "muse-glimmer-15-text-nvfp4" => Some(true),
+        _ => None,
+    };
     let glimmer_mlx = recipe.strip_prefix("muse-glimmer-mlx-");
     let diffusion_mlx = recipe.strip_prefix("diffusion-gemma-mlx-");
     let recipe = if diffusion_mlx.is_some() {
@@ -597,6 +602,9 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
         config["vision_config"]["use_ij_pos_encoding"] = true.into();
         config["vision_config"]["video_compression_ratio"] = 4.into();
         config["text_config"]["max_position_embeddings"] = 1048576.into();
+        if let Some(modelopt) = packed {
+            return packed_glimmer(root, config, modelopt);
+        }
     }
     if let Some(bits) = affine {
         config["quantization"] = json!({"group_size": 64, "bits": bits});
@@ -1448,6 +1456,110 @@ fn muse_spark_mlx(root: &Path, mut config: Value, profile: &'static str) -> Resu
         checkpoint: path,
         format: super::ArtifactFormat::SafeTensors,
         encoding: Encoding::MuseSparkMlx(profile),
+        vocabulary: 64,
+        shards: 2,
+    })
+}
+
+fn packed_glimmer(root: &Path, mut config: Value, modelopt: bool) -> Result<Fixture> {
+    use oi_kit_inference_architectures::muse::{safetensors_plan, DecoderConfig};
+    use safetensors::Dtype;
+    let text = &mut config["text_config"];
+    text["hidden_size"] = 256.into();
+    text["head_dim"] = 64.into();
+    text["intermediate_size"] = 512.into();
+    let args = DecoderConfig::from_hf_value(&config)?;
+    let plan = safetensors_plan(&args).map_err(anyhow::Error::msg)?;
+    let mut weights = Vec::new();
+    let mut layers = json!({});
+    for (i, t) in plan.common_tensors.iter().enumerate() {
+        let base = t.key.strip_suffix(".weight").unwrap_or("");
+        let vision = base.starts_with("model.vision_tower.layers.");
+        let text = base.starts_with("model.language_model.") || base == "lm_head";
+        if t.shape.len() != 2 || !(vision || text) {
+            weights.push(fixtures::SafeTensor {
+                name: t.key.clone(),
+                shape: t.shape.clone(),
+                dtype: Dtype::BF16,
+                bytes: fixtures::iter_dense_values(&t.key, &t.shape, 256, i)
+                    .flat_map(|x| half::bf16::from_f32(x).to_le_bytes())
+                    .collect(),
+            });
+            continue;
+        }
+        let (r, k) = (t.shape[0], t.shape[1]);
+        let mut add = |suffix: &str, shape: Vec<usize>, dtype: Dtype, pattern: &[u8]| {
+            let size = shape.iter().product::<usize>() * dtype.bitsize() / 8;
+            weights.push(fixtures::SafeTensor {
+                name: format!("{base}.{suffix}"),
+                shape,
+                dtype,
+                bytes: pattern.iter().copied().cycle().take(size).collect(),
+            });
+        };
+        let codes = (0..251)
+            .map(|j| ((i + j * 113 + j * j * 37) % 256) as u8)
+            .collect::<Vec<_>>();
+        let fp16 = |x| half::f16::from_f32(x).to_le_bytes();
+        if modelopt {
+            if vision && !base.ends_with("fc1") {
+                layers[base] = json!({"quant_algo":"MXFP8","group_size":32});
+                add(
+                    "weight",
+                    vec![r, k],
+                    Dtype::F8_E4M3,
+                    &[0x38, 0xc0, 0x24, 0x32, 0xaf, 0xb0, 0x34],
+                );
+                add("weight_scale_inv", vec![r, k / 32], Dtype::U8, &[122, 121]);
+            } else {
+                let activation = text && base.contains(".mlp.");
+                layers[base] =
+                    json!({"quant_algo":if activation{"NVFP4"}else{"W4A16_NVFP4"},"group_size":16});
+                add("weight", vec![r, k / 2], Dtype::U8, &codes);
+                add(
+                    "weight_scale",
+                    vec![r, k / 16],
+                    Dtype::F8_E4M3,
+                    &[0x30, 0x38, 0x40],
+                );
+                add(
+                    "weight_scale_2",
+                    if activation { vec![] } else { vec![1] },
+                    Dtype::F32,
+                    &0.0078125f32.to_le_bytes(),
+                );
+                if activation {
+                    add("input_scale", vec![], Dtype::F32, &0.002f32.to_le_bytes());
+                }
+            }
+        } else if vision && (base.ends_with("v_proj") || base.ends_with("fc2")) {
+            add("weight", vec![r, k], Dtype::I8, &codes);
+            add("weight_scale", vec![r, k / 32], Dtype::F16, &fp16(0.0004));
+        } else {
+            let group = if vision { 32 } else { 256 };
+            add("weight_packed", vec![r, k / 2], Dtype::U8, &codes);
+            add("weight_scale", vec![r, k / group], Dtype::F16, &fp16(0.005));
+            if vision {
+                add("weight_min", vec![r, k / group], Dtype::F16, &fp16(-0.035));
+            } else {
+                add("weight_offset", vec![r, k / group], Dtype::F16, &fp16(-7.5));
+            }
+        }
+    }
+    config["quantization_config"] = if modelopt {
+        json!({"quant_method":"modelopt","quant_algo":"MIXED_PRECISION","quantized_layers":layers})
+    } else {
+        json!({"quant_method":"fractional_q4","bits":4,"group_size":256,"format":"packed"})
+    };
+    let checkpoint = root.join("glimmer-packed");
+    fixtures::write_safetensors(&checkpoint, &config, 2, true, &weights)?;
+    write_muse_media_metadata(&checkpoint, false, true)?;
+    Ok(Fixture {
+        checkpoint: checkpoint.clone(),
+        reference_checkpoint: checkpoint,
+        format: oi_kit_inference_core::ArtifactFormat::SafeTensors,
+        family: "muse_glimmer",
+        encoding: Encoding::GlimmerPacked(modelopt),
         vocabulary: 64,
         shards: 2,
     })

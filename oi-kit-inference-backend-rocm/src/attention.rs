@@ -274,7 +274,7 @@ pub(crate) fn attention_with_window(
             "attention requires matching floating tensor dtypes",
         ));
     }
-    let work = if arithmetic == AttentionArithmetic::Float32 {
+    let work = if arithmetic.uses_float32() {
         DType::F32
     } else {
         dtype

@@ -207,6 +207,10 @@ kernel void f32_bf16_projection(
     for (uint i = lane; i < end; i += lanes) {
         sum = fma(input[i], float(weight[i]), sum);
     }
+    if (lanes == 1) {
+        output[size_t(index.y) * columns + column] = sum;
+        return;
+    }
     if (lanes == 16) {
         sum += simd_shuffle_xor(sum, 8);
         sum += simd_shuffle_xor(sum, 4);

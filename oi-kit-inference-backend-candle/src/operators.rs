@@ -243,6 +243,37 @@ impl LinearOperator<CandleTensor> for CandleLinear {
                 self.packed.as_ref(),
                 None,
             )?
+        } else if arithmetic == LinearArithmetic::RowMajorAffine
+            && input.value.dtype() == DType::F32
+            && (input.value.device().is_cpu()
+                || crate::matmul::supports_ordered_metal(&input.value))
+            && weight.value.dtype() == DType::BF16
+            && weight.value.is_contiguous()
+            && self.packed.is_none()
+            && self.words.is_none()
+            && bias.is_none()
+        {
+            CandleTensor::wrap((|| {
+                let (outputs, width) = weight.value.dims2()?;
+                let mut shape = input.value.dims().to_vec();
+                if width == 0 || shape.last() != Some(&width) {
+                    candle_core::bail!("row-major projection input and weight widths differ");
+                }
+                *shape.last_mut().unwrap() = outputs;
+                let rows = input
+                    .value
+                    .reshape((input.value.elem_count() / width, width))?;
+                #[cfg(all(feature = "metal", target_os = "macos"))]
+                if rows.device().is_metal() {
+                    return crate::metal_f32::project_bf16_weights(
+                        &rows.contiguous()?,
+                        &weight.value,
+                        true,
+                    )?
+                    .reshape(shape);
+                }
+                crate::float_cpu::project_bf16_weights(&rows, &weight.value, true)?.reshape(shape)
+            })())?
         } else if input.value.dtype() == DType::BF16 && weight.value.dtype() == DType::BF16 {
             match arithmetic {
                 LinearArithmetic::RowMajorAffine => CandleTensor::wrap(

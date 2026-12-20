@@ -1831,7 +1831,9 @@ fn full_key_batch(
         return Ok(batch);
     };
     let selected = match geometry.arithmetic {
-        AttentionArithmetic::Float32 => Some(TensorElementType::F32),
+        AttentionArithmetic::Float32 | AttentionArithmetic::BatchedFloat32 => {
+            Some(TensorElementType::F32)
+        }
         _ => geometry.operand_type,
     };
     let mode = |ordered, bf16| selection.mode(keys, ordered, bf16 && geometry.plain_scores);

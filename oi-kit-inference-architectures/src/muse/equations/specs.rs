@@ -49,6 +49,15 @@ impl LearnedRmsNormSpec {
         spec.logical_parameters()?;
         Ok(spec)
     }
+    /// The family applies the centered gain after the wide, unit-scale reduction.
+    pub(in crate::muse) fn eight_lane(mut self) -> Result<Self, Error> {
+        self.normalization.groups = None;
+        self.normalization.scale = NormalizationScale::Learned(self.weight().clone());
+        self.normalization.reduction =
+            oi_kit_inference_nn::NormalizationReduction::EightLaneInputPrecision;
+        self.normalization.validate()?;
+        Ok(self)
+    }
     /// Exact normalization geometry, stored gain convention, and reduction policy.
     pub fn normalization(&self) -> &NormalizationConstructionSpec {
         &self.normalization

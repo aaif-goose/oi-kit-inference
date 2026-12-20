@@ -251,11 +251,11 @@ fn linear_product(
         && weight.is_contiguous()
     {
         if crate::float_cpu::applies(input) {
-            return crate::float_cpu::project_bf16_weights(&input.reshape(shape)?, weight);
+            return crate::float_cpu::project_bf16_weights(&input.reshape(shape)?, weight, false);
         }
         #[cfg(all(feature = "metal", target_os = "macos"))]
         if crate::metal_f32::applies(input) {
-            return crate::metal_f32::project_bf16_weights(&input.reshape(shape)?, weight);
+            return crate::metal_f32::project_bf16_weights(&input.reshape(shape)?, weight, false);
         }
     }
     let (input, weight) = floating_operands(input, weight)?;
@@ -2031,7 +2031,7 @@ pub(crate) fn apply_rotary(
             .narrow(candle_core::D::Minus1, 0, width)?
             .reshape((rows, 1, sequence, width))?
             .contiguous()?;
-        let input_products = arithmetic == RotaryArithmetic::InputProducts;
+        let input_products = arithmetic.rounds_input_products();
         let float32_products = matches!(
             arithmetic,
             RotaryArithmetic::Float32Products | RotaryArithmetic::InputTableFloat32Products
@@ -2056,10 +2056,19 @@ pub(crate) fn apply_rotary(
             let wide = rotary.to_dtype(DType::F32)?;
             recurrent_rotary(&wide, traditional, base, scale, offset)?.to_dtype(rotary.dtype())?
         } else {
+            let vector_table =
+                arithmetic == RotaryArithmetic::VectorInputProducts && device.is_cpu();
             let frequencies = inverse_frequencies.map_or_else(
                 || {
                     (0..width / 2)
-                        .map(|i| base.powf(-2. * i as f32 / width as f32))
+                        .map(|i| {
+                            let exponent = 2. * i as f32 / width as f32;
+                            if vector_table {
+                                ((base as f64).powf(exponent as f64) as f32).recip()
+                            } else {
+                                base.powf(-exponent)
+                            }
+                        })
                         .collect()
                 },
                 <[f32]>::to_vec,
@@ -2088,8 +2097,18 @@ pub(crate) fn apply_rotary(
                 };
                 value.to_dtype(table_type)?.to_device(device)
             };
-            let cos = table(angles.cos()?)?;
-            let sin = table(angles.sin()?)?;
+            let (cos, sin) = if vector_table {
+                let (sin, cos): (Vec<_>, Vec<_>) = crate::quantized::read_tile::<f32>(&angles)?
+                    .into_iter()
+                    .map(oi_kit_inference_nn::arithmetic::vector_sin_cos)
+                    .unzip();
+                (
+                    table(NativeTensor::from_vec(cos, angles.shape(), device)?)?,
+                    table(NativeTensor::from_vec(sin, angles.shape(), device)?)?,
+                )
+            } else {
+                (table(angles.cos()?)?, table(angles.sin()?)?)
+            };
             if input_products || float32_products {
                 let rotary = if float32_products {
                     rotary.to_dtype(DType::F32)?
@@ -2359,16 +2378,17 @@ fn attend_expanded(
     let key_len = keys.dim(2)?;
     let dtype = queries.dtype();
     use oi_kit_inference_nn::AttentionArithmetic;
-    let compute = if matches!(dtype, DType::F16 | DType::BF16)
-        || arithmetic == AttentionArithmetic::Float32
-    {
+    let compute = if matches!(dtype, DType::F16 | DType::BF16) || arithmetic.uses_float32() {
         DType::F32
     } else {
         dtype
     };
     let ordered_bf16 = crate::matmul::ordered_bf16_attention(queries, arithmetic);
     let input_scores = ordered_bf16 || arithmetic == AttentionArithmetic::InputScores;
-    let ordered_f32 = crate::float_cpu::ordered_f32(queries);
+    let batched_f32 = arithmetic == AttentionArithmetic::BatchedFloat32
+        && dtype == DType::F32
+        && queries.device().is_cpu();
+    let ordered_f32 = !batched_f32 && crate::float_cpu::ordered_f32(queries);
     let product: fn(&NativeTensor, &NativeTensor, bool) -> candle_core::Result<NativeTensor> =
         if ordered_f32 {
             crate::float_cpu::attention_product
@@ -2434,7 +2454,12 @@ fn attend_expanded(
         let sinks = sink_scores(sinks, (batch, heads, query_len, 1), score_dtype)?;
         scores = NativeTensor::cat(&[&scores, &sinks], 3)?;
     }
-    let probabilities = if ordered_bf16 {
+    let probabilities = if batched_f32 {
+        crate::float_cpu::map_rows(
+            &scores,
+            oi_kit_inference_nn::arithmetic::four_lane_f32_softmax_row,
+        )?
+    } else if ordered_bf16 {
         crate::operators::bf16_softmax(&scores)?
     } else if ordered_f32 {
         crate::float_cpu::softmax(&scores)?

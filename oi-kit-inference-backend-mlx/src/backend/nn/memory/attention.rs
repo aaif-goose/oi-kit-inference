@@ -33,7 +33,7 @@ pub(super) fn record(
         matches!(element, TensorElementType::F16 | TensorElementType::Bf16),
         [key_width, value_width],
     );
-    if arithmetic == oi_kit_inference_nn::AttentionArithmetic::Float32 && sinks {
+    if arithmetic.uses_float32() && sinks {
         let mut cast = allocation(
             "attention_fp32_sinks",
             bytes(&[query_heads], 4)?,
@@ -45,9 +45,7 @@ pub(super) fn record(
         cast.detail = "optional FP32 sink conversion; same-dtype sources alias".into();
         result.storage.push(cast);
     }
-    let element = if arithmetic == oi_kit_inference_nn::AttentionArithmetic::Float32
-        && element != TensorElementType::F32
-    {
+    let element = if arithmetic.uses_float32() && element != TensorElementType::F32 {
         for (name, dimensions) in [
             (
                 "attention_fp32_queries",
@@ -252,6 +250,26 @@ pub(super) fn record(
             .checked_add(u64::from(sinks))
             .ok_or_else(|| Error::backend("attention sink column overflowed"))?;
         let score_count = bytes(&[batch, query_heads, tile.0, score_columns], 1)?;
+        // Cold topology retains FP32 accumulation but can omit the
+        // per-head preference. Bound its optional host copy for both.
+        if arithmetic.uses_float32()
+            && device == Some(safemlx::DeviceType::Cpu)
+            && path == attention::AttentionMemoryPath::Explicit
+            && !softcap
+            && !sinks
+        {
+            let mut rows = allocation(
+                "batched_softmax_host_rows",
+                bytes(&[score_count], 4)?,
+                MechanismStorageRole::Scratch,
+                StorageRetention::Evaluation,
+            );
+            rows.placement = MechanismPlacement::Host;
+            rows.payload.lower = 0;
+            rows.capacity = MechanismBytes::unknown(0);
+            rows.detail = "FP32 per-head attention copies evaluated scores to a host buffer for in-place softmax.".into();
+            result.storage.push(rows);
+        }
         #[cfg(all(feature = "metal", not(feature = "cuda")))]
         let tile_storage = result.storage.len();
         result.storage.push(allocation(

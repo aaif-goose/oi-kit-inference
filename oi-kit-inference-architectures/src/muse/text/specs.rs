@@ -300,7 +300,8 @@ impl AttentionSpec {
             equation: args.attention_equation,
             arithmetic: args.attention_arithmetic(),
             qk_scale_factor: args.qk_scale_factor,
-            query_scale: (args.weight_convention != WeightConvention::Gguf)
+            query_scale: (args.package.is_none()
+                && args.weight_convention != WeightConvention::Gguf)
                 .then_some(args.qk_scale_factor),
             rotary: RotarySpec {
                 arithmetic: args.rotary_arithmetic(),
@@ -422,6 +423,7 @@ impl DsparkScalarPolicy {
 }
 #[derive(Debug, Clone)]
 pub(crate) struct BlockScalarSpec {
+    pub activation_scales: Vec<ParameterSpec>,
     pub input: LearnedRmsNormSpec,
     pub post_attention: BranchNormSpec,
     pub pre_feed_forward: LearnedRmsNormSpec,
@@ -437,6 +439,11 @@ impl BlockScalarSpec {
         }
         let root = format!("model.layers.{layer}");
         let pre = match args.block_normalization {
+            // A reduction-order difference before activation quantization can
+            // move an entire token onto a different grid in the next block.
+            BlockNormalization::OutputScaled if args.package.is_some() => {
+                RmsNormEquation::OutputScaledFp32(args.weight_convention)
+            }
             BlockNormalization::OutputScaled => {
                 RmsNormEquation::OutputScaled(args.weight_convention)
             }
@@ -451,12 +458,17 @@ impl BlockScalarSpec {
             }
         };
         let norm = |field, epsilon, equation| {
-            learned_norm(
+            let spec = learned_norm(
                 args.hidden_size,
                 epsilon,
                 equation,
                 format!("{root}.{field}.weight"),
-            )
+            )?;
+            if args.package.is_some() {
+                spec.eight_lane()
+            } else {
+                Ok(spec)
+            }
         };
         let residual = |field| -> Result<ResidualSpec, Error> {
             let parameter = |suffix| {
@@ -480,7 +492,23 @@ impl BlockScalarSpec {
                 }),
             })
         };
+        let activation_scales =
+            if args.package == Some(crate::muse::checkpoint::packed::Package::ModelOpt) {
+                ["gate_proj", "up_proj", "down_proj"]
+                    .into_iter()
+                    .map(|name| {
+                        let mut spec =
+                            ParameterSpec::trainable(format!("{root}.mlp.{name}.input_scale"))
+                                .map_err(Error::backend)?;
+                        spec.trainable = false;
+                        Ok::<_, Error>(spec)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                Vec::new()
+            };
         let spec = Self {
+            activation_scales,
             input: norm("input_layernorm", args.rms_norm_eps, pre)?,
             post_attention: match args.block_normalization {
                 BlockNormalization::OutputScaled => BranchNormSpec::Learned(norm(
@@ -539,6 +567,7 @@ impl BlockScalarSpec {
                 RmsNormEquation::InputScaledFp32(RmsGain::Centered),
                 format!("{root}.post_ffn_norm.weight"),
             )?,
+            activation_scales: Vec::new(),
             residuals: [residual("add_attn")?, residual("add_ffn")?],
         };
         spec.validate()?;
@@ -548,17 +577,24 @@ impl BlockScalarSpec {
         oi_kit_inference_nn::validate_logical_parameter_topology(&self.logical_parameters()?)
             .map_err(Error::from)
     }
-    pub fn norm_parameters(&self) -> Result<Vec<LogicalParameterDeclaration<'_>>, Error> {
+    pub fn replicated_parameters(&self) -> Result<Vec<LogicalParameterDeclaration<'_>>, Error> {
         let mut parameters = self.input.logical_parameters()?;
         parameters.extend(self.pre_feed_forward.logical_parameters()?);
         parameters.extend(self.post_feed_forward.logical_parameters()?);
         parameters.extend(self.post_attention.logical_parameters()?);
+        for scale in &self.activation_scales {
+            parameters.push(LogicalParameterDeclaration::new(
+                scale,
+                &[],
+                oi_kit_inference_nn::LogicalParameterRole::FeatureScale,
+            )?);
+        }
         Ok(parameters)
     }
 }
 impl DeclareLogicalParameters for BlockScalarSpec {
     fn logical_parameters(&self) -> Result<Vec<LogicalParameterDeclaration<'_>>, Error> {
-        let mut parameters = self.norm_parameters()?;
+        let mut parameters = self.replicated_parameters()?;
         parameters.extend(self.residuals[..].logical_parameters()?);
         Ok(parameters)
     }
@@ -708,7 +744,11 @@ fn project_linear(spec: &mut LinearSpec, policy: &DecoderPolicy) -> Result<(), E
         spec.weight.id.as_str(),
         policy.linear_format_for(spec.weight.id.as_str()),
     )?
-    .with_arithmetic(spec.format.arithmetic())?;
+    .with_arithmetic(if policy.package.is_some() {
+        oi_kit_inference_nn::LinearArithmetic::RowMajorAffine
+    } else {
+        spec.format.arithmetic()
+    })?;
     if spec.format.exact_zero_inputs() {
         format = format.with_exact_zero_inputs();
     }

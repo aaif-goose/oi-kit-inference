@@ -397,6 +397,10 @@ pub fn prepared_safetensors_floating_state_dtype_source(
             }
         }
         SafetensorsModelConfig::DiffusionGemma(_) => "model.decoder.embed_tokens.weight".into(),
+        SafetensorsModelConfig::Muse(args) if args.package.is_some() => {
+            // Packed embedding bytes decode to the same BF16 dtype as the norm.
+            "model.language_model.norm.weight".into()
+        }
         SafetensorsModelConfig::Gemma4(_) | SafetensorsModelConfig::Muse(_) => {
             "model.language_model.embed_tokens.weight".into()
         }

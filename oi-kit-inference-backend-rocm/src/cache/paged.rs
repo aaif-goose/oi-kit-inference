@@ -247,7 +247,7 @@ fn work_dtype(dtype: DType, arithmetic: AttentionArithmetic) -> Result<DType, Ba
             "paged attention requires F16, BF16 or F32 tensors",
         ));
     }
-    Ok(if arithmetic == AttentionArithmetic::Float32 {
+    Ok(if arithmetic.uses_float32() {
         DType::F32
     } else {
         dtype
@@ -347,7 +347,7 @@ impl RocmPagedAttention {
         // probabilities are rounded to the input dtype.
         let two_sweeps =
             oi_kit_inference_nn::paged_attention::requires_value_pass(operands.arithmetic)
-                || (dtype == DType::BF16 && operands.arithmetic != AttentionArithmetic::Float32);
+                || (dtype == DType::BF16 && !operands.arithmetic.uses_float32());
         let gathered = (geometry.queries == 1
             && geometry.batch == 1
             && scan.context_end > 0

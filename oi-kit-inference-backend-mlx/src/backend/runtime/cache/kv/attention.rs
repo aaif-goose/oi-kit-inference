@@ -547,7 +547,7 @@ impl BlockwiseAttentionAccumulator {
                 .as_dtype(Dtype::Float32, stream)?
                 .multiply(Array::from_f32(self.scale), stream)?
                 .as_dtype(self.output_dtype, stream)?
-        } else if self.arithmetic == oi_kit_inference_nn::AttentionArithmetic::Float32 {
+        } else if self.arithmetic.uses_float32() {
             product(&self.queries)?.multiply(Array::from_f32(self.scale), stream)?
         } else {
             product(&self.queries.multiply(Array::from_f32(self.scale), stream)?)?

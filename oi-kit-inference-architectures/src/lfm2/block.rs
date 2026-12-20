@@ -735,8 +735,7 @@ pub(crate) fn execution_topology(
                     value_width: positive(spec.projection.geometry.value_dimensions())?,
                     input_scores: spec.arithmetic
                         == oi_kit_inference_nn::AttentionArithmetic::InputScores,
-                    float32_attention: spec.arithmetic
-                        == oi_kit_inference_nn::AttentionArithmetic::Float32,
+                    float32_attention: spec.arithmetic.uses_float32(),
                     softcap: false,
                     sinks: false,
                     projections: spec

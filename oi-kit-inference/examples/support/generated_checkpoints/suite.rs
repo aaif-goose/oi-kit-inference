@@ -65,6 +65,7 @@ enum Encoding {
     F32,
     Bf16,
     MuseSparkBf16,
+    GlimmerPacked(bool),
     MuseSparkNvFp4(usize),
     MuseSparkMlx(&'static str),
     MuseGlimmerMlx(&'static str),
@@ -162,6 +163,8 @@ impl Encoding {
             Self::F32 => "F32",
             Self::Bf16 => "BF16",
             Self::MuseSparkBf16 => "BF16-F32-ROUTER",
+            Self::GlimmerPacked(true) => "MIXED_PRECISION",
+            Self::GlimmerPacked(false) => "INT4",
             Self::MuseSparkNvFp4(_) => "NVFP4",
             Self::MuseSparkMlx(profile) => match profile {
                 "3bit" => "MLX-AFFINE3-G64",
@@ -699,6 +702,28 @@ impl Encoding {
                             .get(name)
                             .is_some_and(|tensor| tensor.dtype == dtype),
                         "expected Muse Spark MLX source {name}"
+                    );
+                }
+                return Ok(());
+            }
+            Self::GlimmerPacked(modelopt) => {
+                let names = if modelopt {
+                    [
+                        "lm_head.weight_scale_2",
+                        "model.language_model.layers.0.mlp.down_proj.input_scale",
+                        "model.vision_tower.layers.0.attn.proj.weight_scale_inv",
+                    ]
+                } else {
+                    [
+                        "lm_head.weight_offset",
+                        "model.vision_tower.layers.0.attn.k_proj.weight_min",
+                        "model.vision_tower.layers.0.attn.v_proj.weight_scale",
+                    ]
+                };
+                for name in names {
+                    ensure!(
+                        inspection.tensors().get(name).is_some(),
+                        "missing packed Glimmer companion {name}"
                     );
                 }
                 return Ok(());
@@ -2317,10 +2342,8 @@ fn exercise(args: &crate::Args) -> Result<()> {
     #[cfg(feature = "image")]
     if recipe.starts_with("muse-spark-mlx-")
         || recipe.starts_with("muse-glimmer-mlx-")
-        || matches!(
-            recipe,
-            "muse-glimmer-text-bf16" | "muse-glimmer-15-text-bf16"
-        )
+        || recipe.starts_with("muse-glimmer-15-text-")
+        || recipe == "muse-glimmer-text-bf16"
     {
         multimodal::compare_media_parts(
             &fixture.checkpoint,

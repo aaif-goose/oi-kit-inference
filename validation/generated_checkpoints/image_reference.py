@@ -35,6 +35,9 @@ def build(publisher, path, family, prompt, modality, media, companion):
     kind = config.pop("model_type")
     quant = config.pop("quantization_config", None)
     quant = config.pop("quantization", quant)
+    policy = publisher.glimmer_policy(family, raw, quant)
+    if policy:
+        quant = None
     text = config["text_config"]
     if family == "lfm3_vl":
         from gguf_text import lfm3_rope
@@ -186,6 +189,10 @@ def build(publisher, path, family, prompt, modality, media, companion):
                 if name.endswith(".depthwise_conv1d.weight"):
                     state[name] = state[name].transpose(1, 2)
     bindings.load(model, state)
+    if policy:
+        import glimmer_packed
+
+        glimmer_packed.bind(model, policy)
     model.float().eval()
     if family.startswith("muse_"):
         publisher.muse_residual_inputs(model.model.language_model, residuals)

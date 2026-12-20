@@ -1,8 +1,8 @@
 //! Parameterized Muse normalization and residual equations.
 
 use oi_kit_inference_nn::{
-    DeclareLogicalParameters, Error, NeuralBackend, NormalizationOperator, Parameter,
-    Parameterized, Tensor, TensorElementType,
+    DeclareLogicalParameters, Error, NeuralBackend, NormalizationOperator, NormalizationReduction,
+    Parameter, Parameterized, Tensor, TensorElementType,
 };
 
 use super::WeightConvention;
@@ -65,6 +65,8 @@ pub struct LearnedRmsNorm<B: NeuralBackend> {
     epsilon: f32,
     #[parameter(skip)]
     equation: RmsNormEquation,
+    #[parameter(skip)]
+    reduction: NormalizationReduction,
 }
 
 impl<B: NeuralBackend> LearnedRmsNorm<B> {
@@ -89,6 +91,7 @@ impl<B: NeuralBackend> LearnedRmsNorm<B> {
                 context,
             )?,
             epsilon: spec.normalization.epsilon,
+            reduction: spec.normalization.reduction,
             equation,
         })
     }
@@ -156,7 +159,7 @@ impl<B: NeuralBackend> LearnedRmsNorm<B> {
                     )?,
                     RmsNormEquation::OutputScaledFp32(_)
                     | RmsNormEquation::OutputScaledComputeFp32(_) => {
-                        weightless_rms_norm::<B>(&input, self.epsilon, context)?
+                        ordered_rms::<B>(&input, self.epsilon, self.reduction, context)?
                             .multiply(&scale, context)?
                     }
                     RmsNormEquation::OutputScaled(_) => unreachable!(),
@@ -171,6 +174,15 @@ impl<B: NeuralBackend> LearnedRmsNorm<B> {
 pub fn weightless_rms_norm<B: NeuralBackend>(
     input: &B::Tensor,
     epsilon: f32,
+    context: &<B::Tensor as Tensor>::Context,
+) -> Result<B::Tensor, Error> {
+    ordered_rms::<B>(input, epsilon, NormalizationReduction::Cascaded, context)
+}
+
+pub(super) fn ordered_rms<B: NeuralBackend>(
+    input: &B::Tensor,
+    epsilon: f32,
+    reduction: NormalizationReduction,
     context: &<B::Tensor as Tensor>::Context,
 ) -> Result<B::Tensor, Error> {
     let dtype = floating_type(input)?;
@@ -191,8 +203,8 @@ pub fn weightless_rms_norm<B: NeuralBackend>(
         oi_kit_inference_nn::NormalizationConstructionSpec {
             dimensions,
             epsilon,
-            groups: Some(1),
-            reduction: oi_kit_inference_nn::NormalizationReduction::Cascaded,
+            groups: (reduction == NormalizationReduction::Cascaded).then_some(1),
+            reduction,
             scale: oi_kit_inference_nn::NormalizationScale::Unit,
         },
         context,

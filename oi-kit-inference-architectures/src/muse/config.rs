@@ -403,6 +403,7 @@ struct VisionSource {
 /// Normalized text, media-token, and projector policy.
 #[derive(Debug, Clone)]
 pub struct DecoderPolicy {
+    pub(crate) package: Option<super::checkpoint::packed::Package>,
     /// Precision boundary between media adapters and text embeddings.
     pub media_embedding_precision: MediaEmbeddingPrecision,
     /// Checkpoint identity, separate from shared equation policies.
@@ -553,6 +554,11 @@ impl DecoderConfig {
             scalar: std::sync::Arc::new(scalar),
             dense: std::sync::Arc::new(dense),
         };
+        // Packed matrices already have their final dense storage format.
+        // Apply their projection arithmetic at initial construction too.
+        if exact.package.is_some() {
+            return exact.project_formats();
+        }
         let exact = exact.with_formats(
             exact.quantization,
             exact.quantized_weights.clone(),
@@ -678,33 +684,30 @@ impl DecoderConfig {
         exact.policy.quantized_weights = names;
         exact.policy.quantized_weight_configs = formats;
         exact.policy.validate()?;
-        let mut routed = self.routed.as_ref().clone();
-        for declaration in routed.values_mut() {
+        exact.project_formats()
+    }
+
+    fn project_formats(mut self) -> Result<Self, ConfigError> {
+        for declaration in std::sync::Arc::make_mut(&mut self.routed).values_mut() {
             declaration
-                .project_formats(&exact.policy)
+                .project_formats(&self.policy)
                 .map_err(|e| invalid(e.to_string()))?;
         }
-        exact.routed = std::sync::Arc::new(routed);
-        exact.pinned = std::sync::Arc::new(
-            super::text::specs::project_pinned_formats(&self.pinned, &exact.policy)
+        self.pinned = std::sync::Arc::new(
+            super::text::specs::project_pinned_formats(&self.pinned, &self.policy)
                 .map_err(|e| invalid(e.to_string()))?,
         );
-        let mut attention = self.attention.as_ref().clone();
-        for spec in &mut attention {
+        for spec in std::sync::Arc::make_mut(&mut self.attention) {
             spec.parameters
-                .project_formats(&exact.policy)
+                .project_formats(&self.policy)
                 .map_err(|e| invalid(e.to_string()))?;
         }
-        exact.attention = std::sync::Arc::new(attention);
-        let mut dense = self.dense.as_ref().clone();
-        for spec in dense.values_mut() {
-            super::text::specs::project_dense_formats(spec, &exact.policy)
+        for spec in std::sync::Arc::make_mut(&mut self.dense).values_mut() {
+            super::text::specs::project_dense_formats(spec, &self.policy)
                 .map_err(|e| invalid(e.to_string()))?;
         }
-        exact.dense = std::sync::Arc::new(dense);
-
-        exact.validate()?;
-        Ok(exact)
+        self.validate()?;
+        Ok(self)
     }
     pub(crate) fn routed(
         &self,
@@ -894,6 +897,15 @@ fn default_silu() -> String {
 impl DecoderPolicy {
     /// Rotary products follow the selected attention and physical source equations.
     pub const fn rotary_arithmetic(&self) -> oi_kit_inference_nn::RotaryArithmetic {
+        if matches!(
+            self.package,
+            Some(super::checkpoint::packed::Package::ModelOpt)
+        ) {
+            return oi_kit_inference_nn::RotaryArithmetic::VectorInputProducts;
+        }
+        if self.package.is_some() {
+            return oi_kit_inference_nn::RotaryArithmetic::InputProducts;
+        }
         match (self.attention_equation, self.weight_convention) {
             (AttentionEquation::NormalizedHeads, WeightConvention::HuggingFace) => {
                 oi_kit_inference_nn::RotaryArithmetic::InputProducts
@@ -906,6 +918,17 @@ impl DecoderPolicy {
     }
     /// Score and probability rounding follow the released attention equation.
     pub const fn attention_arithmetic(&self) -> oi_kit_inference_nn::AttentionArithmetic {
+        // Scale completed QK scores before the gated projection. Small
+        // differences here can change subsequent activation codes.
+        if matches!(
+            self.package,
+            Some(super::checkpoint::packed::Package::ModelOpt)
+        ) {
+            return oi_kit_inference_nn::AttentionArithmetic::BatchedFloat32;
+        }
+        if self.package.is_some() {
+            return oi_kit_inference_nn::AttentionArithmetic::InputScores;
+        }
         match (self.attention_equation, self.weight_convention) {
             (AttentionEquation::NormalizedHeadsScoreScaled, _) => {
                 oi_kit_inference_nn::AttentionArithmetic::Float32
@@ -1063,7 +1086,13 @@ impl DecoderPolicy {
                     "tokens",
                     format!("{}:{}", self.image_token_id, self.video_token_id),
                 ),
-                ("quantization", format!("{:?}", self.quantization)),
+                (
+                    "quantization",
+                    match self.package {
+                        Some(package) => format!("{package:?}:{:?}", self.quantization),
+                        None => format!("{:?}", self.quantization),
+                    },
+                ),
                 (
                     "quantized_weights",
                     crate::cache_identity::string_set(self.quantized_weights.as_ref()),
@@ -1268,6 +1297,7 @@ impl DecoderPolicy {
             routed_feed_forward,
             quantization,
             quantized_weights: None,
+            package: None,
             quantized_weight_configs: None,
             image_token_id: required_u32(value, "image_token_id")?,
             video_token_id: required_u32(value, "video_token_id")?,
@@ -1442,6 +1472,7 @@ impl DecoderPolicy {
             routed_feed_forward,
             quantization: None,
             quantized_weights: None,
+            package: None,
             quantized_weight_configs: None,
             vision_config: None,
             audio_config: None,

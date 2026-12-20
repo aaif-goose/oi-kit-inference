@@ -310,7 +310,15 @@ impl ElementwiseRotary {
                 };
                 let values = (0..spec.dimensions / 2)
                     .map(|index| {
-                        (1.0 / spec.base.powf(2.0 * index as f32 / spec.dimensions as f32)) / factor
+                        let exponent = 2.0 * index as f32 / spec.dimensions as f32;
+                        let frequency = if spec.arithmetic
+                            == oi_kit_inference_nn::RotaryArithmetic::VectorInputProducts
+                        {
+                            (spec.base as f64).powf(exponent as f64) as f32
+                        } else {
+                            spec.base.powf(exponent)
+                        };
+                        (1.0 / frequency) / factor
                     })
                     .collect::<Vec<_>>();
                 (Array::from_slice(&values, &[spec.dimensions / 2]), 1.0)
@@ -414,6 +422,28 @@ impl ElementwiseRotary {
             (
                 cos.reshape(&shape[2..], stream)?,
                 sin.reshape(&shape[2..], stream)?,
+            )
+        } else if self.arithmetic == oi_kit_inference_nn::RotaryArithmetic::VectorInputProducts
+            && input.dtype() == safemlx::Dtype::Float32
+            && stream.get_device()?.get_type()? == safemlx::DeviceType::Cpu
+        {
+            let frequencies = self.inverse_frequencies.clone().into_evaluated()?;
+            let frequencies = frequencies.as_slice::<f32>();
+            let shape = [length, self.dimensions / 2];
+            let mut cos = Vec::with_capacity(length as usize * frequencies.len());
+            let mut sin = Vec::with_capacity(cos.capacity());
+            for position in offset..offset + length {
+                for &frequency in frequencies {
+                    let (s, c) = oi_kit_inference_nn::arithmetic::vector_sin_cos(
+                        position as f32 * frequency,
+                    );
+                    cos.push(c * self.amplitude);
+                    sin.push(s * self.amplitude);
+                }
+            }
+            (
+                Array::from_slice(&cos, &shape),
+                Array::from_slice(&sin, &shape),
             )
         } else {
             let positions = Array::arange::<_, f32>(Some(offset), offset + length, None, stream)?

@@ -15746,6 +15746,64 @@
       ]
     },
     {
+      "id": "muse-glimmer-15-text-safetensors-int4",
+      "family": "muse_glimmer",
+      "profile": "muse-glimmer-mixed-attention-media",
+      "format": "safetensors",
+      "quantization": "INT4",
+      "recipe": "muse-glimmer-15-text-int4",
+      "reference_inputs": ["image", "video", "video-sampled", "text"],
+      "tags": [
+        "muse-glimmer-15",
+        "visual-processor",
+        "muse-checkpoint",
+        "image-video"
+      ],
+      "sources": [
+        {
+          "publisher": "official",
+          "repository": "meta-models/Muse-Glimmer-1.5-30B-INT4",
+          "revision": "a40eef960bfbb0afd41ced4ba1fc168f46d968bf",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json",
+            "processor_config.json",
+            "qat_quantization_spec.json",
+            "packed_quant_config.json"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "muse-glimmer-15-text-safetensors-nvfp4",
+      "family": "muse_glimmer",
+      "profile": "muse-glimmer-mixed-attention-media",
+      "format": "safetensors",
+      "quantization": "MIXED_PRECISION",
+      "recipe": "muse-glimmer-15-text-nvfp4",
+      "reference_inputs": ["image", "video", "video-sampled", "text"],
+      "tags": [
+        "muse-glimmer-15",
+        "visual-processor",
+        "muse-checkpoint",
+        "image-video"
+      ],
+      "sources": [
+        {
+          "publisher": "official",
+          "repository": "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+          "revision": "10be8b0abc62ea899ac715f7d9ad29517b203604",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json",
+            "processor_config.json",
+            "qat_quantization_spec.json",
+            "hf_quant_config.json"
+          ]
+        }
+      ]
+    },
+    {
       "id": "muse-glimmer-gguf-15-q4-k",
       "family": "muse_glimmer",
       "profile": "muse-glimmer-gguf-text",

@@ -26,6 +26,7 @@ use oi_kit_inference_checkpoint::{
 use super::DecoderConfig;
 
 mod mlx_layout;
+pub(crate) mod packed;
 
 /// Exact source views for independently consumed media towers. Keys retain their
 /// admitted source spelling; namespace normalization only determines ownership.
@@ -113,6 +114,17 @@ where
         target.validate().map_err(|error| error.to_string())?;
         return Ok(target);
     };
+    if target.identity == super::config::MuseIdentity::Glimmer
+        && (quantization["quant_method"] == "fractional_q4"
+            || quantization["quant_algo"] == "MIXED_PRECISION")
+    {
+        let package = packed::Package::parse(quantization, false)?;
+        let mut policy = target.policy().clone();
+        policy.package = Some(package);
+        let target = DecoderConfig::new(policy).map_err(|e| e.to_string())?;
+        package.validate_layers(&target, quantization)?;
+        return Ok(target);
+    }
     if quantization.get("quant_method").is_some() || quantization.get("quant_algo").is_some() {
         if quantization
             .get("quant_method")
@@ -777,6 +789,9 @@ pub fn safetensors_plan(args: &DecoderConfig) -> Result<SafetensorsCheckpointPla
         add_safetensors_vision(args, hidden, &mut common)?;
     }
     add_safetensors_audio(args, &mut common)?;
+    if let Some(package) = args.package {
+        package.expand(&mut common)?;
+    }
     if args.mlx_fused_projections {
         mlx_layout::project_constraints(args, &mut common)?;
     }
@@ -801,6 +816,9 @@ pub fn safetensors_recipes<C: RecipeCatalog + ?Sized>(
 ) -> Result<BTreeMap<String, DerivedWeightRecipe>, String> {
     let plan = safetensors_plan(args)?;
     let mut recipes = direct_safetensors_recipes(&plan, catalog);
+    if let Some(package) = args.package {
+        recipes.extend(package.recipes(&plan));
+    }
     if args.mlx_fused_projections {
         mlx_layout::project_recipes(args, catalog, &mut recipes)?;
     }
@@ -964,7 +982,11 @@ fn select_safetensors_recipe_group<C: RecipeCatalog + ?Sized>(
         .map_or(0, |vision| vision.layer_count());
     let text_layers = dimension(args.num_hidden_layers, "text layer count")?;
     let mut selected_recipes = BTreeMap::new();
-    let mut recipes = direct_safetensors_recipes(&safetensors_plan(args)?, catalog);
+    let plan = safetensors_plan(args)?;
+    let mut recipes = direct_safetensors_recipes(&plan, catalog);
+    if let Some(package) = args.package {
+        recipes.extend(package.recipes(&plan));
+    }
     if args.mlx_fused_projections {
         mlx_layout::project_recipes(args, catalog, &mut recipes)?;
     }
