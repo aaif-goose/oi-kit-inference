@@ -64,9 +64,8 @@ pub(super) fn gguf_plan(
     parameters: &AssistantParameterDeclarations,
     config: &MuseAssistantConfig,
 ) -> Result<GgufCheckpointPlan, String> {
-    let flash_next =
-        matches!(config, MuseAssistantConfig::Spark(config) if config.released().flash_next());
-    if !flash_next
+    let dflash2 = matches!(config, MuseAssistantConfig::Spark(config) if config.released().gguf());
+    if !dflash2
         && !matches!(
             config,
             MuseAssistantConfig::Glimmer(_) | MuseAssistantConfig::GemmaDFlash(_)
@@ -78,13 +77,13 @@ pub(super) fn gguf_plan(
     for parameter in parameters.logical_parameters().map_err(|e| e.to_string())? {
         let name = parameter.parameter.id.as_str();
         let key = dflash_gguf_source_name(name)?;
-        let dtype = if flash_next && name.ends_with(".base_kernel") {
+        let dtype = if dflash2 && name.ends_with(".base_kernel") {
             GgufTypeConstraint::Exact(oi_kit_inference_gguf::GgmlType::F32)
         } else {
             GgufTypeConstraint::OperationClass(match parameter.role {
                 LogicalParameterRole::Normalization => TensorOperation::Vector,
                 LogicalParameterRole::LinearWeight => TensorOperation::Matrix,
-                LogicalParameterRole::Embedding if flash_next => TensorOperation::Matrix,
+                LogicalParameterRole::Embedding if dflash2 => TensorOperation::Matrix,
                 _ => return Err(format!("unsupported DFlash GGUF parameter {name}")),
             })
         };

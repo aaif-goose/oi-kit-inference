@@ -15771,6 +15771,34 @@
       ]
     },
     {
+      "id": "muse-glimmer-dflash-15-q4-k",
+      "family": "muse_glimmer",
+      "profile": "muse-glimmer-gguf-dflash2",
+      "format": "gguf",
+      "quantization": "Q4_K",
+      "recipe": "muse-glimmer-dflash-15-q4-k",
+      "reference_inputs": [
+        "target",
+        "draft"
+      ],
+      "tags": [
+        "muse-checkpoint",
+        "muse-glimmer-15",
+        "muse-glimmer-dflash2"
+      ],
+      "sources": [
+        {
+          "publisher": "official",
+          "repository": "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+          "revision": "916bf4e6737f6e99751310a7d4c569f21da516aa",
+          "files": [
+            "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+            "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+          ]
+        }
+      ]
+    },
+    {
       "id": "muse-glimmer-projector-15",
       "family": "muse_glimmer",
       "profile": "muse-glimmer-gguf-projector",

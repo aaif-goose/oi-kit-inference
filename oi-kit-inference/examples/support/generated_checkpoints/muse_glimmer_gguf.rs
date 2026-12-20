@@ -256,12 +256,15 @@ pub(super) fn draft(root: &Path, recipe: &str) -> Result<()> {
         .drafts
         .get(recipe)
         .context("unknown Glimmer DFlash profile")?;
-    let text_recipe = if recipe.contains("-ggml-org-") {
+    let selector = profile.globals.contains_key("selector_hidden.weight");
+    let text_recipe = if selector {
+        "muse-glimmer-gguf-15-q4-k"
+    } else if recipe.contains("-ggml-org-") {
         "muse-glimmer-gguf-ggml-org-bf16"
     } else {
         "muse-glimmer-gguf-unsloth-ud-q4-k-xl"
     };
-    let target = text(root, text_recipe, 6)?;
+    let target = text(root, text_recipe, if selector { 52 } else { 6 })?;
     let mut metadata =
         packed_profiles::text_gguf_metadata("dflash", profile.file_type, "llama-bpe");
     metadata.insert("tokenizer.ggml.tokens".into(), glimmer_vocabulary());
@@ -296,16 +299,41 @@ pub(super) fn draft(root: &Path, recipe: &str) -> Result<()> {
             V::Array(MetadataArray::Bool([true; 5].into())),
         ),
     ]);
-    let config = DFlashConfig::from_gguf_metadata(&metadata.clone().into_iter().collect())?;
-    let definition = MuseAssistantParameterDefinition::new(&MuseAssistantConfig::Glimmer(config))
-        .map_err(anyhow::Error::msg)?;
+    let config = if selector {
+        use oi_kit_inference_architectures::muse::assistant::spark::{
+            SparkAssistantConfig, SparkAssistantLoadConfig,
+        };
+        metadata.extend([
+            ("dflash.attention.causal".into(), V::Bool(false)),
+            (
+                "dflash.target_layers".into(),
+                V::Array(MetadataArray::Uint32(vec![2, 14, 26, 38, 50])),
+            ),
+            ("dflash.conv_group_size".into(), V::Uint32(16)),
+            ("dflash.conv_kernel_size".into(), V::Uint32(2)),
+            ("dflash.selector_rank".into(), V::Uint32(256)),
+            ("dflash.selector_top_k".into(), V::Uint32(16)),
+        ]);
+        let released =
+            SparkAssistantConfig::from_dflash2_gguf(&metadata.clone().into_iter().collect(), 64)?;
+        MuseAssistantConfig::Spark(SparkAssistantLoadConfig::new(released))
+    } else {
+        MuseAssistantConfig::Glimmer(DFlashConfig::from_gguf_metadata(
+            &metadata.clone().into_iter().collect(),
+        )?)
+    };
+    let definition = MuseAssistantParameterDefinition::new(&config).map_err(anyhow::Error::msg)?;
     let mut plan = definition.gguf_plan().map_err(anyhow::Error::msg)?;
     packed_profiles::apply_published_encodings(recipe, &mut plan, &profile.globals)?;
     let draft = root.join("dflash-muse-glimmer.gguf");
     fixtures::write_schema_gguf_shards(&draft, None, &metadata, &plan, |tensor| {
         GgmlType::from_code(profile.globals[&tensor.key])
     })?;
-    super::speculative::compare_assistant(&target.checkpoint, &draft)
+    if selector {
+        super::speculative::compare_selector_request(&target.checkpoint, &draft, None, "draft")
+    } else {
+        super::speculative::compare_assistant(&target.checkpoint, &draft)
+    }
 }
 
 fn glimmer_vocabulary() -> V {

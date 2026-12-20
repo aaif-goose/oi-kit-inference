@@ -49,6 +49,14 @@ pub enum SparkAssistantEquation {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DraftSource {
+    Spark,
+    Glimmer,
+    GlimmerGguf,
+    FlashNextGguf,
+}
+
 /// Normalized released geometry without backend tensors or inference policy.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SparkAssistantConfig {
@@ -67,7 +75,7 @@ pub struct SparkAssistantConfig {
     capture_layers: Vec<usize>,
     context: usize,
     window: usize,
-    flash_next: bool,
+    source: DraftSource,
     rope_theta: f32,
     rms_epsilon: f32,
 }
@@ -141,6 +149,8 @@ impl SparkAssistantConfig {
         let nested = value
             .get("dflash_config")
             .ok_or_else(|| fail("draft policy is absent"))?;
+        let glimmer = identity == SparkAssistantIdentity::DFlash2
+            && value.get("num_target_layers").and_then(Value::as_u64) == Some(52);
         let (
             equation,
             proposal_layout,
@@ -225,6 +235,51 @@ impl SparkAssistantConfig {
                     vec![13, 29, 45, 57, 61],
                 )
             }
+            SparkAssistantIdentity::DFlash2 if glimmer => {
+                for (name, expected) in [
+                    ("block_size", 16.into()),
+                    ("conv_group_size", 16.into()),
+                    ("conv_kernel_size", 2.into()),
+                    ("selector_rank", 256.into()),
+                    ("selector_top_k", 16.into()),
+                    ("mask_token_id", 201818.into()),
+                    ("target_layer_ids", serde_json::json!([1, 13, 25, 37, 49])),
+                ] {
+                    exact(nested, name, expected)?;
+                }
+                exact(value, "is_causal", false.into())?;
+                exact(value, "use_sliding_window", true.into())?;
+                exact(value, "max_window_layers", 5.into())?;
+                let rope = value
+                    .get("rope_parameters")
+                    .ok_or_else(|| fail("rotary declaration is absent"))?;
+                exact(rope, "rope_type", "default".into())?;
+                exact(rope, "rope_theta", 500000.into())?;
+                for (name, expected) in [
+                    ("output_multiplier", 1.into()),
+                    ("final_logit_softcapping", 0.into()),
+                ] {
+                    if nested.get(name).is_some_and(|x| !x.is_null()) {
+                        exact(nested, name, expected)?;
+                    }
+                }
+                (
+                    SparkAssistantEquation::ConvolutionSelector {
+                        taps: 2,
+                        group_size: 16,
+                        rank: 256,
+                        top_k: 16,
+                    },
+                    ProposalLayout::AnchorThenMasks,
+                    19968,
+                    32,
+                    8,
+                    128,
+                    16,
+                    201818,
+                    vec![1, 13, 25, 37, 49],
+                )
+            }
             SparkAssistantIdentity::DFlash2 => {
                 for (name, expected) in [
                     ("attention_mode", "gqa".into()),
@@ -267,14 +322,13 @@ impl SparkAssistantConfig {
             }
         };
         for (name, expected) in [
-            ("hidden_size", 8192),
+            ("hidden_size", if glimmer { 6656 } else { 8192 }),
             ("intermediate_size", intermediate),
             ("num_hidden_layers", 5),
             ("num_attention_heads", query_heads),
             ("num_key_value_heads", kv_heads),
             ("head_dim", head_dim),
             ("vocab_size", 202048),
-            ("draft_vocab_size", 202048),
             ("max_position_embeddings", 1048576),
             ("sliding_window", 2048),
         ] {
@@ -294,14 +348,19 @@ impl SparkAssistantConfig {
         ] {
             exact(value, name, expected)?;
         }
-        if value.get("attention_dropout").and_then(Value::as_f64) != Some(0.0) {
+        if !glimmer || value.get("draft_vocab_size").is_some() {
+            exact(value, "draft_vocab_size", 202048.into())?;
+        }
+        if (!glimmer || value.get("attention_dropout").is_some())
+            && value.get("attention_dropout").and_then(Value::as_f64) != Some(0.0)
+        {
             return Err(fail("inference dropout must be zero"));
         }
         Ok(Self {
             identity,
             equation,
             proposal_layout,
-            hidden: 8192,
+            hidden: if glimmer { 6656 } else { 8192 },
             intermediate,
             layers: 5,
             query_heads,
@@ -313,7 +372,11 @@ impl SparkAssistantConfig {
             capture_layers,
             context: 1048576,
             window: 2048,
-            flash_next: false,
+            source: if glimmer {
+                DraftSource::Glimmer
+            } else {
+                DraftSource::Spark
+            },
             rope_theta: 500_000.0,
             rms_epsilon: 1e-5,
         })
@@ -332,13 +395,40 @@ impl SparkAssistantConfig {
                 .is_some_and(|tags| tags.iter().any(|tag| tag == "dflash2"))
     }
 
+    pub(crate) fn is_glimmer_dflash2_gguf(
+        metadata: &std::collections::HashMap<String, MetadataValue>,
+    ) -> bool {
+        metadata
+            .get("general.architecture")
+            .and_then(MetadataValue::as_str)
+            == Some("dflash")
+            && metadata.contains_key("dflash.conv_kernel_size")
+            && metadata
+                .get("dflash.target_layers")
+                .and_then(MetadataValue::to_u32_vec)
+                .as_deref()
+                == Some(&[2, 14, 26, 38, 50])
+    }
+
     /// Reads the published Flash Next DFlash2 policy and validates the shared vocabulary geometry.
     pub fn from_flash_next_gguf(
         metadata: &std::collections::HashMap<String, MetadataValue>,
         vocabulary: usize,
     ) -> Result<Self, SparkAssistantError> {
-        let invalid =
-            |field: &str| SparkAssistantError(format!("invalid Flash Next DFlash2 {field}"));
+        if !Self::is_flash_next_gguf(metadata) {
+            return Err(SparkAssistantError("expected Flash Next DFlash2".into()));
+        }
+        Self::from_dflash2_gguf(metadata, vocabulary)
+    }
+
+    /// Reads the DFlash2 equations and one-based taps from a GGUF draft.
+    /// Binding verifies the decoder dimensions and vocabulary against its target.
+    pub fn from_dflash2_gguf(
+        metadata: &std::collections::HashMap<String, MetadataValue>,
+        vocabulary: usize,
+    ) -> Result<Self, SparkAssistantError> {
+        let glimmer = Self::is_glimmer_dflash2_gguf(metadata);
+        let invalid = |field: &str| SparkAssistantError(format!("invalid DFlash2 {field}"));
         let integer = |key: &str| {
             metadata
                 .get(key)
@@ -348,7 +438,7 @@ impl SparkAssistantConfig {
                 .map(|x| x as usize)
                 .ok_or_else(|| invalid(key))
         };
-        if !Self::is_flash_next_gguf(metadata)
+        if glimmer == Self::is_flash_next_gguf(metadata)
             || metadata
                 .get("dflash.attention.causal")
                 .and_then(MetadataValue::as_bool)
@@ -393,11 +483,12 @@ impl SparkAssistantConfig {
             || !hidden.is_multiple_of(group_size)
             || integer("dflash.attention.value_length")? != head_dim
             || !head_dim.is_multiple_of(2)
-            || metadata
-                .get("dflash.rope.dimension_sections")
-                .and_then(MetadataValue::to_i64_vec)
-                .as_deref()
-                != Some(&[(head_dim / 2) as i64, 0, 0, 0])
+            || (!glimmer
+                && metadata
+                    .get("dflash.rope.dimension_sections")
+                    .and_then(MetadataValue::to_i64_vec)
+                    .as_deref()
+                    != Some(&[(head_dim / 2) as i64, 0, 0, 0]))
             || !matches!(metadata.get("dflash.attention.sliding_window_pattern"), Some(MetadataValue::Array(MetadataArray::Bool(windowed))) if windowed.len() == layers && windowed.iter().all(|&b| b))
             || !(2..=16).contains(&block_size)
             || window > context
@@ -408,6 +499,27 @@ impl SparkAssistantConfig {
             || taps.windows(2).any(|pair| pair[0] >= pair[1])
         {
             return Err(invalid("geometry"));
+        }
+        if glimmer
+            && (layers != 5
+                || (hidden == 6656
+                    && (integer("dflash.feed_forward_length")? != 19968
+                        || context != 1048576
+                        || vocabulary != 202048
+                        || mask_token != 201818
+                        || query_heads != 32
+                        || kv_heads != 8
+                        || head_dim != 128
+                        || window != 2048))
+                || block_size != 16
+                || group_size != 16
+                || rank != 256
+                || top_k != 16
+                || integer("dflash.conv_kernel_size")? != 2
+                || positive_float("dflash.rope.freq_base")? != 500000.0
+                || positive_float("dflash.attention.layer_norm_rms_epsilon")? != 1e-5)
+        {
+            return Err(invalid("Glimmer 1.5 geometry"));
         }
         Ok(Self {
             identity: SparkAssistantIdentity::DFlash2,
@@ -430,14 +542,29 @@ impl SparkAssistantConfig {
             capture_layers: taps,
             context,
             window,
-            flash_next: true,
+            source: if glimmer {
+                DraftSource::GlimmerGguf
+            } else {
+                DraftSource::FlashNextGguf
+            },
             rope_theta: positive_float("dflash.rope.freq_base")?,
             rms_epsilon: positive_float("dflash.attention.layer_norm_rms_epsilon")?,
         })
     }
 
     pub(crate) const fn flash_next(&self) -> bool {
-        self.flash_next
+        matches!(self.source, DraftSource::FlashNextGguf)
+    }
+
+    pub(crate) const fn glimmer(&self) -> bool {
+        matches!(self.source, DraftSource::Glimmer | DraftSource::GlimmerGguf)
+    }
+
+    pub(crate) const fn gguf(&self) -> bool {
+        matches!(
+            self.source,
+            DraftSource::GlimmerGguf | DraftSource::FlashNextGguf
+        )
     }
 
     pub(crate) fn flash_next_capture_request(
@@ -445,7 +572,7 @@ impl SparkAssistantConfig {
         target: &crate::qwen4_exp::config::Config,
     ) -> Result<crate::composite_execution::ExternalPredictionCaptureRequest, SparkAssistantError>
     {
-        if !self.flash_next
+        if !self.flash_next()
             || self.hidden != target.hidden_size as usize
             || self.context != target.max_positions as usize
             || self.vocabulary != target.vocabulary as usize
@@ -548,11 +675,16 @@ impl SparkAssistantConfig {
 
     /// Proves target geometry and capture availability before reading payloads.
     pub fn prove_compatibility(&self, target: &DecoderConfig) -> Result<(), SparkAssistantError> {
-        if self.flash_next
-            || target.identity != MuseIdentity::Spark
+        if self.flash_next()
+            || target.identity
+                != if self.glimmer() {
+                    MuseIdentity::Glimmer
+                } else {
+                    MuseIdentity::Spark
+                }
             || target.hidden_size as usize != self.hidden
             || target.vocab_size as usize != self.vocabulary
-            || target.num_hidden_layers != 62
+            || target.num_hidden_layers != if self.glimmer() { 52 } else { 62 }
             || target.max_position_embeddings as usize != self.context
             || self
                 .capture_layers
@@ -671,7 +803,7 @@ impl SparkAssistantConfig {
             target_readout_softcap: None,
             block_size: self.block_size,
             target_layer_ids: self.capture_layers.clone(),
-            context_projection: if self.flash_next {
+            context_projection: if self.gguf() {
                 super::DFlashContextProjectionLayout::Encoder
             } else {
                 super::DFlashContextProjectionLayout::Root

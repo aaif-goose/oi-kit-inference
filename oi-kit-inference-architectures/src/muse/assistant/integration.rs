@@ -26,7 +26,7 @@ pub enum MuseAssistantConfig {
     Glimmer(DFlashConfig),
     /// A Gemma 4 DFlash draft with mixed local and full attention.
     GemmaDFlash(DFlashConfig),
-    /// Spark's causal DSpark or convolved DFlash2 decoder.
+    /// Causal DSpark or convolved DFlash2 decoder with its trained target.
     Spark(SparkAssistantLoadConfig),
 }
 
@@ -46,6 +46,7 @@ impl MuseAssistantConfig {
         match self {
             Self::Glimmer(_) => "muse_glimmer",
             Self::GemmaDFlash(_) => "gemma4",
+            Self::Spark(c) if c.released().glimmer() => "muse_glimmer",
             Self::Spark(c) if c.released().flash_next() => "qwen4_exp",
             Self::Spark(_) => "muse_spark",
         }
@@ -55,6 +56,7 @@ impl MuseAssistantConfig {
         match self {
             Self::Glimmer(_) => "muse-glimmer-dflash",
             Self::GemmaDFlash(_) => "gemma4-dflash",
+            Self::Spark(c) if c.released().glimmer() => "muse-glimmer-dflash2",
             Self::Spark(c) if c.released().flash_next() => "flash-next-dflash2",
             Self::Spark(c) => match c.released().identity() {
                 SparkAssistantIdentity::DSpark => "muse-spark-dspark",
@@ -242,7 +244,7 @@ impl MuseAssistantParameterDefinition {
                     definition: MuseAssistantDefinition::dflash2_with_readout(
                         body,
                         selector,
-                        if config.released().flash_next() {
+                        if config.released().flash_next() || config.released().glimmer() {
                             None
                         } else {
                             MuseAssistantDefinition::SPARK_DFLASH2_READOUT

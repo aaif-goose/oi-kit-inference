@@ -772,6 +772,36 @@ cases:
     hardware_profile: a100_large
     timeout_minutes: 105
 
+  - id: muse_glimmer_15_dense_multimodal
+    family: muse_glimmer
+    branch: mixed_attention_atem_dflash2
+    status: enabled
+    schedule: weekly
+    model:
+      repo: meta-models/Muse-Glimmer-1.5-30B
+      revision: 4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa
+      model_type: muse_glimmer
+      gated: false
+      expected_weight_bytes: 59553432752
+      expected_weight_bytes_source: hub_api_root_model_safetensors_sum
+    companions:
+      - role: dflash_assistant
+        repo: meta-models/Muse-Glimmer-1.5-30B-assistant
+        revision: f8417c127ef82fd30337acd210ea2a89c9f9f65c
+        model_type: qwen3
+        gated: false
+        expected_weight_bytes: 5544328424
+        expected_weight_bytes_source: hub_api_root_model_safetensors_sum
+    coverage: [text, image, video, mixed_attention, atem, dflash, target_verification]
+    inputs: [text_correctness, text_performance, image_correctness, video_correctness]
+    reference:
+      implementation: transformers
+      trust_remote_code: false
+    correctness_profile: bf16_reference
+    benchmark_profile: multimodal_standard
+    hardware_profile: a100_large
+    timeout_minutes: 105
+
   - id: moshi_realtime
     family: moshi
     branch: temporal_depth_codec_tokens
