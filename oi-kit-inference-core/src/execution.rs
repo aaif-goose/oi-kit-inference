@@ -356,6 +356,21 @@ pub struct PagedStatePlan {
     pub host_bytes: u64,
 }
 impl PagedStatePlan {
+    /// Selects page geometry for the expected context and available cache
+    /// budget. Explicit sizes supplied to `new` always take precedence.
+    pub fn adaptive(
+        context_tokens: usize,
+        device_bytes: u64,
+        host_bytes: u64,
+    ) -> Result<Self, ExecutionPlanError> {
+        let size = if context_tokens >= 2048 && device_bytes >= 128 << 20 {
+            512
+        } else {
+            128
+        };
+        Self::new(size, device_bytes, host_bytes)
+    }
+
     /// Creates validated state limits without allocating storage.
     pub fn new(
         block_size_tokens: u32,
@@ -427,6 +442,13 @@ pub struct ExecutionPlan {
     pub(crate) prompt_cache_persistence: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) paged_state: Option<PagedStatePlan>,
+    #[serde(default, skip_serializing_if = "crate::KvCompression::is_dense")]
+    pub(crate) kv_compression: crate::KvCompression,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::KvCompressionSchedule::is_immediate"
+    )]
+    pub(crate) kv_schedule: crate::KvCompressionSchedule,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -454,6 +476,8 @@ impl ExecutionPlan {
             required_session_capabilities: SessionCapabilities::default(),
             prompt_cache_persistence: false,
             paged_state: None,
+            kv_compression: Default::default(),
+            kv_schedule: Default::default(),
         }
     }
 
@@ -684,6 +708,27 @@ impl ExecutionPlan {
         Ok(())
     }
 
+    /// Controls when full-attention pages are encoded.
+    pub fn with_kv_compression_schedule(mut self, schedule: crate::KvCompressionSchedule) -> Self {
+        self.kv_schedule = schedule;
+        self
+    }
+    /// Returns the requested live KV encoding schedule.
+    pub fn kv_compression_schedule(&self) -> crate::KvCompressionSchedule {
+        self.kv_schedule
+    }
+
+    /// Selects physical encoding of paged attention keys and values.
+    pub fn with_kv_compression(mut self, compression: crate::KvCompression) -> Self {
+        self.kv_compression = compression;
+        self
+    }
+
+    /// Physical encoding requested for paged KV state.
+    pub fn kv_compression(&self) -> crate::KvCompression {
+        self.kv_compression
+    }
+
     /// Validates exact prepared-session requirements independently.
     pub fn validate_session_capabilities(
         &self,
@@ -697,6 +742,11 @@ impl ExecutionPlan {
 
     /// Validates schema, topology, and portable resource invariants without a backend.
     pub fn validate_structure(&self) -> Result<(), ExecutionPlanError> {
+        if !self.kv_compression.is_dense()
+            && (self.paged_state.is_none() || self.prompt_cache_persistence)
+        {
+            return Err(ExecutionPlanError::IncompatibleKvCompression);
+        }
         if let Some(state) = &self.paged_state {
             state.validate()?;
         }
@@ -746,6 +796,9 @@ pub enum ExecutionPlanError {
     /// Invalid finite paged execution-state limits.
     #[error("paged state requires a positive block size fitting i32 and a positive device budget")]
     InvalidPagedState,
+    /// The prompt-cache wire format requires dense logical tensors.
+    #[error("KV compression requires paged state without prompt-cache persistence")]
+    IncompatibleKvCompression,
     /// Backend identifier is empty.
     #[error("execution-plan backend identifier must not be empty")]
     EmptyBackendId,

@@ -190,6 +190,26 @@ pub use observation::{
     MODALITY_MERGE_OUTPUT_OBSERVATION_PATH, MODEL_LOGITS_OBSERVATION_PATH,
     PROCESSOR_OUTPUT_OBSERVATION_PATH, VISION_PROJECTOR_OUTPUT_OBSERVATION_PATH,
 };
+pub use oi_kit_inference_nn::kv_encoding::{KvCompression, KvEncoding};
+
+/// Timing of live paged key/value compression.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum KvCompressionSchedule {
+    /// Encode on every append.
+    #[default]
+    Immediate,
+    /// Stage multi-token full-attention updates while the device budget allows.
+    /// The first single-token append or budget pressure converts the prefix.
+    AfterPrefill,
+}
+impl KvCompressionSchedule {
+    fn is_immediate(&self) -> bool {
+        *self == Self::Immediate
+    }
+}
 pub use realtime_channels::{
     RealtimeChannelCadence, RealtimeChannelDeclaration, RealtimeChannelError,
     RealtimeChannelFeedback, RealtimeChannelId, RealtimeChannelLayout, RealtimeChannelPayload,

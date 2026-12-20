@@ -23,6 +23,9 @@ oi-kit-inference-gguf.workspace = true
 oi-kit-inference-nn-macros.workspace = true
 thiserror.workspace = true
 half.workspace = true
+serde.workspace = true
+rand = { version = "0.10", default-features = false }
+rand_chacha = { version = "0.10", default-features = false }
 libm = "0.2"
 rayon = { version = "1", optional = true }
 rustfft = { version = "6", optional = true }
