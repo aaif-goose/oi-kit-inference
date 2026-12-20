@@ -3,7 +3,7 @@
 use oi_kit_inference_checkpoint::fp8::decode_e4m3;
 
 /// Rounds a finite E4M3 value to the nearest code, ties to even, with saturation.
-fn encode_e4m3_saturating(value: f32) -> u8 {
+pub(crate) fn encode_e4m3_saturating(value: f32) -> u8 {
     static POSITIVE: std::sync::OnceLock<[f32; 127]> = std::sync::OnceLock::new();
     let table = POSITIVE.get_or_init(|| std::array::from_fn(|i| decode_e4m3(i as u8)));
     let magnitude = value.abs();

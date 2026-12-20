@@ -14,9 +14,11 @@ use oi_kit_inference_checkpoint::LinearFormat;
 
 pub use oi_kit_inference_nn_macros::Parameterized;
 
+pub mod activation_grid;
 /// Ordered lookup and feedback summation over stacked codebooks.
 pub mod codebooks;
 pub mod kv_encoding;
+pub use activation_grid::ActivationGrid;
 
 mod indexed_attention;
 mod read_only_attention;
@@ -7018,6 +7020,22 @@ pub trait Tensor: Clone + Debug + Sized + 'static {
     fn divide(&self, rhs: &Self, context: &Self::Context) -> Result<Self, Error>;
     /// Elementwise square.
     fn square(&self, context: &Self::Context) -> Result<Self, Error>;
+    /// Compute one F32 absolute maximum per row, retaining a singleton final axis.
+    /// The portable implementation materializes values on the host.
+    fn row_abs_max(&self, context: &Self::Context) -> Result<Self, Error> {
+        activation_grid::peaks(self, context)
+    }
+
+    /// Round on the selected activation grid and restore the input shape and precision.
+    /// Backends may replace the portable host implementation with device operators.
+    fn round_activation(
+        &self,
+        grid: ActivationGrid<'_, Self>,
+        context: &Self::Context,
+    ) -> Result<Self, Error> {
+        activation_grid::round(self, grid, context)
+    }
+
     /// Elementwise absolute value, preserving the input floating type.
     fn abs(&self, context: &Self::Context) -> Result<Self, Error> {
         let _ = context;

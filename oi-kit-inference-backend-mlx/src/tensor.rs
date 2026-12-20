@@ -1,3 +1,4 @@
+mod activation_grid;
 #[cfg(all(feature = "metal", not(feature = "cuda")))]
 mod gated_spatial_conv;
 mod masked_projection;
@@ -464,6 +465,20 @@ impl Tensor for MlxTensor {
 
     fn square(&self, context: &Self::Context) -> Result<Self, Error> {
         tensor(Array::square(self.as_array(), context))
+    }
+
+    fn row_abs_max(&self, context: &Self::Context) -> Result<Self, Error> {
+        oi_kit_inference_nn::ActivationGrid::SymmetricInt8 { peaks: None }.group_width(self)?;
+        tensor(activation_grid::peaks(&self.0, context))
+    }
+
+    fn round_activation(
+        &self,
+        grid: oi_kit_inference_nn::ActivationGrid<'_, Self>,
+        context: &Self::Context,
+    ) -> Result<Self, Error> {
+        let width = grid.group_width(self)?;
+        tensor(activation_grid::round(&self.0, grid, width, context))
     }
 
     fn abs(&self, context: &Self::Context) -> Result<Self, Error> {

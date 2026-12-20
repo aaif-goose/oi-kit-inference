@@ -41,14 +41,26 @@ normalization, multiplier and tanh cap. Verification applies the target's
 ordinary readout and only verified output reaches the caller.
 
 Packed SafeTensors recipes decode selected matrix rows to BF16 on the host.
+Contiguous operands borrow their checkpoint leases directly. Disjoint groups
+in large matrices can decode concurrently into a single output buffer.
 Budget for the decoded matrices and conversion workspace. The INT4 target
 rounds projection inputs to a symmetric per-token INT8 grid. Global K and V
 use fractional Q4 groups of 32 before cache insertion. The cache stores the
 rounded values at the activation dtype. Tensor-parallel row projections share
 per-token maxima. The ModelOpt target uses the stored MLP input scales and
 E2M1 groups of 16 with E4M3 scales. It follows the package's unquantized KV
-default. These activation paths transfer values through the host, which adds
-synchronization and temporary storage. GGUF uses its own encoded values.
+default. MLX computes the scales and rounded activations on the selected
+stream. The portable fallback transfers values through the host. GGUF uses
+its own encoded values.
+
+Packed targets use eight-lane FP32 RMS reductions for token embeddings,
+decoder block norms and Q/K normalization. The attention scale applies to
+completed scores. The Apple CPU path for a single FP32 row and a dense
+BF16 matrix uses aligned BLAS operands for bias-free row-major projections.
+It widens complete rows in tiles of up to 262,144 elements or one row,
+whichever is larger. This keeps the dot product order independent of the
+checkpoint buffer address. The prompt cache distinguishes fractional Q4
+and ModelOpt policies even when both materialize dense BF16 weights.
 
 ## Reproducing numerical comparisons
 
