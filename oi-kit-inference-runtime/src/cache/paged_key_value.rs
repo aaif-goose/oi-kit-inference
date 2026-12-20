@@ -34,6 +34,7 @@ pub struct PagedKeyValueCache<M: PagedKeyValueStorage> {
     sliding_window: Option<i32>,
     key_only: bool,
     prefix_tokens: i32,
+    capacity: Option<[M::Prefix; 2]>,
     cursor: CacheStreamState<Storage<M>>,
     retained_history: Option<std::sync::Arc<super::live::CacheHistoryRetention>>,
 }
@@ -56,6 +57,7 @@ impl<M: PagedKeyValueStorage> PagedKeyValueCache<M> {
     ) -> Result<Self, CacheResidencyError> {
         Ok(Self {
             manager,
+            capacity: None,
             cursor: self.cursor.fork_cursor(copy)?,
             retained_history: None,
             ..self.clone()
@@ -141,6 +143,7 @@ impl<M: PagedKeyValueStorage> PagedKeyValueCache<M> {
             sliding_window,
             key_only,
             prefix_tokens,
+            capacity: None,
             cursor,
             retained_history: None,
         })
@@ -161,6 +164,7 @@ impl<M: PagedKeyValueStorage> PagedKeyValueCache<M> {
 
     pub(crate) fn has_same_geometry(&self, other: &Self) -> bool {
         self.global_layer == other.global_layer
+            && self.manager.options().kv_compression() == other.manager.options().kv_compression()
             && self.rank == other.rank
             && self.sliding_window == other.sliding_window
             && self.key_only == other.key_only
@@ -190,16 +194,22 @@ impl<M: PagedKeyValueStorage> PagedKeyValueCache<M> {
 
     /// Resets the local cursor after a model-wide catalog clear.
     pub fn reset_local_after_manager_clear(&mut self) {
+        self.capacity = None;
         self.cursor.reset();
     }
 
     /// Seals a partially filled tail so it is safe to persist.
     pub fn finalize(&mut self) -> Result<(), CacheResidencyError> {
-        self.seal_tail()
+        self.manager
+            .finish_prefill(&self.live_stream(), &mut self.cursor)?;
+        self.capacity = None;
+        self.seal_tail()?;
+        Ok(())
     }
 
     /// Truncates this layer to an absolute token length.
     pub fn truncate(&mut self, len: i64, stream: &Queue<M>) -> Result<(), CacheResidencyError> {
+        self.capacity = None;
         self.manager
             .truncate_stream(&self.live_stream(), &mut self.cursor, len, stream)
     }
@@ -210,6 +220,7 @@ impl<M: PagedKeyValueStorage> PagedKeyValueCache<M> {
         len: i32,
         queue: &Queue<M>,
     ) -> Result<super::live::PreparedTruncation<M>, CacheResidencyError> {
+        self.capacity = None;
         self.manager.prepare_truncation(
             &self.live_stream(),
             &mut self.cursor,
@@ -239,6 +250,7 @@ impl<M: PagedKeyValueStorage> PagedKeyValueCache<M> {
                 checkpoint.key_only,
             )));
         }
+        self.capacity = None;
         self.manager.restore_stream(
             &self.live_stream(),
             &mut self.cursor,
@@ -253,6 +265,7 @@ impl<M: PagedKeyValueStorage> PagedKeyValueCache<M> {
 
     /// Clears live state while preserving paging configuration.
     pub fn clear(&mut self) -> Result<(), CacheResidencyError> {
+        self.capacity = None;
         self.manager
             .clear_stream(&self.live_stream(), &mut self.cursor)?;
         self.retained_history = None;
@@ -344,6 +357,113 @@ impl<M: PagedKeyValueStorage> PagedKeyValueCache<M> {
         self.append_normalized(keys, values, false, stream)
     }
 
+    // Keep the published prefix immutable. Only a fresh suffix may be
+    // claimed, and a divergent checkpoint falls back to copying its view.
+    fn try_reserved_append(
+        &mut self,
+        inputs: [&Storage<M>; 2],
+        queue: &Queue<M>,
+    ) -> Result<bool, CacheResidencyError> {
+        let options = self.manager.options();
+        let size = options.block_size_tokens();
+        let len = self.tail_len();
+        if self.key_only
+            || self.sliding_window.is_some()
+            || self.cursor.deferred
+            || len == 0
+            || len >= size - 1
+            || size < 32
+            || M::shape(inputs[0])[2] != 1
+            || !M::reserves_paged_tail(queue)
+        {
+            return Ok(false);
+        }
+        let old = self.cursor.tail.as_ref().unwrap();
+        let policy = options.kv_compression();
+        let codecs = [policy.keys, policy.values];
+        for i in 0..2 {
+            let shape = M::shape(inputs[i]);
+            let current = M::shape(&old[i]);
+            if current[..2] != shape[..2] {
+                return Ok(false);
+            }
+            match self.cursor.operand_layout(i, codecs[i])? {
+                Some((width, dtype)) => {
+                    if shape[3] != width || super::live::dtype_name(M::dtype(inputs[i]))? != dtype {
+                        return Ok(false);
+                    }
+                }
+                None => {
+                    if current[3] != shape[3] || M::dtype(&old[i]) != M::dtype(inputs[i]) {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        let row = (M::bytes(&old[0]) + M::bytes(&old[1])) / len as u64;
+        let cap = (len.saturating_add(32)).min(size);
+        let capacity = if let Some(pair) = &self.capacity {
+            if !pair.iter().all(|p| M::can_append_prefix_without_copy(p, 1)) {
+                return Ok(false);
+            }
+            M::prefix_capacity(&pair[0])
+        } else {
+            cap
+        };
+        let Some(bytes) = row.checked_mul(capacity as u64) else {
+            return Ok(false);
+        };
+        if self.capacity.is_none()
+            && self
+                .manager
+                .pool()
+                .report()?
+                .current_device_bytes
+                .saturating_add(bytes)
+                > options.device_budget_bytes() / 2
+        {
+            return Ok(false);
+        }
+        self.manager.bind_transfer_device(queue)?;
+        let convert = |i: usize| self.manager.convert_rows(inputs[i], codecs[i], None, queue);
+        let updates = [convert(0)?, convert(1)?];
+        let created;
+        let pair = if let Some(pair) = &self.capacity {
+            pair
+        } else {
+            created = [
+                M::new_prefix(&old[0], capacity, queue)?,
+                M::new_prefix(&old[1], capacity, queue)?,
+            ];
+            &created
+        };
+        let next = M::append_prefixes(
+            [(&pair[0], &updates[0]), (&pair[1], &updates[1])],
+            capacity,
+            queue,
+        )?;
+        let views = [
+            M::prefix_view(&next[0], queue)?,
+            M::prefix_view(&next[1], queue)?,
+        ];
+        let end = self
+            .cursor
+            .offset
+            .checked_add(1)
+            .ok_or_else(|| invalid("KV frontier overflow"))?;
+        self.manager.set_tail_state(
+            self.global_layer,
+            CacheRepresentation::KeyValue,
+            bytes,
+            end,
+        )?;
+        self.cursor.tail = Some(views);
+        self.cursor.offset = end;
+        self.cursor.spare = next.iter().map(M::prefix_spare_bytes).sum();
+        self.capacity = Some(next);
+        Ok(true)
+    }
+
     fn append_normalized(
         &mut self,
         keys: Storage<M>,
@@ -352,6 +472,21 @@ impl<M: PagedKeyValueStorage> PagedKeyValueCache<M> {
         stream: &Queue<M>,
     ) -> Result<(), CacheResidencyError> {
         self.validate_update(&keys, &values)?;
+        if !self.key_only
+            && self.sliding_window.is_none()
+            && self.manager.stage_prefill(
+                &self.live_stream(),
+                &mut self.cursor,
+                [&keys, &values],
+                stream,
+            )?
+        {
+            return Ok(());
+        }
+        if self.try_reserved_append([&keys, &values], stream)? {
+            return Ok(());
+        }
+        self.capacity = None;
         let page = CacheBlockArrays::KeyValue { keys, values };
         self.manager.append_pages(
             &self.live_stream(),
@@ -740,7 +875,11 @@ impl<M: PagedKeyValueStorage> oi_kit_inference_nn::AttentionHistory<M::Value>
     }
     fn retained_bytes(&self) -> Option<u64> {
         self.0.arrays().try_fold(
-            self.0.manager.snapshot_estimate()?.retained_bytes,
+            self.0
+                .manager
+                .snapshot_estimate()?
+                .retained_bytes
+                .checked_add(self.0.cursor.spare)?,
             |total, tensor| total.checked_add(M::bytes(tensor)),
         )
     }

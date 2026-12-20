@@ -51,6 +51,7 @@ impl<M: LiveCacheBackend> CacheResidencyManager<M> {
         Ok(Self {
             session_id,
             inner: Arc::new(CacheResidencyManagerInner {
+                kv_tables: Default::default(),
                 options,
                 state: Arc::new(Mutex::new(CacheManagerState {
                     pool,
@@ -161,6 +162,7 @@ impl<M: LiveCacheBackend> CacheResidencyManager<M> {
                     id,
                     CacheBlockRecord {
                         physical,
+                        kv_layout: record.kv_layout,
                         publication: record.publication,
                         bytes: record.bytes,
                         shapes: record.shapes.clone(),
@@ -327,13 +329,31 @@ impl<M: LiveCacheBackend> CacheResidencyManager<M> {
             end,
             rank,
         };
+        self.publish_page(id, arrays, protected_prefix, None)
+    }
+
+    pub(super) fn publish_page(
+        &self,
+        id: CacheBlockId,
+        arrays: Page<M>,
+        protected_prefix: bool,
+        kv_layout: Option<([i32; 2], &'static str)>,
+    ) -> Result<CacheBlockId, CacheResidencyError> {
+        if id.representation == CacheRepresentation::KeyValue
+            && !self.options().kv_compression().is_dense()
+            && kv_layout.is_none()
+        {
+            return Err(CacheResidencyError::ArrayMismatch(
+                "encoded pages require logical KV geometry from stream append".into(),
+            ));
+        }
         if id.start < 0 || id.end <= id.start {
             return Err(CacheResidencyError::InvalidTokenRange {
                 start: id.start,
                 end: id.end,
             });
         }
-        validate_block_arrays::<M>(&arrays, id.end - id.start)?;
+        validate_block_arrays::<M>(&arrays, id.end - id.start, self.options().kv_compression())?;
         M::settle_tensors(&arrays.arrays())?;
         let mut state = self.lock()?;
         if state.blocks.contains_key(&id) {
@@ -342,6 +362,7 @@ impl<M: LiveCacheBackend> CacheResidencyManager<M> {
         let bytes = page_bytes::<M>(&arrays);
         state.check_device_growth(bytes)?;
         let record = CacheBlockRecord {
+            kv_layout,
             publication: next_page_publication(),
             shapes: page_shapes::<M>(&arrays),
             dtypes: page_dtypes::<M>(&arrays)?,
@@ -638,6 +659,7 @@ impl<M: LiveCacheBackend> CacheResidencyManager<M> {
 pub(super) fn validate_block_arrays<M: LiveCacheBackend>(
     arrays: &Page<M>,
     token_count: i64,
+    compression: oi_kit_inference_core::KvCompression,
 ) -> Result<(), CacheResidencyError> {
     let [first, second] = arrays.arrays();
     let first_dtype = M::dtype(first);
@@ -656,7 +678,20 @@ pub(super) fn validate_block_arrays<M: LiveCacheBackend>(
             "append stream block has invalid record geometry".into(),
         ));
     }
-    if first_dtype != second_dtype {
+    // Independently encoded KV operands may pair a U8 payload with a native tensor.
+    if matches!(arrays, CacheBlockArrays::KeyValue { .. }) && !compression.is_dense() {
+        for (encoding, dtype) in [
+            (compression.keys, first_dtype),
+            (compression.values, second_dtype),
+        ] {
+            if (encoding != oi_kit_inference_core::KvEncoding::Dense) != (dtype == StoredDtype::U8)
+            {
+                return Err(CacheResidencyError::ArrayMismatch(
+                    "physical KV dtype differs from encoding".into(),
+                ));
+            }
+        }
+    } else if first_dtype != second_dtype {
         return Err(CacheResidencyError::ArrayMismatch(
             "both arrays in a cache block must share a dtype".into(),
         ));

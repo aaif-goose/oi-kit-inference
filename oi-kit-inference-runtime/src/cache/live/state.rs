@@ -54,6 +54,8 @@ pub(super) type LiveCacheBlockStorage<M> = CacheBlockStorage<
 
 #[derive(Debug, Clone)]
 pub(super) struct CacheBlockRecord<M: LiveCacheBackend> {
+    /// Logical geometry cannot be recovered from a rounded packed stride.
+    pub(super) kv_layout: Option<([i32; 2], &'static str)>,
     pub(super) publication: u64,
     pub(super) physical: LiveCacheBlockStorage<M>,
     pub(super) bytes: u64,
@@ -343,6 +345,7 @@ impl<M: LiveCacheBackend> CacheManagerState<M> {
 
 #[derive(Debug)]
 pub(super) struct CacheResidencyManagerInner<M: LiveCacheBackend> {
+    pub(super) kv_tables: Mutex<encoding::DeviceTables<M::Tensor>>,
     pub(super) options: PagedCacheOptions,
     pub(super) state: Arc<Mutex<CacheManagerState<M>>>,
     pub(super) host_demotion_worker: Arc<HostDemotionWorker<M>>,

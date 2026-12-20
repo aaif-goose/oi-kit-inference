@@ -60,6 +60,12 @@ pub struct CacheAttentionRead {
 /// Runtime-owned tail and logical positions in one append stream.
 #[derive(Debug, Clone)]
 pub struct CacheStreamState<T> {
+    /// Allocated suffix beyond the immutable tail view.
+    pub(crate) spare: u64,
+    // Dense full-attention prefix. It has no published pages until conversion.
+    pub(crate) deferred: bool,
+    // Packed widths may coincide after rounding. Keep logical identity across page boundaries.
+    kv_layout: Option<([i32; 2], &'static str)>,
     // Latest publication visible at this cursor's frontier.
     publication: u64,
     window: Option<i64>,
@@ -72,6 +78,19 @@ pub struct CacheStreamState<T> {
 }
 
 impl<T> CacheStreamState<T> {
+    pub(crate) fn operand_layout(
+        &self,
+        index: usize,
+        encoding: oi_kit_inference_core::KvEncoding,
+    ) -> Result<Option<(i32, &'static str)>, CacheResidencyError> {
+        if encoding == oi_kit_inference_core::KvEncoding::Dense {
+            return Ok(None);
+        }
+        let (widths, dtype) = self.kv_layout.ok_or_else(|| {
+            CacheResidencyError::ArrayMismatch("encoded stream has no logical geometry".into())
+        })?;
+        Ok(Some((widths[index], dtype)))
+    }
     /// Copies the private tail while retaining the stream's visibility frontier.
     pub(crate) fn fork_cursor(
         &self,
@@ -95,7 +114,10 @@ impl<T> CacheStreamState<T> {
     pub fn at_offset(offset: i64) -> Self {
         Self {
             publication: PAGE_PUBLICATION.load(Ordering::Relaxed),
+            spare: 0,
             window: None,
+            kv_layout: None,
+            deferred: false,
             tail: None,
             tail_start: offset,
             offset,
@@ -110,11 +132,192 @@ pub(crate) struct AdmittedCacheRange<T> {
 }
 
 impl<M: LiveCacheAppendBackend> CacheResidencyManager<M> {
+    /// Only private, full-attention prefixes can stay dense. Charge the old
+    /// and new allocations during concatenation and leave room for conversion.
+    pub(crate) fn stage_prefill(
+        &self,
+        stream: &LiveCacheStream,
+        state: &mut CacheStreamState<M::Tensor>,
+        inputs: [&M::Tensor; 2],
+        queue: &Queue<M>,
+    ) -> Result<bool, CacheResidencyError> {
+        use oi_kit_inference_core::KvCompressionSchedule;
+        let length = M::shape(inputs[0])[2];
+        if self.options().kv_compression_schedule() != KvCompressionSchedule::AfterPrefill
+            || self.options().kv_compression().is_dense()
+            || length <= 1
+            || (state.offset != 0 && !state.deferred)
+        {
+            return Ok(false);
+        }
+        let Some(end) = state.offset.checked_add(i64::from(length)) else {
+            return Ok(false);
+        };
+        if end > i64::from(i32::MAX)
+            || !matches!(
+                M::dtype(inputs[0]),
+                StoredDtype::F32 | StoredDtype::F16 | StoredDtype::BF16
+            )
+        {
+            return Ok(false);
+        }
+        for (tensor, codec) in inputs.into_iter().zip(self.encodings(stream)) {
+            codec
+                .packed_bytes(M::shape(tensor)[3] as usize)
+                .map_err(|e| CacheResidencyError::ArrayMismatch(e.to_string()))?;
+        }
+        let old: u64 = state.tail.iter().flatten().map(M::bytes).sum();
+        let delta = M::bytes(inputs[0]).saturating_add(M::bytes(inputs[1]));
+        let budget = self.options().device_budget_bytes();
+        if self
+            .pool()
+            .report()?
+            .current_device_bytes
+            .saturating_add(delta)
+            > budget / 2
+        {
+            return Ok(false);
+        }
+        let Ok(reservation) = self.pool().reserve(crate::cache::CachePoolUsage {
+            device_bytes: old.saturating_add(delta),
+            ..Default::default()
+        }) else {
+            return Ok(false);
+        };
+        self.bind_transfer_device(queue)?;
+        let extend = |i: usize| -> Result<M::Tensor, CacheResidencyError> {
+            let next = inputs[i];
+            let combined = if let Some(prev) = &state.tail {
+                let shape = M::shape(&prev[i]);
+                if shape[..2] != M::shape(next)[..2]
+                    || shape[3] != M::shape(next)[3]
+                    || M::dtype(&prev[i]) != M::dtype(next)
+                {
+                    return Err(CacheResidencyError::ArrayMismatch(
+                        "staged KV layout changed".into(),
+                    ));
+                }
+                M::concatenate_tokens(&[&prev[i], next], 2, queue)?
+            } else {
+                next.clone()
+            };
+            Ok(M::retain_tail(combined, queue)?)
+        };
+        let pair = [extend(0)?, extend(1)?];
+        M::settle_tensors(&pair.each_ref())?;
+        drop(reservation);
+        self.set_tail_state(
+            stream.global_layer,
+            stream.representation,
+            pair.iter().map(M::bytes).sum(),
+            end,
+        )?;
+        state.tail = Some(pair);
+        state.deferred = true;
+        state.offset = end;
+        Ok(true)
+    }
+
+    pub(crate) fn finish_prefill(
+        &self,
+        stream: &LiveCacheStream,
+        state: &mut CacheStreamState<M::Tensor>,
+    ) -> Result<(), CacheResidencyError> {
+        if state.deferred {
+            let device = self.lock()?.transfer_device();
+            let queue = M::transfer_queue(device, CacheTransferLane::Persistence)?;
+            self.flush_prefix(stream, state, &queue)?;
+        } else if state.spare > 0 {
+            let queue = M::transfer_queue(
+                self.lock()?.transfer_device(),
+                CacheTransferLane::Persistence,
+            )?;
+            if let Some([k, v]) = &state.tail {
+                let tail = [M::compact_tokens(k, &queue)?, M::compact_tokens(v, &queue)?];
+                self.set_tail_state(
+                    stream.global_layer,
+                    stream.representation,
+                    tail.iter().map(M::bytes).sum(),
+                    state.offset,
+                )?;
+                state.tail = Some(tail);
+                state.spare = 0;
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_prefix(
+        &self,
+        stream: &LiveCacheStream,
+        state: &mut CacheStreamState<M::Tensor>,
+        queue: &Queue<M>,
+    ) -> Result<crate::cache::CachePoolReservation, CacheResidencyError> {
+        let Some([keys, values]) = &state.tail else {
+            return Err(CacheResidencyError::Runtime("missing staged prefix".into()));
+        };
+        let bytes = M::bytes(keys) + M::bytes(values);
+        let mut packed = CacheStreamState::at_offset(0);
+        let page = CacheBlockArrays::KeyValue {
+            keys: keys.clone(),
+            values: values.clone(),
+        };
+        // The source stays live while append_pages replaces the mutable tail.
+        let guard = self.pool().reserve(crate::cache::CachePoolUsage {
+            device_bytes: bytes,
+            ..Default::default()
+        })?;
+        if let Err(operation) = self.append_immediate(stream, &mut packed, page, None, queue) {
+            drop(guard);
+            return match self.set_tail_state(
+                stream.global_layer,
+                stream.representation,
+                bytes,
+                state.offset,
+            ) {
+                Ok(()) => Err(operation),
+                Err(rollback) => Err(CacheResidencyError::Rollback {
+                    operation: Box::new(operation),
+                    rollback: Box::new(rollback),
+                }),
+            };
+        }
+        *state = packed;
+        Ok(guard)
+    }
+
     /// Appends native values, sealing full pages and restoring the original
     /// accounting when the append fails. Publishes the cursor
     /// after all page operations succeed. The caller owns exclusive mutation
     /// of this stream while the operation is in progress.
     pub fn append_pages(
+        &self,
+        stream: &LiveCacheStream,
+        previous: &mut CacheStreamState<M::Tensor>,
+        input: Page<M>,
+        sliding_window: Option<i64>,
+        queue: &Queue<M>,
+    ) -> Result<(), CacheResidencyError> {
+        if previous.deferred {
+            let saved = previous.clone();
+            let source = self.flush_prefix(stream, previous, queue)?;
+            let result = self.append_immediate(stream, previous, input, sliding_window, queue);
+            drop(source);
+            if let Err(operation) = result {
+                return match self.restore_stream(stream, previous, &saved, queue) {
+                    Ok(()) => Err(operation),
+                    Err(rollback) => Err(CacheResidencyError::Rollback {
+                        operation: Box::new(operation),
+                        rollback: Box::new(rollback),
+                    }),
+                };
+            }
+            return Ok(());
+        }
+        self.append_immediate(stream, previous, input, sliding_window, queue)
+    }
+
+    fn append_immediate(
         &self,
         stream: &LiveCacheStream,
         previous: &mut CacheStreamState<M::Tensor>,
@@ -144,19 +347,42 @@ impl<M: LiveCacheAppendBackend> CacheResidencyManager<M> {
                 "cache append must contain at least one position".into(),
             ));
         }
-        validate_block_arrays::<M>(&input, i64::from(length))?;
+        validate_block_arrays::<M>(&input, i64::from(length), Default::default())?;
+        let encodings = self.encodings(stream);
+        let kv_layout = if encodings != [oi_kit_inference_core::KvEncoding::Dense; 2] {
+            let layout = (
+                inputs.map(|t| M::shape(t)[axis + 1]),
+                dtype_name(M::dtype(inputs[0]))?,
+            );
+            if previous.kv_layout.is_some_and(|prior| prior != layout) {
+                return Err(CacheResidencyError::ArrayMismatch(
+                    "compressed KV vector layout changed".into(),
+                ));
+            }
+            Some(layout)
+        } else {
+            None
+        };
         let block_size = self.options().block_size_tokens();
         if let Some(tail) = &previous.tail {
-            for (retained, incoming) in tail.iter().zip(inputs) {
+            for ((retained, incoming), encoding) in tail.iter().zip(inputs).zip(encodings) {
                 let retained_shape = M::shape(retained);
-                let incoming_shape = M::shape(incoming);
+                let mut incoming_shape = M::shape(incoming).to_vec();
+                let mut dtype = M::dtype(incoming);
+                if let Some(bytes) = encoding
+                    .packed_bytes(incoming_shape[axis + 1] as usize)
+                    .map_err(|e| CacheResidencyError::ArrayMismatch(e.to_string()))?
+                {
+                    incoming_shape[axis + 1] = bytes as i32;
+                    dtype = StoredDtype::U8;
+                }
                 if retained_shape.len() != incoming_shape.len()
-                    || retained_shape.iter().zip(incoming_shape).enumerate().any(
+                    || retained_shape.iter().zip(&incoming_shape).enumerate().any(
                         |(dimension, (retained, incoming))| {
                             dimension != axis && retained != incoming
                         },
                     )
-                    || M::dtype(retained) != M::dtype(incoming)
+                    || M::dtype(retained) != dtype
                     || !(1..block_size).contains(&retained_shape[axis])
                     || previous
                         .tail_start
@@ -188,8 +414,13 @@ impl<M: LiveCacheAppendBackend> CacheResidencyManager<M> {
                 }
                 let take = (block_size - tail_len).min(length - input_start);
                 let input_end = input_start + take;
-                let append = |index: usize| -> Result<M::Tensor, BackendFailure> {
+                let append = |index: usize| -> Result<M::Tensor, CacheResidencyError> {
                     let next = M::slice_tokens(inputs[index], axis, input_start..input_end, queue)?;
+                    let next = if encodings[index] == oi_kit_inference_core::KvEncoding::Dense {
+                        next
+                    } else {
+                        self.convert_rows(&next, encodings[index], None, queue)?
+                    };
                     let part = match &tail {
                         Some(values) => {
                             M::concatenate_tokens(&[&values[index], &next], axis, queue)?
@@ -200,12 +431,17 @@ impl<M: LiveCacheAppendBackend> CacheResidencyManager<M> {
                     // its sibling pages spill. Keep only the admitted page extent.
                     let compact = match stream.representation {
                         CacheRepresentation::AppendStream { .. } => index == 0,
-                        _ => tail.is_none() && take < length && M::bytes(&part) != 0,
+                        _ => {
+                            encodings[index] == oi_kit_inference_core::KvEncoding::Dense
+                                && tail.is_none()
+                                && take < length
+                                && M::bytes(&part) != 0
+                        }
                     };
                     if tail_len + take < block_size {
-                        M::retain_tail(part, queue)
+                        Ok(M::retain_tail(part, queue)?)
                     } else if compact {
-                        M::compact_tokens(&part, queue)
+                        Ok(M::compact_tokens(&part, queue)?)
                     } else {
                         Ok(part)
                     }
@@ -222,7 +458,9 @@ impl<M: LiveCacheAppendBackend> CacheResidencyManager<M> {
                 tail = if tail_len + take == block_size {
                     let block =
                         CacheBlockArrays::from_parts(stream.representation, [first, second]);
-                    sealed.push(self.seal_pending_page(stream, tail_start, tail_end, block)?);
+                    sealed.push(
+                        self.seal_pending_page(stream, tail_start, tail_end, block, kv_layout)?,
+                    );
                     tail_start = tail_end;
                     tail_len = 0;
                     None
@@ -236,6 +474,9 @@ impl<M: LiveCacheAppendBackend> CacheResidencyManager<M> {
                 self.discard_stream_history(stream, end, window)?;
             }
             Ok(CacheStreamState {
+                spare: 0,
+                kv_layout,
+                deferred: false,
                 tail,
                 tail_start,
                 offset: end,
@@ -255,7 +496,8 @@ impl<M: LiveCacheAppendBackend> CacheResidencyManager<M> {
                     }
                 }
             }
-            let prior_bytes = previous.tail.iter().flatten().map(M::bytes).sum();
+            let prior_bytes =
+                previous.tail.iter().flatten().map(M::bytes).sum::<u64>() + previous.spare;
             if let Err(error) = self.set_tail_state(
                 stream.global_layer,
                 stream.representation,
@@ -321,6 +563,22 @@ impl<M: LiveCacheAppendBackend> CacheResidencyManager<M> {
                 CacheResidencyError::Runtime("attention realization extent overflow".into())
             })
         };
+        if !state.deferred
+            && self
+                .encodings(stream)
+                .iter()
+                .any(|e| *e != oi_kit_inference_core::KvEncoding::Dense)
+        {
+            let total = bytes((range.end - range.start) as u64)?;
+            return Ok((
+                total,
+                if read.pages.len() + usize::from(read.tail.is_some()) > 1 {
+                    total
+                } else {
+                    0
+                },
+            ));
+        }
         let sealed = bytes(read.pages.iter().map(|(_, r)| r.len() as u64).sum())?;
         Ok(if read.pages.len() + usize::from(read.tail.is_some()) > 1 {
             (bytes((range.end - range.start) as u64)?, sealed)
@@ -418,9 +676,25 @@ impl<M: LiveCacheAppendBackend> CacheResidencyManager<M> {
         let mut slice_pair = |tensors: [&M::Tensor; 2], range: Range<i32>, compact: bool| {
             let selected_axis = sequence_axis(stream.representation, M::shape(tensors[0]))?;
             axis = Some(selected_axis);
-            for (parts, tensor) in parts.iter_mut().zip(tensors) {
+            for (index, ((parts, tensor), encoding)) in parts
+                .iter_mut()
+                .zip(tensors)
+                .zip(if state.deferred {
+                    Default::default()
+                } else {
+                    self.encodings(stream)
+                })
+                .enumerate()
+            {
                 let slice = M::slice_tokens(tensor, selected_axis, range.clone(), queue)?;
-                parts.push(if compact {
+                parts.push(if encoding != oi_kit_inference_core::KvEncoding::Dense {
+                    self.convert_rows(
+                        &slice,
+                        encoding,
+                        state.operand_layout(index, encoding)?,
+                        queue,
+                    )?
+                } else if compact {
                     M::compact_tokens(&slice, queue)?
                 } else {
                     slice
@@ -483,7 +757,7 @@ impl<M: LiveCacheAppendBackend> CacheResidencyManager<M> {
         self.set_tail_state(
             stream.global_layer,
             stream.representation,
-            saved.tail.iter().flatten().map(M::bytes).sum(),
+            saved.tail.iter().flatten().map(M::bytes).sum::<u64>() + saved.spare,
             saved.offset,
         )?;
         *state = saved.clone();
@@ -578,10 +852,14 @@ impl<M: LiveCacheAppendBackend> CacheResidencyManager<M> {
                     ])
                 }
             };
-            let bytes = tail.iter().flatten().map(M::bytes).sum();
+            if end != previous.offset {
+                previous.spare = 0;
+            }
+            let bytes = tail.iter().flatten().map(M::bytes).sum::<u64>() + previous.spare;
             if let Some(pair) = &tail {
                 M::settle_tensors(&[&pair[0], &pair[1]])?;
             }
+            previous.deferred &= tail.is_some();
             previous.tail = tail;
             previous.offset = end;
             return Ok(PreparedTruncation::tail(
@@ -629,6 +907,7 @@ impl<M: LiveCacheAppendBackend> CacheResidencyManager<M> {
         let change = PreparedTruncation::suffix(stream, end, replacement)?;
         *previous = CacheStreamState {
             window: previous.window,
+            kv_layout: previous.kv_layout,
             ..CacheStreamState::at_offset(end)
         };
         Ok(change)
@@ -655,11 +934,29 @@ impl<M: LiveCacheBackend> CacheResidencyManager<M> {
                 "paged full attention requires explicit blockwise full-attention enablement".into(),
             ));
         }
-        self.layer_end(stream.global_layer, stream.representation)
-            .map(|offset| CacheStreamState {
-                window,
-                ..CacheStreamState::at_offset(offset)
-            })
+        let catalog = self.lock()?;
+        let mut state = CacheStreamState::at_offset(0);
+        state.window = window;
+        for (id, record) in catalog
+            .blocks
+            .stream_before(
+                self.session_id,
+                stream.global_layer,
+                stream.representation,
+                i64::MAX,
+            )
+            .filter(|(id, _)| id.rank == stream.rank)
+        {
+            if state.offset > 0 && state.kv_layout != record.kv_layout {
+                return Err(CacheResidencyError::ArrayMismatch(
+                    "inconsistent sealed KV geometry".into(),
+                ));
+            }
+            state.kv_layout = record.kv_layout;
+            state.offset = state.offset.max(id.end);
+        }
+        state.tail_start = state.offset;
+        Ok(state)
     }
 
     /// Clears the source pages and resets the cursor only after publication.
@@ -860,9 +1157,11 @@ impl<M: LiveCacheBackend> CacheResidencyManager<M> {
         state: &mut CacheStreamState<M::Tensor>,
     ) -> Result<(), CacheResidencyError> {
         if let Some(tail) = &state.tail {
-            state.tail_start = self.seal_stream_tail(stream, state.tail_start, tail.clone())?;
+            state.tail_start =
+                self.seal_stream_tail(stream, state.tail_start, tail.clone(), state.kv_layout)?;
             state.publication = PAGE_PUBLICATION.load(Ordering::Relaxed);
             state.tail = None;
+            state.spare = 0;
         }
         Ok(())
     }
@@ -873,6 +1172,7 @@ impl<M: LiveCacheBackend> CacheResidencyManager<M> {
         stream: &LiveCacheStream,
         start: i64,
         values: [M::Tensor; 2],
+        kv_layout: Option<([i32; 2], &'static str)>,
     ) -> Result<i64, CacheResidencyError> {
         let shape = M::shape(&values[0]);
         let axis = sequence_axis(stream.representation, shape)?;
@@ -880,7 +1180,7 @@ impl<M: LiveCacheBackend> CacheResidencyManager<M> {
             .checked_add(i64::from(shape[axis]))
             .ok_or_else(|| CacheResidencyError::Runtime("cache tail frontier overflowed".into()))?;
         let page = CacheBlockArrays::from_parts(stream.representation, values);
-        self.seal_pending_page(stream, start, end, page)?;
+        self.seal_pending_page(stream, start, end, page, kv_layout)?;
         Ok(end)
     }
 
@@ -890,16 +1190,22 @@ impl<M: LiveCacheBackend> CacheResidencyManager<M> {
         start: i64,
         end: i64,
         page: Page<M>,
+        kv_layout: Option<([i32; 2], &'static str)>,
     ) -> Result<CacheBlockId, CacheResidencyError> {
         let bytes = page_bytes::<M>(&page);
         self.set_tail_state(stream.global_layer, stream.representation, 0, end)?;
-        let result = self.seal_block(
-            stream.global_layer,
-            start,
-            end,
-            stream.rank,
+        let result = self.publish_page(
+            CacheBlockId {
+                session_id: self.session_id,
+                global_layer: stream.global_layer,
+                representation: stream.representation,
+                start,
+                end,
+                rank: stream.rank,
+            },
             page,
             end <= stream.protected_prefix,
+            kv_layout,
         );
         result.map_err(|operation| {
             match self.set_tail_state(stream.global_layer, stream.representation, bytes, end) {
@@ -960,6 +1266,7 @@ where
             };
             let [keys, values] = [keys.clone(), values.clone()];
             let copied = M::gather_token_rows([&keys, &values], batch, rows, queue, lease)?;
+            let (copied, _) = self.decoded_pair(stream, state, copied.each_ref(), queue)?;
             for (parts, tensor) in parts.iter_mut().zip(copied) {
                 selected_bytes = selected_bytes.saturating_add(M::bytes(&tensor));
                 parts.push(tensor);
@@ -970,6 +1277,7 @@ where
                 CacheResidencyError::Runtime("planned indexed cache tail is missing".into())
             })?;
             let copied = M::gather_token_rows([keys, values], batch, &read.tail, queue, ())?;
+            let (copied, _) = self.decoded_pair(stream, state, copied.each_ref(), queue)?;
             let bytes = copied.iter().map(M::bytes).sum::<u64>();
             selected_bytes = selected_bytes.saturating_add(bytes);
             self.record_selected_attention(stream.global_layer, 1, bytes, 0)?;
@@ -1020,7 +1328,7 @@ where
     }
 }
 
-impl<M: LiveCacheBackend<Event: 'static>> CacheResidencyManager<M> {
+impl<M: LiveCacheAppendBackend<Event: 'static>> CacheResidencyManager<M> {
     /// Drives one admitted attention scan and accounts for the exact blocks used.
     pub fn run_attention_scan(
         &self,
@@ -1049,35 +1357,142 @@ impl<M: LiveCacheBackend<Event: 'static>> CacheResidencyManager<M> {
                 oi_kit_inference_nn::AttentionScanScratch::record_submission(bytes);
             }
         };
-        for pass in 0..accumulator.scan().passes() {
+        let packed_strides = if let Some((widths, name)) = state.kv_layout {
+            let dtype = stored_dtype(name)?;
+            if self
+                .attention_tables(stream, widths, dtype.clone())?
+                .is_some_and(|binding| {
+                    (transient.is_none() || !binding.rotated.contains(&true))
+                        && accumulator.bind_packed_kv(binding)
+                })
+            {
+                let mut expected = widths.map(|w| (dtype.clone(), w));
+                for (i, encoding) in self.encodings(stream).into_iter().enumerate() {
+                    if let Some(bytes) = encoding
+                        .packed_bytes(widths[i] as usize)
+                        .map_err(|e| CacheResidencyError::ArrayMismatch(e.to_string()))?
+                    {
+                        expected[i] = (StoredDtype::U8, bytes as i32);
+                    }
+                }
+                Some(expected)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        // Never pin extra pages during promotion, fallback reconstruction
+        // or multi-row prefill. Bound both graph depth and score workspace.
+        let batch_size = if read.query_len == 1
+            && transient.is_none()
+            && (state.kv_layout.is_none() || packed_strides.is_some())
+            && self.options().host_budget_bytes() == 0
+            && matches!(
+                self.options().live_disk_policy(),
+                LiveCacheDiskPolicy::Disabled
+            )
+            && accumulator.supports_page_batch()
+        {
+            // Larger resident budgets allow longer groups without changing
+            // the caller's page geometry or the order of the recurrence.
+            let tokens = if self.options().device_budget_bytes() >= 1 << 30 {
+                16384
+            } else {
+                4096
+            };
+            (tokens / self.options().block_size_tokens()).clamp(1, 8) as usize
+        } else {
+            1
+        };
+        let passes = accumulator.scan().passes();
+        let operands = |pair: [&M::Tensor; 2]| {
+            if let Some(strides) = &packed_strides {
+                for (tensor, (dtype, stride)) in pair.into_iter().zip(strides) {
+                    if &M::dtype(tensor) != dtype || M::shape(tensor).last() != Some(stride) {
+                        return Err(CacheResidencyError::ArrayMismatch(
+                            "invalid packed attention operand".into(),
+                        ));
+                    }
+                }
+                Ok((pair.map(Clone::clone), 0))
+            } else {
+                self.decoded_pair(stream, state, pair, queue)
+            }
+        };
+        for pass in 0..passes {
             if pass > 0 {
                 accumulator.begin_pass(pass, queue)?;
             }
             let mut pages = self.prefetch_blocks(&read.pages, queue)?;
+            let mut batch = Vec::new();
             while let Some(lease) = pages.next_block()? {
                 let id = lease.id();
                 let positions = id.start..id.end;
-                let [first, second] = lease.arrays().arrays().map(Clone::clone);
+                let ([first, second], decoded) = operands(lease.arrays().arrays())?;
                 scanned_blocks += 1;
                 scanned_bytes += lease.bytes();
-                record(accumulator.accumulate(
-                    CacheAttentionInput::SealedPage,
-                    positions,
-                    [&first, &second],
-                    queue,
-                    lease,
-                )?);
+                if batch_size > 1 {
+                    batch.push(
+                        oi_kit_inference_core::cache::mechanisms::CacheAttentionPage {
+                            positions,
+                            tensors: [first, second],
+                            lease,
+                        },
+                    );
+                    if batch.len() == batch_size {
+                        record(accumulator.accumulate_pages(std::mem::take(&mut batch), queue)?);
+                    }
+                    continue;
+                }
+                record(
+                    accumulator
+                        .accumulate(
+                            CacheAttentionInput::SealedPage,
+                            positions,
+                            [&first, &second],
+                            queue,
+                            lease,
+                        )?
+                        .saturating_add(decoded),
+                );
             }
-            if let Some([first, second]) = &state.tail {
+            if !batch.is_empty() {
+                record(accumulator.accumulate_pages(batch, queue)?);
+            }
+            if let Some([first, second]) = state.tail.as_ref().filter(|_| state.deferred) {
+                let size = self.options().block_size_tokens();
+                let mut start = 0i32;
+                while start < state.offset as i32 {
+                    let end = start.saturating_add(size).min(state.offset as i32);
+                    let k = M::slice_tokens(first, 2, start..end, queue)?;
+                    let v = M::slice_tokens(second, 2, start..end, queue)?;
+                    scanned_blocks += 1;
+                    scanned_bytes += M::bytes(&k) + M::bytes(&v);
+                    record(accumulator.accumulate(
+                        CacheAttentionInput::SealedPage,
+                        i64::from(start)..i64::from(end),
+                        [&k, &v],
+                        queue,
+                        (),
+                    )?);
+                    start = end;
+                }
+            } else if let Some([first, second]) = &state.tail {
                 scanned_blocks += 1;
                 scanned_bytes += M::bytes(first) + M::bytes(second);
-                record(accumulator.accumulate(
-                    CacheAttentionInput::RetainedTail,
-                    state.tail_start..state.offset,
-                    [first, second],
-                    queue,
-                    (),
-                )?);
+                let (dense, decoded) = operands([first, second])?;
+                record(
+                    accumulator
+                        .accumulate(
+                            CacheAttentionInput::RetainedTail,
+                            state.tail_start..state.offset,
+                            dense.each_ref(),
+                            queue,
+                            (),
+                        )?
+                        .saturating_add(decoded),
+                );
             }
             if let Some([first, second]) = transient {
                 scanned_blocks += 1;
@@ -1091,7 +1506,27 @@ impl<M: LiveCacheBackend<Event: 'static>> CacheResidencyManager<M> {
                 )?);
             }
         }
+        let fused = accumulator.fused_pages();
         let output = accumulator.finish(queue)?;
+        if fused > 0 {
+            self.inner
+                .kv_tables
+                .lock()
+                .map_err(|_| CacheResidencyError::ManagerPoisoned)?
+                .fused += fused;
+        }
+        if packed_strides.is_some() {
+            self.inner
+                .kv_tables
+                .lock()
+                .map_err(|_| CacheResidencyError::ManagerPoisoned)?
+                .direct += scanned_blocks
+                - if transient.is_some() {
+                    passes as u64
+                } else {
+                    0
+                };
+        }
         if transient.is_none() {
             if let Some(window) = window {
                 self.discard_stream_history(stream, state.offset, window)?;

@@ -215,6 +215,13 @@ impl<M: ResidentKeyValueStorage + PagedKeyValueStorage> KeyValueLayerState<M> {
         Ok(())
     }
 
+    pub(super) fn same_storage_layout(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Paged(a), Self::Paged(b)) => a.has_same_geometry(b),
+            _ => std::mem::discriminant(self) == std::mem::discriminant(other),
+        }
+    }
+
     /// Borrows the retained roots of the selected storage.
     pub fn retained_values(&self) -> RetainedValues<'_, M> {
         let mut values = [None, None];
@@ -725,7 +732,7 @@ impl<M: ResidentKeyValueStorage + PagedKeyValueStorage> KeyValueState<M> {
                 .layers
                 .iter()
                 .zip(&other.layers)
-                .all(|(a, b)| std::mem::discriminant(a) == std::mem::discriminant(b))
+                .all(|(a, b)| a.same_storage_layout(b))
     }
 
     /// Restores every append-only layer to an exact speculative checkpoint.

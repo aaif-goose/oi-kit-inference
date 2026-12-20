@@ -650,7 +650,7 @@ impl<M: HybridCacheStorage> HybridState<M> {
                         (
                             Some(HybridAttentionState::KeyValue(a)),
                             Some(HybridAttentionState::KeyValue(b)),
-                        ) => std::mem::discriminant(a) == std::mem::discriminant(b),
+                        ) => a.same_storage_layout(b),
                         (
                             Some(HybridAttentionState::Compressed(_)),
                             Some(HybridAttentionState::Compressed(_)),

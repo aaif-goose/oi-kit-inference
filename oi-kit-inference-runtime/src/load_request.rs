@@ -123,6 +123,9 @@ impl ParallelLoadRequest {
 #[derive(Debug, Clone, thiserror::Error)]
 #[non_exhaustive]
 pub enum NormalizedLoadRequestError {
+    /// Prompt-cache interchange requires dense key and value tensors.
+    #[error("compressed KV pages cannot be persisted as a prompt cache")]
+    CompressedPromptCache,
     /// A prepared source must have a positive reader-cache bound.
     #[error("source reader-cache limit must be positive")]
     ZeroCachedShards,
@@ -309,6 +312,8 @@ impl NormalizedLoadRequest {
                 1,
             )
             .map_err(|_| ExecutionPlanLoadError::Unsupported("paged-state limits"))?
+            .with_kv_compression(plan.kv_compression())
+            .with_kv_compression_schedule(plan.kv_compression_schedule())
             .with_full_attention(true)
             .with_persistence_retention(plan.prompt_cache_persistence());
             CacheResidencyPolicy::Paged(options)
@@ -668,6 +673,11 @@ impl NormalizedLoadRequest {
     pub fn validate_model_preparation(
         &self,
     ) -> Result<ValidatedModelLoadRequest<'_>, NormalizedLoadRequestError> {
+        if matches!(self.state_residency(), CacheResidencyPolicy::Paged(options)
+            if !options.kv_compression().is_dense() && (self.prompt_cache_persistence() || options.retains_discarded_for_persistence()))
+        {
+            return Err(NormalizedLoadRequestError::CompressedPromptCache);
+        }
         if self.max_cached_shards() == 0 {
             return Err(NormalizedLoadRequestError::ZeroCachedShards);
         }

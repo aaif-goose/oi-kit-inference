@@ -4,6 +4,11 @@ use std::{path::PathBuf, sync::Arc};
 
 use oi_kit_inference_core::residency::CacheEvictionPolicy;
 
+use oi_kit_inference_checkpoint::StoredDtype;
+use oi_kit_inference_core::KvEncoding;
+use oi_kit_inference_nn::kv_encoding::KvRowCodec;
+type CodecEntry = (KvEncoding, usize, StoredDtype, Arc<KvRowCodec>);
+
 use super::{CachePoolError, CachePoolLimits, CacheResidencyPool};
 
 /// Selects fully resident mutable state or bounded block residency.
@@ -37,6 +42,7 @@ pub enum LiveCacheDiskPolicy {
 /// in policy identity. Binding an execution lifetime preserves the selected limits.
 #[derive(Debug, Clone, Default)]
 struct CacheBindings {
+    codecs: Arc<std::sync::Mutex<Vec<CodecEntry>>>,
     pool: Option<CacheResidencyPool>,
     workers: Option<super::live::CacheWorkerRegistration>,
 }
@@ -57,6 +63,8 @@ pub struct PagedCacheOptions {
     recent_device_blocks: usize,
     eviction_policy: CacheEvictionPolicy,
     full_attention: bool,
+    schedule: oi_kit_inference_core::KvCompressionSchedule,
+    compression: oi_kit_inference_core::KvCompression,
     retain_discarded_for_persistence: bool,
     live_disk: LiveCacheDiskPolicy,
     sample_process: bool,
@@ -93,11 +101,65 @@ impl PagedCacheOptions {
             recent_device_blocks,
             eviction_policy: CacheEvictionPolicy::LeastRecentlyUsed,
             full_attention: false,
+            compression: Default::default(),
+            schedule: Default::default(),
             retain_discarded_for_persistence: false,
             live_disk: LiveCacheDiskPolicy::Disabled,
             sample_process: false,
             bindings: Arc::default(),
         })
+    }
+
+    /// Controls when full-attention pages are encoded.
+    pub const fn with_kv_compression_schedule(
+        mut self,
+        schedule: oi_kit_inference_core::KvCompressionSchedule,
+    ) -> Self {
+        self.schedule = schedule;
+        self
+    }
+    /// Returns the requested live KV encoding schedule.
+    pub const fn kv_compression_schedule(&self) -> oi_kit_inference_core::KvCompressionSchedule {
+        self.schedule
+    }
+
+    /// Selects independent key and value encodings for live KV pages and tails.
+    pub const fn with_kv_compression(
+        mut self,
+        compression: oi_kit_inference_core::KvCompression,
+    ) -> Self {
+        self.compression = compression;
+        self
+    }
+
+    /// Selected physical encodings. Latent and append streams are unaffected.
+    pub const fn kv_compression(&self) -> oi_kit_inference_core::KvCompression {
+        self.compression
+    }
+
+    pub(super) fn codec(
+        &self,
+        encoding: KvEncoding,
+        width: usize,
+        dtype: StoredDtype,
+    ) -> Result<Arc<KvRowCodec>, super::live::CacheResidencyError> {
+        let mut codecs = self
+            .bindings
+            .codecs
+            .lock()
+            .map_err(|_| super::live::CacheResidencyError::ManagerPoisoned)?;
+        if let Some((_, _, _, codec)) = codecs
+            .iter()
+            .find(|(e, w, d, _)| *e == encoding && *w == width && d == &dtype)
+        {
+            return Ok(codec.clone());
+        }
+        let codec = Arc::new(
+            KvRowCodec::new(encoding, width, &dtype)
+                .map_err(|e| super::live::CacheResidencyError::ArrayMismatch(e.to_string()))?,
+        );
+        codecs.push((encoding, width, dtype, codec.clone()));
+        Ok(codec)
     }
 
     /// Enables exact blockwise full-context attention.

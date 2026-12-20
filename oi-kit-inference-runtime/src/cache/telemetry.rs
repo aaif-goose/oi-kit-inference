@@ -149,6 +149,16 @@ pub struct CacheLayerResidencyReport {
 /// Aggregated logical device/disk and physical host residency observations.
 #[derive(Debug, Clone, Default, Eq, PartialEq)]
 pub struct CacheResidencyReport {
+    /// Immutable native KV codec tables retained in addition to page and tail storage.
+    pub kv_transform_bytes: u64,
+    /// Row conversion submissions handled by a device kernel.
+    pub kv_native_conversions: u64,
+    /// Packed blocks consumed directly by attention, counted once per sweep.
+    pub kv_direct_blocks: u64,
+    /// Dense or packed page visits served by split-KV attention.
+    pub kv_fused_pages: u64,
+    /// Row conversion submissions that require a host round trip.
+    pub kv_host_conversions: u64,
     /// Absolute token count represented by the longest layer.
     pub logical_cached_tokens: u64,
     /// Sealed key/value blocks.
