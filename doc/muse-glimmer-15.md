@@ -133,8 +133,7 @@ image and three 924 by 924 PNG frames. Use the same CLI flags with
 `--image "$FRAMES/1.png" --video-frames "$FRAMES" --video-fps 2`,
 `--max-tokens 4` and the prompt “What letters are visible?”.
 The run reports 1,513 prompt tokens and accepts three proposals in one
-round. This is a functional check. Released image and video score parity
-is unverified.
+round. This is a functional check of the CLI.
 
 For selector acceptance, use the same target, draft and output prefix as
 the numerical comparison. The prediction probe accepts an external draft
@@ -179,3 +178,33 @@ The published BF16 tokenizer and template match Transformers on 40 rendered
 prompts and token sequences. The cross-product covers a single user message,
 reasoning history, a supplied function and a completed tool call with its
 result, with and without a generation prompt, at each effort and the default.
+
+## Released image and video scores
+
+The prepared prompt interleaves text, a rectangular still image and two
+different video frames on 4 by 8 patch grids. It exercises the released
+vision tower, temporal kernels, spatial pooling, adapter and decoder. It
+starts after host resizing and normalization. The publisher model consumes
+the same patch tensors, with eight image and two video placeholders.
+The continuation is teacher-forced with IDs `100,200,300,400`.
+
+Both MLX CPU runs match the five greedy decisions. **Both fail the absolute
+score tolerance of 0.0002** with zero relative tolerance. Each comparison
+covers 1,010,240 scores.
+
+| Target | Greedy IDs | Maximum absolute error | Scores outside tolerance |
+| --- | --- | --- | --- |
+| BF16 | 1106, 858, 100, 858, 198 | 0.00022149 | 1 |
+| Q4_K with official projector | 19, 858, 100, 858, 198 | 0.00069857 | 75,747 |
+
+Use the [publisher source setup](../validation/VALIDATION.md) for the
+generated checkpoint environment. Set `OUT` to a new absolute path outside
+the checkout. Keep the pinned projector beside the GGUF target.
+
+```sh
+python validation/muse_glimmer_media.py "$OUT"
+cargo run --locked --profile conformance -p oi-kit-inference --no-default-features \
+  --features mlx,image --example checkpoint_probe -- --model "$MODEL" \
+  --device cpu --prepared-reference "$OUT/prompt.json" --output "$OUT/probe"
+OMP_NUM_THREADS=8 python validation/muse_glimmer_reference.py "$OUT/probe.json" --atol 0.0002
+```
