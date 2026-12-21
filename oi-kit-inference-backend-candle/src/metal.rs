@@ -36,6 +36,7 @@ fn general_source() -> String {
         include_str!("metal_quantized.metal"),
         include_str!("metal_f32.metal"),
         include_str!("residual_depthwise.metal"),
+        include_str!("grouped/indexed.metal"),
     ]
     .join("\n")
 }
@@ -63,6 +64,7 @@ fn ordered_source() -> String {
         math::SOFTMAX_MASS,
         math::ROW_SUM,
         include_str!("ordered.metal"),
+        include_str!("grouped/selection.metal"),
     ]
     .join("\n")
 }

@@ -94,6 +94,9 @@ pub struct CandleContext {
     pub(crate) device: Device,
     placement: CandlePlacement,
     fenced: Arc<AtomicBool>,
+    // Device-side selector failures accumulate until the next queue boundary.
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) routing_status: Arc<std::sync::Mutex<Option<candle_core::Tensor>>>,
 }
 
 impl CandleContext {
@@ -128,6 +131,8 @@ impl CandleContext {
             device,
             placement,
             fenced: Arc::new(AtomicBool::new(false)),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            routing_status: Default::default(),
         }
     }
 
@@ -159,10 +164,28 @@ impl CandleContext {
     }
 
     pub(crate) fn synchronize(&self) -> Result<(), BackendFailure> {
-        Self::synchronize_device(&self.device).map_err(|error| {
+        self.finish_queue().map_err(|error| {
             self.fence();
             BackendFailure::from_error(error).with_operation("synchronize Candle device")
         })
+    }
+
+    fn finish_queue(&self) -> candle_core::Result<()> {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if self.device.is_metal() {
+            let mut status = self
+                .routing_status
+                .lock()
+                .map_err(|_| candle_core::Error::Msg("Metal routing lock poisoned".into()))?;
+            Self::synchronize_device(&self.device)?;
+            if let Some(flag) = status.take() {
+                if flag.to_scalar::<i32>()? != 0 {
+                    candle_core::bail!("invalid routing scores or normalization");
+                }
+            }
+            return Ok(());
+        }
+        Self::synchronize_device(&self.device)
     }
 
     /// Settles this read on its own FIFO. Native completion checks all the
