@@ -114,11 +114,13 @@ comparisons. Its 1.5 media reference pins Transformers revision
 from the released-weight measurements above.
 
 The generated INT4 target with DFlash2 passes MLX CPU Ring loopback with
-two tensor ranks, two pipeline stages and combined 2×2 execution. Each
-rank compares seven speculative rounds with 17 rejected proposals and
-checks committed output against target-only generation. This exercises
-rollback on one host. It provides no evidence for accepted proposals
-across ranks or physical multi-GPU execution.
+two tensor ranks, two pipeline stages and combined 2×2 execution.
+Two drafts share the target and prompt. The first rejects all 17
+proposals across seven rounds. The second uses a different deterministic
+seed for its packed matrices and accepts one of 15 proposals across six
+rounds. Each rank compares committed output with target-only generation.
+These runs exercise commitment and rollback on one host. Physical
+multi-GPU execution remains unverified.
 
 Use the [generated checkpoint environment](../validation/VALIDATION.md)
 and set `OI_REFERENCE_PYTHON` to its Python executable.
