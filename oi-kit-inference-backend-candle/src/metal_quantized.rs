@@ -74,6 +74,29 @@ pub(crate) fn project(
     if rows == 0 {
         return Tensor::zeros(shape, DType::F32, input.device());
     }
+    if matches!(format, GgmlType::IQ4NL | GgmlType::IQ4XS) {
+        return Launch {
+            kernel: "iq4_projection",
+            shape: &shape.into(),
+            dtype: DType::F32,
+            grid: MTLSize {
+                width: outputs,
+                height: rows,
+                depth: 1,
+            },
+            group: 64,
+        }
+        .binary(
+            input,
+            weight,
+            [
+                u32::try_from(columns)?,
+                format_id,
+                block_width as u32,
+                block_bytes as u32,
+            ],
+        );
+    }
     if !packed_activations {
         // Keep one group of 32 lanes on each output. Each lane unpacks one
         // weight at a time and shares it across up to four input rows.
@@ -178,13 +201,15 @@ pub(crate) fn embedding(
     )
 }
 
-fn format_geometry(format: GgmlType) -> Result<(u32, usize, usize)> {
+pub(crate) fn format_geometry(format: GgmlType) -> Result<(u32, usize, usize)> {
     let id = match format {
         GgmlType::Q5_0 => 0,
         GgmlType::Q8_0 => 1,
         GgmlType::Q4K => 2,
         GgmlType::Q5K => 3,
         GgmlType::Q6K => 4,
+        GgmlType::IQ4NL => 5,
+        GgmlType::IQ4XS => 6,
         _ => candle_core::bail!("unsupported packed Metal format"),
     };
     let (width, bytes) = format.block_and_bytes().map_err(candle_core::Error::wrap)?;

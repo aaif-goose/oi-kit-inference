@@ -199,7 +199,13 @@ pub(crate) fn supports_activation_for_encoding(
 fn optimized_metal(format: GgmlType) -> bool {
     matches!(
         format,
-        GgmlType::Q5_0 | GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K
+        GgmlType::Q5_0
+            | GgmlType::Q8_0
+            | GgmlType::Q4K
+            | GgmlType::Q5K
+            | GgmlType::Q6K
+            | GgmlType::IQ4NL
+            | GgmlType::IQ4XS
     )
 }
 

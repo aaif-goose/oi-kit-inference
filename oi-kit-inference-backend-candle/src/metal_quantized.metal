@@ -117,7 +117,7 @@ struct PackedProjection {
     uint tiled_rows;
 };
 
-enum PackedFormat : uint { Q5_0 = 0, Q8_0 = 1, Q4_K = 2, Q5_K = 3, Q6_K = 4 };
+enum PackedFormat : uint { Q5_0 = 0, Q8_0 = 1, Q4_K = 2, Q5_K = 3, Q6_K = 4, IQ4_NL = 5, IQ4_XS = 6 };
 
 kernel void packed_matmul32(
     device const Q8Activation32* input [[buffer(0)]],
@@ -234,9 +234,27 @@ kernel void packed_matmul256(
 }
 
 
+constant char iq4_levels[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+};
+
 inline float packed_weight(device const uchar* block, uint column, uint format) {
     float value;
     switch (format) {
+    case IQ4_NL:
+    case IQ4_XS: {
+        float scale = packed_half(block);
+        const uint group = column / 32;
+        if (format == IQ4_XS) {
+            const uint lo = (block[4 + group / 2] >> (4 * (group % 2))) & 15;
+            const uint hi = (block[2 + group / 4] >> (2 * (group % 4))) & 3;
+            scale *= float(int(lo | (hi << 4)) - 32);
+        }
+        const uint offset = (format == IQ4_XS ? 8 : 2) + group * 16;
+        const uint code = (block[offset + column % 16] >> (4 * ((column / 16) % 2))) & 15;
+        value = scale * float(iq4_levels[code]);
+        break;
+    }
     case Q5_0: {
         const uint high = (block[2 + column / 8] >> (column % 8)) & 1;
         const uint code = ((block[6 + column % 16] >> (4 * (column / 16))) & 15)
@@ -317,4 +335,20 @@ kernel void packed_embedding(
         + (index.x / spec.z) * spec.w;
     const uint column = index.x % spec.z;
     output[size_t(index.y) * grid.x + index.x] = packed_weight(block, column, spec.y);
+}
+
+// Match the scalar packed-row contract with one column-ordered FMA chain
+// per output. Decode directly from the resident bytes, including short rows.
+kernel void iq4_projection(device const float* input, device const uchar* weights,
+    device float* output, constant uint4& spec, uint2 id [[thread_position_in_grid]],
+    uint2 grid [[threads_per_grid]]) {
+    const uint columns = spec.x, format = spec.y, width = spec.z, bytes = spec.w;
+    const device uchar* row = weights + size_t(id.x) * (columns / width) * bytes;
+    const device float* samples = input + size_t(id.y) * columns;
+    float sum = 0.0f;
+    for (uint col = 0; col < columns; ++col) {
+        float w = packed_weight(row + (col / width) * bytes, col % width, format);
+        sum = fma(samples[col], w, sum);
+    }
+    output[size_t(id.y) * grid.x + id.x] = sum;
 }
