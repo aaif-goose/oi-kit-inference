@@ -32,9 +32,9 @@ fn products(
 ) -> candle_core::Result<[&'static str; 2]> {
     use oi_kit_inference_checkpoint::StoredDtype;
     Ok(match dtype {
-        StoredDtype::BF16 => ["packed_scores_bf16", "packed_product_bf16"],
-        StoredDtype::F16 => ["packed_scores_f16", "packed_product_f16"],
-        StoredDtype::F32 => ["packed_scores_f32", "packed_product_f32"],
+        StoredDtype::BF16 => ["kv_packed_scores_bf16", "kv_packed_product_bf16"],
+        StoredDtype::F16 => ["kv_packed_scores_f16", "kv_packed_product_f16"],
+        StoredDtype::F32 => ["kv_packed_scores_f32", "kv_packed_product_f32"],
         _ => candle_core::bail!("invalid KV precision"),
     })
 }
@@ -93,7 +93,7 @@ pub(super) fn packed_scores(
     };
     Launch {
         kernel: if q.dtype() == DType::BF16 {
-            "packed_bf16_scores"
+            "kv_packed_bf16_scores"
         } else {
             products(dtype)?[0]
         },
@@ -251,7 +251,7 @@ impl OrderedMetalAttention {
                 self.values = Some(if let Some((table, _)) = packed {
                     let grid = grid(scores, values, features)?;
                     Launch {
-                        kernel: "packed_bf16_values",
+                        kernel: "kv_packed_bf16_values",
                         shape: &shape.into(),
                         dtype: DType::F32,
                         grid: size(grid.value_threads as usize),
@@ -390,7 +390,7 @@ pub(super) fn flash(
         .contiguous()?
         .apply_op1_no_bwd(&crate::metal::PageLaunch {
             launch: Launch {
-                kernel: "flash_pages",
+                kernel: "kv_flash_pages",
                 shape: &(b, h, s, d).into(),
                 dtype: DType::F32,
                 grid: size(plan.threads[0] as usize),
@@ -399,7 +399,7 @@ pub(super) fn flash(
             pages: &inputs,
         })?;
     Launch {
-        kernel: "flash_merge",
+        kernel: "kv_flash_merge",
         shape: &(b, h, 1, d).into(),
         dtype: DType::F32,
         grid: size(plan.threads[1] as usize),

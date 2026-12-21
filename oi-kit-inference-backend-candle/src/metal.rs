@@ -13,13 +13,48 @@ struct Kernels {
     pipelines: HashMap<&'static str, ComputePipeline>,
 }
 
+// Keep independent caches per thread and device. An ordinary operator never
+// compiles paged attention, even on first use of the device.
+type Cache = RefCell<Option<(candle_core::metal_backend::DeviceId, Kernels)>>;
 thread_local! {
-    static KERNELS: RefCell<Option<(candle_core::metal_backend::DeviceId, Kernels)>> =
-        const { RefCell::new(None) };
+    static GENERAL: Cache = const { RefCell::new(None) };
+    static KV: Cache = const { RefCell::new(None) };
+}
+
+const PRELUDE: &str = "#include <metal_stdlib>\nusing namespace metal;\n";
+
+fn general_source() -> String {
+    [
+        PRELUDE,
+        oi_kit_inference_nn::arithmetic::STABLE_EXP_SOURCE,
+        oi_kit_inference_nn::routing_selection::PARTITION_SOURCE,
+        oi_kit_inference_nn::routing_selection::F32_ROUTING_SOURCE,
+        include_str!("row_kernels/top_indices.h"),
+        include_str!("grouped/routing.metal"),
+        include_str!("metal_bf16.metal"),
+        include_str!("metal_quantized.metal"),
+        include_str!("metal_f32.metal"),
+        include_str!("residual_depthwise.metal"),
+    ]
+    .join("\n")
+}
+
+fn kv_source() -> String {
+    [
+        PRELUDE,
+        oi_kit_inference_nn::kv_encoding::METAL_SOURCE,
+        include_str!("cache/encoding.metal"),
+    ]
+    .join("\n")
 }
 
 fn pipeline(device: &MetalDevice, name: &'static str) -> Result<ComputePipeline> {
-    KERNELS.with(|entry| {
+    let (cache, source): (_, fn() -> String) = if name.starts_with("kv_") {
+        (&KV, kv_source)
+    } else {
+        (&GENERAL, general_source)
+    };
+    cache.with(|entry| {
         let mut entry = entry.borrow_mut();
         if entry.as_ref().is_none_or(|(id, _)| *id != device.id()) {
             let options = MTLCompileOptions::new();
@@ -27,24 +62,7 @@ fn pipeline(device: &MetalDevice, name: &'static str) -> Result<ComputePipeline>
             options.setFastMathEnabled(false);
             let library = device
                 .device()
-                .new_library_with_source(
-                    &[
-                        "#include <metal_stdlib>\nusing namespace metal;\n",
-                        oi_kit_inference_nn::arithmetic::STABLE_EXP_SOURCE,
-                        oi_kit_inference_nn::routing_selection::PARTITION_SOURCE,
-                        oi_kit_inference_nn::routing_selection::F32_ROUTING_SOURCE,
-                        include_str!("row_kernels/top_indices.h"),
-                        include_str!("grouped/routing.metal"),
-                        include_str!("metal_bf16.metal"),
-                        include_str!("metal_quantized.metal"),
-                        include_str!("metal_f32.metal"),
-                        include_str!("residual_depthwise.metal"),
-                        oi_kit_inference_nn::kv_encoding::METAL_SOURCE,
-                        include_str!("cache/encoding.metal"),
-                    ]
-                    .join("\n"),
-                    Some(&options),
-                )
+                .new_library_with_source(&source(), Some(&options))
                 .map_err(candle_core::Error::wrap)?;
             *entry = Some((
                 device.id(),

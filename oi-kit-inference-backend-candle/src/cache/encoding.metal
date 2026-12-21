@@ -14,7 +14,7 @@ KV_ENTRY(half,f16)
 KV_ENTRY(bfloat,bf16)
 #undef KV_ENTRY
 
-kernel void packed_bf16_scores(device const bfloat *q [[buffer(0)]],
+kernel void kv_packed_bf16_scores(device const bfloat *q [[buffer(0)]],
     device const uchar *keys [[buffer(1)]], device const float *params [[buffer(2)]],
     device bfloat *out [[buffer(3)]], constant uint *args [[buffer(4)]],
     uint id [[thread_position_in_grid]]) {
@@ -23,7 +23,7 @@ kernel void packed_bf16_scores(device const bfloat *q [[buffer(0)]],
     kv_scores(q,keys,params,args,out,id,k,z,signs);
 }
 
-kernel void packed_bf16_values(device const bfloat *p [[buffer(0)]],
+kernel void kv_packed_bf16_values(device const bfloat *p [[buffer(0)]],
     device const uchar *values [[buffer(1)]], device const float *params [[buffer(2)]],
     device const float *previous [[buffer(3)]], device float *out [[buffer(4)]],
     constant uint *args [[buffer(5)]], uint id [[thread_position_in_grid]]) {
@@ -33,7 +33,7 @@ kernel void packed_bf16_values(device const bfloat *p [[buffer(0)]],
 }
 
 #define KV_PRODUCT(T, SUFFIX) \
-kernel void packed_scores_##SUFFIX(device const float *q [[buffer(0)]], \
+kernel void kv_packed_scores_##SUFFIX(device const float *q [[buffer(0)]], \
     device const uchar *keys [[buffer(1)]], device const float *params [[buffer(2)]], \
     device float *out [[buffer(3)]], constant uint *args [[buffer(4)]], \
     uint id [[thread_position_in_grid]]) { \
@@ -42,7 +42,7 @@ kernel void packed_scores_##SUFFIX(device const float *q [[buffer(0)]], \
     kv_scores(q,keys,params,args,out,id,k,z,signs); \
 } \
  \
-kernel void packed_product_##SUFFIX(device const float *p [[buffer(0)]], \
+kernel void kv_packed_product_##SUFFIX(device const float *p [[buffer(0)]], \
     device const uchar *values [[buffer(1)]], device const float *params [[buffer(2)]], \
     device float *out [[buffer(3)]], constant uint *args [[buffer(4)]], \
     uint id [[thread_position_in_grid]]) { \
@@ -62,7 +62,7 @@ kernel void kv_basis(device const float *x [[buffer(0)]], device const float *pa
     kv_transform(x,params,out,id,args[0]!=0,scratch);
 }
 
-kernel void flash_pages(
+kernel void kv_flash_pages(
     device const float *query [[buffer(0)]],
     device const float *kt [[buffer(1)]],
     device const float *vt [[buffer(2)]],
@@ -91,7 +91,7 @@ device const uchar *values[8]={reinterpret_cast<device const uchar *>(v0),reinte
 kv_flash(query,kt,vt,geometry,maximum,mass,keys,values,output,id);
 }
 
-kernel void flash_merge(device const float *partials [[buffer(0)]],device const int *geometry [[buffer(1)]],
+kernel void kv_flash_merge(device const float *partials [[buffer(0)]],device const int *geometry [[buffer(1)]],
     device float *output [[buffer(2)]],uint id [[thread_position_in_grid]]) {
     kv_merge_splits(partials,geometry,output,id);
 }
