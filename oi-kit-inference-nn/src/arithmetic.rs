@@ -94,9 +94,9 @@ pub fn softcapped_silu_factors<B: NeuralBackend>(
 ) -> Result<(B::Tensor, B::Tensor), Error> {
     let gate = gate.cast_float(TensorElementType::F32, context)?;
     let up = up.cast_float(TensorElementType::F32, context)?;
-    let gated = ordered_f32::divided_tanh_cap(&gate, gate_cap, context)?
+    let gated = B::Tensor::divided_tanh_cap(&gate, gate_cap, context)?
         .multiply(&B::sigmoid(gate, context)?, context)?;
-    Ok((gated, ordered_f32::divided_tanh_cap(&up, up_cap, context)?))
+    Ok((gated, B::Tensor::divided_tanh_cap(&up, up_cap, context)?))
 }
 
 /// Composes FP32 RMS normalization and an optional gain with a single final rounding.

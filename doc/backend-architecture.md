@@ -45,6 +45,30 @@ parameter aliases. The Rust execution stream owner retains the bounded relative
 attention replay plans. Process-wide MLX allocator limits and cache eviction are
 application operations. [Memory policy](generation-memory.md)
 
+## Ordered arithmetic on Metal
+
+The [ordered FP32 contracts](../oi-kit-inference-nn/src/arithmetic/ordered_f32.rs)
+specify reduction order and rounding. MLX and Candle share
+[arithmetic source fragments](../oi-kit-inference-nn/src/arithmetic/ordered_metal.rs).
+Both backends evaluate paired tanh on device using two FP32 components
+for the exponential, reciprocal and quotient. The scalar tanh profile uses
+a separate approximation. Candle Metal combines the paired FP32 forget and
+update gates with the residual merge in one dispatch. It normalizes the
+resulting rows with the same wide FP32 RMS reduction as standalone
+normalization and applies the gain for each bank. Each backend owns compilation,
+buffer binding and dispatch.
+
+Candle Metal uses the same ordered projection for dense rows and grouped
+routing. It clips gained rows in FP32 and rounds the result to the requested
+storage type. A threadgroup mixes up to 256 rows per query. Larger banks use
+the portable implementation. For IQ4_NL and IQ4_XS weights, the projection
+reads the resident codes and scales directly and accumulates each output
+in column order. Embedding lookup uses the same device decoder.
+
+Candle compiles general operators, ordered FP32 operators and paged KV
+operators independently on first use. Each library and its pipelines belong
+to the current thread and Metal device.
+
 ## Committed attention for auxiliary execution
 
 Architectures select the publishing layers and declare rotary and visibility

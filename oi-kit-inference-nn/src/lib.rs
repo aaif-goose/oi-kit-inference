@@ -7510,6 +7510,11 @@ pub trait Tensor: Clone + Debug + Sized + 'static {
         arithmetic::ordered_f32::mix_rows(values, queries, query_count, scale, context)
     }
 
+    /// Applies tanh to the FP32 quotient and rescales by the same bound.
+    fn divided_tanh_cap(input: &Self, bound: f32, context: &Self::Context) -> Result<Self, Error> {
+        arithmetic::ordered_f32::divided_tanh_cap(input, bound, context)
+    }
+
     /// Evaluates the selected scalar FP32 activation with explicit rounding.
     fn scalar_f32_activation(
         input: &Self,

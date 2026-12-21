@@ -161,7 +161,7 @@ pub fn softcapped_silu<T: crate::Tensor>(
 }
 
 /// Applies the FP32 divide, scalar tanh and multiply of a tanh softcap.
-pub(crate) fn divided_tanh_cap<T: crate::Tensor>(
+pub fn divided_tanh_cap<T: crate::Tensor>(
     input: &T,
     bound: f32,
     context: &T::Context,
