@@ -533,8 +533,9 @@ impl GroupedProjection {
         let slot = if let Some(groups) = groups {
             let shape = matrix.value.dims();
             CandleTensor::wrap(
-                NativeTensor::zeros((), matrix.value.dtype(), &context.device)
-                    .and_then(|zero| zero.broadcast_as((groups as usize, shape[0], shape[1]))),
+                matrix
+                    .value
+                    .broadcast_as((groups as usize, shape[0], shape[1])),
             )?
         } else {
             matrix

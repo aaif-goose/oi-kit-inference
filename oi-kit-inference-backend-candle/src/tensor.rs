@@ -116,6 +116,26 @@ fn dimensions(shape: &[i32]) -> Result<Vec<usize>, Error> {
     shape.iter().copied().map(size).collect()
 }
 
+/// Keep small floating fills on the active Metal compute encoder. A blit
+/// ends that encoder and forces the next compute operation to reopen it.
+/// Large fills retain the native bulk clear.
+pub(crate) fn zeros(
+    shape: impl Into<candle_core::Shape>,
+    dtype: DType,
+    device: &candle_core::Device,
+) -> candle_core::Result<NativeTensor> {
+    let shape = shape.into();
+    if device.is_metal() && (1..=4096).contains(&shape.elem_count()) {
+        match dtype {
+            DType::F32 => return NativeTensor::full(0f32, shape, device),
+            DType::BF16 => return NativeTensor::full(half::bf16::ZERO, shape, device),
+            DType::F16 => return NativeTensor::full(half::f16::ZERO, shape, device),
+            _ => {}
+        }
+    }
+    NativeTensor::zeros(shape, dtype, device)
+}
+
 fn empty_native(
     shape: &[usize],
     dtype: DType,
@@ -362,11 +382,7 @@ impl CandleTensor {
         if dtype == DType::I32 && context.placement().is_metal() {
             return Self::full_i32(0, shape, context);
         }
-        Self::wrap(NativeTensor::zeros(
-            dimensions(shape)?,
-            dtype,
-            &context.device,
-        ))
+        Self::wrap(zeros(dimensions(shape)?, dtype, &context.device))
     }
 }
 
@@ -1482,7 +1498,11 @@ impl Tensor for CandleTensor {
     }
 
     fn zeros_like(&self, _: &Self::Context) -> Result<Self, Error> {
-        self.wrap_view(self.value.zeros_like())
+        self.wrap_view(zeros(
+            self.value.shape(),
+            self.value.dtype(),
+            self.value.device(),
+        ))
     }
     fn equal_i32(&self, value: i32, _: &Self::Context) -> Result<Self, Error> {
         let mut mask = Self::wrap((|| {
