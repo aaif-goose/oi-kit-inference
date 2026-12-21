@@ -11,22 +11,7 @@ pub(crate) fn metal_arithmetic_header() -> &'static str {
     })
 }
 
-pub(super) fn ordered_sigmoid_header() -> &'static str {
-    static HEADER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    HEADER.get_or_init(|| {
-        let mut header = String::from(include_str!("paired_f32.metal"));
-        header.push_str("constant float2 sigmoid_exp2_table[128] = {\n");
-        for index in 0..128 {
-            let power = (f64::from(index) / 128.0).exp2();
-            let high = power as f32;
-            let low = (power - f64::from(high)) as f32;
-            header.push_str(&format!("float2({high:.9e}f, {low:.9e}f),\n"));
-        }
-        header.push_str("};\n");
-        header.push_str(include_str!("ordered_f32_sigmoid.metal"));
-        header
-    })
-}
+pub(super) use oi_kit_inference_nn::arithmetic::ordered_metal::sigmoid_header as ordered_sigmoid_header;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Pointwise<'a> {
@@ -112,8 +97,8 @@ pub(crate) fn f32_pointwise(
                     [
                         metal_arithmetic_header(),
                         ordered_sigmoid_header(),
-                        include_str!("ordered_f32_tanh.metal"),
-                        include_str!("paired_f32_tanh.metal"),
+                        oi_kit_inference_nn::arithmetic::ordered_metal::TANH,
+                        oi_kit_inference_nn::arithmetic::ordered_metal::PAIRED_TANH,
                     ]
                     .concat(),
                     true,
@@ -193,7 +178,7 @@ pub(super) fn projection_activation(
                     include_str!("projection_activation.metal"),
                     [
                         metal_arithmetic_header(),
-                        include_str!("exp_vector_f32.metal"),
+                        oi_kit_inference_nn::arithmetic::ordered_metal::VECTOR_EXP,
                     ]
                     .concat(),
                     false,

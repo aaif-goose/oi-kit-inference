@@ -327,6 +327,14 @@
       "all": true
     },
     {
+      "prefix": "oi-kit-inference-nn/src/arithmetic/ordered_metal/",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-nn/src/arithmetic/ordered_metal.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-nn/src/arithmetic/ordered_f32.rs",
       "all": true
     },

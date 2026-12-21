@@ -1026,8 +1026,8 @@ pub(super) fn tanh_gated_rms(
             let header = [
                 super::arithmetic::metal_arithmetic_header(),
                 super::arithmetic::ordered_sigmoid_header(),
-                include_str!("ordered_f32_tanh.metal"),
-                include_str!("paired_f32_tanh.metal"),
+                oi_kit_inference_nn::arithmetic::ordered_metal::TANH,
+                oi_kit_inference_nn::arithmetic::ordered_metal::PAIRED_TANH,
                 include_str!("ordered_f32_rms_guard.metal"),
                 include_str!("rms_cascade.metal"),
             ]

@@ -1,6 +1,7 @@
 //! Scalar arithmetic and tensor composition for exact neural operator profiles.
 
 pub mod ordered_f32;
+pub mod ordered_metal;
 mod paired_f32_tanh;
 mod residual_depthwise;
 mod window;

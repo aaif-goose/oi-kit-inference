@@ -27,7 +27,7 @@ pub(super) const PREFILL_MIN_POSITIONS: i32 = 128;
 pub(super) const INLINE_ATTENTION_MAX_POSITIONS: i32 = 4096;
 const FUSED_ATTENTION_THREADS: i32 = 256;
 const DECODE_SOFTMAX_THREADS: i32 = 256;
-pub(super) const ROW_SUM_SOURCE: &str = include_str!("ordered_f32_sum_last.metal");
+pub(super) const ROW_SUM_SOURCE: &str = oi_kit_inference_nn::arithmetic::ordered_metal::ROW_SUM;
 
 fn metal(stream: &Stream) -> Result<bool, Exception> {
     Ok(super::native_quantization::uses_metal_device(
@@ -1340,24 +1340,8 @@ pub(super) fn packed_gated_silu_header() -> String {
 fn row_arithmetic_header() -> String {
     [
         super::arithmetic::metal_arithmetic_header(),
-        include_str!("exp_vector_f32.metal"),
-        r#"
-        inline float softmax_mass(float4 values) {
-            return (values.x + values.y) + (values.z + values.w);
-        }
-        inline void add_softmax_mass(float mass, thread float& high, thread float& low) {
-            float sum = high + mass;
-            float split = sum - high;
-            float error = (high - (sum - split)) + (mass - split) + low;
-            high = sum + error;
-            low = error - (high - sum);
-        }
-        inline float softmax_inverse(float high, float low) {
-            float quotient = metal::precise::divide(1.0f, high);
-            float error = fma(-quotient, high, 1.0f) - quotient * low;
-            return quotient + metal::precise::divide(error, high);
-        }
-        "#,
+        oi_kit_inference_nn::arithmetic::ordered_metal::VECTOR_EXP,
+        oi_kit_inference_nn::arithmetic::ordered_metal::SOFTMAX_MASS,
     ]
     .concat()
 }

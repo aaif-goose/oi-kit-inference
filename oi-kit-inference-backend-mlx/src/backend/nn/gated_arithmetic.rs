@@ -13,7 +13,7 @@ use safemlx::{
 pub(super) fn ordered_softcap_header() -> String {
     [
         super::arithmetic::ordered_sigmoid_header(),
-        include_str!("ordered_f32_tanh.metal"),
+        oi_kit_inference_nn::arithmetic::ordered_metal::TANH,
         include_str!("ordered_f32_expert_activation.metal"),
     ]
     .concat()
