@@ -31,6 +31,8 @@ mod quantized;
 mod realtime;
 mod recurrent;
 mod residency;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+mod residual_depthwise;
 #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
 mod row_kernels;
 mod rows;

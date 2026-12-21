@@ -1147,6 +1147,21 @@ impl Tensor for CandleTensor {
         Self::wrap(Ok(padded))
     }
 
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    fn try_residual_depthwise_block(
+        input: &Self,
+        history: Option<&Self>,
+        filter: &oi_kit_inference_nn::arithmetic::ResidualDepthwiseFilter<'_, Self>,
+        _: &Self::Context,
+    ) -> Result<Option<(Self, Self)>, Error> {
+        if !crate::residual_depthwise::supports(input, history, filter) {
+            return Ok(None);
+        }
+        let (output, next) = crate::residual_depthwise::apply(input, history, filter)
+            .map_err(Error::other_source)?;
+        Ok(Some((Self::wrap(Ok(output))?, Self::wrap(Ok(next))?)))
+    }
+
     fn conv1d(
         input: &Self,
         weight: &Self,
