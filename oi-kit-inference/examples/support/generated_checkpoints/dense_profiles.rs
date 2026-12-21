@@ -1485,7 +1485,7 @@ fn packed_glimmer(root: &Path, mut config: Value, format: &str) -> Result<Fixtur
     text["intermediate_size"] = 512.into();
     let args = DecoderConfig::from_hf_value(&config)?;
     let plan = safetensors_plan(&args).map_err(anyhow::Error::msg)?;
-    let weights = glimmer_weights(&mut config, format, &plan, false);
+    let weights = glimmer_weights(&mut config, format, &plan, None);
     let checkpoint = root.join("glimmer-packed");
     fixtures::write_safetensors(&checkpoint, &config, 2, true, &weights)?;
     write_muse_media_metadata(&checkpoint, false, true)?;
@@ -1513,9 +1513,10 @@ fn glimmer_weights(
     config: &mut Value,
     format: &str,
     plan: &oi_kit_inference_checkpoint::schema::SafetensorsCheckpointPlan,
-    draft: bool,
+    draft_seed: Option<usize>,
 ) -> Vec<fixtures::SafeTensor> {
     use safetensors::Dtype;
+    let draft = draft_seed.is_some();
     let modelopt = format == "nvfp4";
     let mut weights = Vec::new();
     let mut layers = json!({});
@@ -1568,8 +1569,9 @@ fn glimmer_weights(
             });
         };
         let codes = if full_depth || draft {
+            let seed = i + draft_seed.unwrap_or_default();
             (0..r * k)
-                .map(|j| fixtures::fixture_pattern(j, i) as u8)
+                .map(|j| fixtures::fixture_pattern(j, seed) as u8)
                 .collect::<Vec<_>>()
         } else {
             (0..251)
@@ -1641,6 +1643,7 @@ pub(super) fn glimmer_draft(root: &Path, recipe: &str, format: &str) -> Result<(
     };
     let target = root.join("glimmer-packed");
     let draft = root.join("glimmer-assistant");
+    let acceptance = (format == "int4").then(|| root.join("glimmer-assistant-accept"));
     let write = || -> Result<()> {
         generate(root, recipe)?;
         // Publish the template with the checkpoint before any rank opens it.
@@ -1664,10 +1667,14 @@ pub(super) fn glimmer_draft(root: &Path, recipe: &str, format: &str) -> Result<(
         let plan = MuseAssistantParameterDefinition::new(&args)
             .and_then(|d| d.safetensors_plan())
             .map_err(anyhow::Error::msg)?;
-        let weights = glimmer_weights(&mut config, format, &plan, true);
-        fixtures::write_safetensors(&draft, &config, 1, false, &weights)?;
-        // The released draft borrows its tokenizer from the target.
-        std::fs::remove_file(draft.join("tokenizer.json"))?;
+        // Vary only the packed draft matrices. Seed 8 commits a proposal
+        // against the same target and prefix as the rejection fixture.
+        for (path, seed) in std::iter::once((&draft, 0)).chain(acceptance.as_ref().map(|p| (p, 8))) {
+            let weights = glimmer_weights(&mut config, format, &plan, Some(seed));
+            fixtures::write_safetensors(path, &config, 1, false, &weights)?;
+            // The released draft borrows its tokenizer from the target.
+            std::fs::remove_file(path.join("tokenizer.json"))?;
+        }
         Ok(())
     };
     #[cfg(all(feature = "mlx", feature = "distributed"))]
@@ -1686,5 +1693,9 @@ pub(super) fn glimmer_draft(root: &Path, recipe: &str, format: &str) -> Result<(
         #[cfg(not(feature = "image"))]
         anyhow::bail!("Glimmer draft acceptance requires image");
     }
-    super::speculative::compare_selector_request(&target, &draft, None, "draft")
+    super::speculative::compare_selector_request(&target, &draft, None, "draft")?;
+    if let Some(path) = acceptance {
+        super::speculative::compare_selector_request(&target, &path, None, "draft-accept")?;
+    }
+    Ok(())
 }

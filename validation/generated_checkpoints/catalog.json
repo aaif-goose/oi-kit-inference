@@ -15884,7 +15884,9 @@
         "video",
         "video-sampled",
         "target",
-        "draft"
+        "draft",
+        "target-accept",
+        "draft-accept"
       ],
       "tags": [
         "muse-checkpoint",
@@ -15892,6 +15894,7 @@
         "image-video",
         "visual-processor",
         "ring-loopback",
+        "dflash2-text-commit-rollback",
         "muse-glimmer-dflash2"
       ],
       "sources": [

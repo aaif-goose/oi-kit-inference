@@ -41,6 +41,14 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-runtime/src/speculative/causal_verification.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-runtime/src/speculative/assistant_mechanisms.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-runtime/src/speculative/conditioned.rs",
       "all": true
     },
