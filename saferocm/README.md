@@ -746,7 +746,9 @@ width (lanes: the units of a row rounded up to a power of two, at most
 `DIRECT_LANES`, 32; see the `array::packed` module documentation). More
 rows would decode every block again per pass, so they decode row tiles
 of at most `DEQUANTIZED_TILE_BYTES` into a transient F32 workspace and
-run the dense GEMM on each, in the dense product's order. The boundary
+run the dense GEMM on each, in the dense product's order (a tile of one
+row of a larger matrix is multiplied as a many-row product, as the whole
+matrix would be, not in the matrix-vector kernel). The boundary
 is a function of the row count alone, and the two sides sum in different
 orders: a row's bits are the same for any count of 1 to 8 rows, but not
 between a launch of 8 rows and one of 9. `Gemm::packed_linear_rows` runs one F32

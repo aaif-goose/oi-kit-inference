@@ -38,7 +38,10 @@
 //! decodes every block again, so they decode the matrix once, in row tiles
 //! of at most [`DEQUANTIZED_TILE_BYTES`], into a transient F32 workspace
 //! and run the dense product on each tile, whose summation order is the
-//! dense product's. The boundary is structural, not a measured crossover;
+//! dense product's. A tile of one row of a matrix of several rows is
+//! multiplied as a many-row product, as the whole matrix would be: under
+//! [`GemmPolicy::Auto`] it does not take the matrix-vector kernel. The
+//! boundary is structural, not a measured crossover;
 //! its speed at other matrix sizes is not part of the rule. The two
 //! classes sum in different orders: a row's result is the same for any
 //! count of 1 to `DIRECT_ROWS` rows, but not bit-equal between a launch of
@@ -49,7 +52,7 @@ use std::sync::OnceLock;
 use crate::completion::Completion;
 use crate::dtype::DType;
 use crate::error::{mul, Error, Result};
-use crate::gemm::{Gemm, GemmPath};
+use crate::gemm::{Gemm, GemmPath, GemmPolicy};
 use crate::kernel::{
     KernelArgs, KernelCompiler, KernelSource, KernelValue, LaunchConfig, TemplateArg,
 };
@@ -1043,6 +1046,15 @@ impl Gemm {
         } else {
             let tile =
                 (DEQUANTIZED_TILE_BYTES / mul(columns, 4, "packed tile")?).clamp(1, packed.rows);
+            // A matrix of several rows never takes the matrix-vector kernel
+            // under `Auto`, so a tile of one row must not either.
+            let general;
+            let tile_gemm = if self.policy() == GemmPolicy::Auto && packed.rows > 1 {
+                general = Gemm::new(self.device()).with_policy(GemmPolicy::General);
+                &general
+            } else {
+                self
+            };
             let mut tiles = 0;
             let mut gemm = GemmPath::HipBlasLt;
             for first in (0..packed.rows).step_by(tile) {
@@ -1054,7 +1066,7 @@ impl Gemm {
                     &mut decoded,
                 )?;
                 let mut target = y.narrow(1, first, count)?;
-                let (_, path) = self.array_matmul_into(
+                let (_, path) = tile_gemm.array_matmul_into(
                     stream,
                     &x,
                     &decoded.transpose(0, 1)?,
