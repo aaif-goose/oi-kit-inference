@@ -57,10 +57,12 @@ Packed targets use eight-lane FP32 RMS reductions for token embeddings,
 decoder block norms and Q/K normalization. The attention scale applies to
 completed scores. The Apple CPU path for a single FP32 row and a dense
 BF16 matrix uses aligned BLAS operands for bias-free row-major projections.
-It widens complete rows in tiles of up to 262,144 elements or one row,
-whichever is larger. This keeps the dot product order independent of the
-checkpoint buffer address. The prompt cache distinguishes fractional Q4
-and ModelOpt policies even when both materialize dense BF16 weights.
+Up to eight tasks each widen one tile at a time. Each tile holds up to
+262,144 FP32 elements or one complete row, whichever is larger, plus up to 15
+alignment elements. Only the final tile can have fewer rows. Fixed tile
+boundaries keep the dot product order independent of the worker count
+and checkpoint buffer address. The prompt cache distinguishes fractional
+Q4 and ModelOpt policies even when both materialize dense BF16 weights.
 
 ## Reproducing numerical comparisons
 
