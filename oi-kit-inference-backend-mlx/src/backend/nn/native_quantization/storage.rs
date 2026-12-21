@@ -363,7 +363,7 @@ impl NativeQuantizedTensor {
                 non_transposed_linear_metal(input, self, stream)
             };
         }
-        self.linear_streaming(input, transpose, stream)
+        self.linear_streaming(input, transpose, None, stream)
     }
 
     /// Looks up and dequantizes selected rows from a native matrix.
@@ -416,12 +416,23 @@ impl NativeQuantizedTensor {
 
     // The host contraction consumes each decoded block synchronously. The
     // submitted device copy owns the result and references no decoder workspace.
-    fn linear_streaming(
+    pub(crate) fn linear_streaming(
         &self,
         input: &Array,
         transpose: bool,
+        bias: Option<&Array>,
         stream: &Stream,
     ) -> Result<Array, Exception> {
+        if self.matrix_count != 1 || bias.is_some_and(|b| !transpose || b.shape() != [self.rows]) {
+            return Err(Exception::custom("invalid streamed affine geometry"));
+        }
+        let bias = bias
+            .map(|b| {
+                b.as_dtype(Dtype::Float32, stream)?
+                    .contiguous(false, stream)?
+                    .into_evaluated()
+            })
+            .transpose()?;
         let expected = if transpose { self.columns } else { self.rows };
         if input.shape().last() != Some(&expected) {
             return Err(Exception::custom(format!(
@@ -452,6 +463,7 @@ impl NativeQuantizedTensor {
                 self.rows as usize,
                 self.columns as usize,
                 inputs,
+                bias.as_ref().map(|b| b.as_slice::<f32>()),
                 &mut output,
             )
             .map_err(block_decode_error)?;

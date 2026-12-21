@@ -15,6 +15,7 @@ pub(super) fn project(
     rows: usize,
     columns: usize,
     inputs: &[f32],
+    bias: Option<&[f32]>,
     outputs: &mut [f32],
 ) -> Result<()> {
     let tokens = inputs.len() / columns;
@@ -36,7 +37,7 @@ pub(super) fn project(
             .chunks_exact(columns)
             .zip(outputs.chunks_exact_mut(rows))
         {
-            project_one(weights, first, x, y)?;
+            project_one(weights, first, x, bias, y)?;
         }
         return Ok(());
     }
@@ -60,7 +61,7 @@ pub(super) fn project(
             .try_for_each_init(
                 || [0.0; BlockDecoder::MAX_BLOCK_VALUES],
                 |scratch, (row, sums)| {
-                    sums.fill([0.0; LANES]);
+                    sums.fill([bias.map_or(0.0, |b| b[row]); LANES]);
                     weights.visit_row_blocks(first + row, scratch, |column, block| {
                         #[cfg(all(target_arch = "x86_64", not(target_feature = "fma")))]
                         if let Some(simd) = pulp::x86::V3::try_new() {
@@ -85,6 +86,7 @@ fn project_one(
     weights: &PackedRows<'_>,
     first: usize,
     input: &[f32],
+    bias: Option<&[f32]>,
     output: &mut [f32],
 ) -> Result<()> {
     // Accumulating four adjacent outputs together exposes independent FMAs
@@ -100,7 +102,7 @@ fn project_one(
                 let row = first + group * 4;
                 if dest.len() < 4 {
                     for (offset, value) in dest.iter_mut().enumerate() {
-                        *value = 0.0;
+                        *value = bias.map_or(0.0, |b| b[group * 4 + offset]);
                         weights.visit_row_blocks(
                             row + offset,
                             &mut scratch[0],
@@ -111,7 +113,8 @@ fn project_one(
                     }
                     return Ok(());
                 }
-                let mut sums = [0.0; 4];
+                let mut sums =
+                    std::array::from_fn::<_, 4, _>(|i| bias.map_or(0.0, |b| b[group * 4 + i]));
                 weights.visit_row_group(
                     row,
                     scratch.each_mut().map(|w| w.as_mut_slice()),

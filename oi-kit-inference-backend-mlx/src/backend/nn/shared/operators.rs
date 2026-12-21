@@ -187,6 +187,46 @@ impl MlxLinear {
         ))? {
             return Ok(MlxTensor::from_array(output));
         }
+        // A row-major FP32 affine starts the reduction at the bias. Keep
+        // packed CPU weights in their bounded streaming projection.
+        let weight = self.module.weight.as_ref();
+        if let Some(bias) = self
+            .module
+            .bias
+            .as_ref()
+            .as_ref()
+            .filter(|_| input.as_array().dtype() == Dtype::Float32)
+        {
+            if weight.dtype().is_float() {
+                return MlxTensor::linear(
+                    &wide,
+                    MlxTensor::ref_cast(weight),
+                    Some(MlxTensor::ref_cast(bias)),
+                    context,
+                );
+            }
+            if let Some((ty, endian)) = self.module.gguf.and_then(|q| q.gguf_iquant()) {
+                if self.module.global_scale.as_ref().is_none()
+                    && compute(context.get_device().and_then(|d| d.get_type()))?
+                        == safemlx::DeviceType::Cpu
+                {
+                    let matrix = compute(
+                        common::native_quantization::NativeQuantizedTensor::from_iq_array(
+                            weight.clone(),
+                            &[self.module.output_dimensions, self.module.input_dimensions],
+                            ty,
+                            endian,
+                        ),
+                    )?;
+                    return compute_tensor(matrix.linear_streaming(
+                        wide.as_array(),
+                        true,
+                        Some(bias),
+                        context,
+                    ));
+                }
+            }
+        }
         compute_tensor(self.module.forward(wide.as_array(), context))?.cast_float(original, context)
     }
 
