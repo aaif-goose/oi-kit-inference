@@ -42,6 +42,9 @@ pub struct CandleTensor {
     pub(crate) boolean: bool,
     pub(crate) window_visibility: Option<Box<WindowVisibility>>,
     pub(crate) packed: Option<crate::quantized::PackedParameter>,
+    // Saturated per-group row counts belong only to the exact selector IDs.
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) route_counts: Option<NativeTensor>,
 }
 
 impl Clone for CandleTensor {
@@ -52,6 +55,8 @@ impl Clone for CandleTensor {
             boolean: self.boolean,
             window_visibility: self.window_visibility.clone(),
             packed: self.packed.clone(),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            route_counts: self.route_counts.clone(),
         }
     }
 }
@@ -359,6 +364,8 @@ impl CandleTensor {
             boolean: false,
             window_visibility: None,
             packed: None,
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            route_counts: None,
         })
     }
 

@@ -12,6 +12,9 @@ use oi_kit_inference_nn::{
 
 use crate::{operators, quantized, CandleContext, CandleLinear, CandleNeuralBackend, CandleTensor};
 
+#[cfg(all(feature = "metal", target_os = "macos"))]
+mod metal;
+
 fn unavailable() -> Error {
     Error::backend("requested grouped mechanism is unavailable on this backend")
 }
@@ -388,6 +391,12 @@ impl CandleSelector {
     ) -> Result<GroupSelection<CandleTensor>, Error> {
         let dtype = input.value.dtype();
         let raw = self.project_logits(input, context)?;
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if indices.is_none() && context.placement().is_metal() {
+            if let Some(selected) = metal::select(self, &raw, dtype, context)? {
+                return Ok(selected);
+            }
+        }
         let score_dtype = routing_dtype(self.spec.arithmetic().scores, dtype, raw.value.dtype());
         if context.placement().is_cpu()
             && self.spec.selection().scoring() == GroupScoring::Softmax
@@ -631,11 +640,17 @@ struct IndependentGatedProduct {
     down: GroupedProjection,
 }
 
+enum Products {
+    Host(Vec<f32>),
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    Metal(metal::Products),
+}
+
 struct GroupedRows {
     tokens: usize,
     slots: usize,
     ids: Vec<i32>,
-    outputs: Vec<f32>,
+    outputs: Products,
 }
 
 #[derive(Clone, Copy)]
@@ -749,12 +764,17 @@ impl GroupGeometry {
         } else {
             None
         };
-        let mut outputs = vec![
-            0.;
-            ids.len()
-                .checked_mul(output_width)
-                .ok_or_else(unavailable)?
-        ];
+        let count = ids
+            .len()
+            .checked_mul(output_width)
+            .ok_or_else(unavailable)?;
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        let mut native = if context.placement().is_metal() && count != 0 {
+            Some((Vec::new(), vec![0u32; ids.len()]))
+        } else {
+            None
+        };
+        let mut outputs = Vec::new();
         let mut offset = 0;
         for (group, routes) in active() {
             let product = match &observed {
@@ -768,11 +788,36 @@ impl GroupGeometry {
                     "group projection output differs from its declared geometry",
                 ));
             }
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            if let Some((products, positions)) = &mut native {
+                for (i, &slot) in routes.iter().enumerate() {
+                    positions[slot] =
+                        u32::try_from(offset - routes.len() + i).map_err(Error::from)?;
+                }
+                products.push(
+                    rows.value
+                        .to_dtype(DType::F32)
+                        .map_err(Error::other_source)?,
+                );
+                continue;
+            }
+            if outputs.is_empty() {
+                outputs.resize(count, 0.0);
+            }
             let rows = rows.to_f32_vec(context)?;
             for (&slot, row) in routes.iter().zip(rows.chunks_exact(output_width)) {
                 outputs[slot * output_width..][..output_width].copy_from_slice(row);
             }
         }
+        let outputs = Products::Host(outputs);
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        let outputs = match native {
+            Some((products, positions)) => Products::Metal(metal::Products {
+                rows: NativeTensor::cat(&products, 0).map_err(Error::other_source)?,
+                positions,
+            }),
+            None => outputs,
+        };
         Ok(GroupedRows {
             tokens,
             slots,
@@ -797,6 +842,20 @@ impl GroupGeometry {
         } = rows;
         let output_width = self.output;
         let sequential = self.reduction == GroupReduction::SequentialGroupOrder;
+        let outputs = match outputs {
+            Products::Host(values) => values,
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Products::Metal(products) => {
+                return CandleTensor::wrap(products.reduce(
+                    &ids,
+                    &selections.coefficients().value,
+                    shape,
+                    dtype,
+                    slots,
+                    sequential,
+                ))
+            }
+        };
         let coefficients = selections.coefficients().to_f32_vec(context)?;
         if coefficients.len() != ids.len() {
             return Err(Error::backend(
@@ -902,6 +961,12 @@ impl GroupedGatedProductOperator<CandleTensor> for CandleGatedProductGroups {
         context: &CandleContext,
         observer: Option<&mut dyn GroupedUnitObserver<CandleTensor>>,
     ) -> Result<CandleTensor, Error> {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if observer.is_none() && context.placement().is_metal() {
+            if let Some(output) = metal::indexed(self, input, selections, context, true)? {
+                return Ok(output);
+            }
+        }
         let rows = self.project_slots(input, selections, context, observer)?;
         let mut shape = input.value.dims().to_vec();
         *shape.last_mut().ok_or_else(unavailable)? = self.spec.output_dimensions() as usize;
@@ -916,19 +981,24 @@ impl GroupedGatedProductOperator<CandleTensor> for CandleGatedProductGroups {
         context: &CandleContext,
         observer: Option<&mut dyn GroupedUnitObserver<CandleTensor>>,
     ) -> Result<CandleTensor, Error> {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if observer.is_none() && context.placement().is_metal() {
+            if let Some(output) = metal::indexed(self, input, selections, context, false)? {
+                return Ok(output);
+            }
+        }
         let rows = self.project_slots(input, selections, context, observer)?;
-        CandleTensor::wrap(
-            NativeTensor::from_vec(
-                rows.outputs,
-                (
-                    rows.tokens,
-                    rows.slots,
-                    self.spec.output_dimensions() as usize,
-                ),
-                &context.device,
-            )
-            .and_then(|value| value.to_dtype(input.value.dtype())),
-        )
+        let shape = (
+            rows.tokens,
+            rows.slots,
+            self.spec.output_dimensions() as usize,
+        );
+        CandleTensor::wrap(match rows.outputs {
+            Products::Host(data) => NativeTensor::from_vec(data, shape, &context.device)
+                .and_then(|v| v.to_dtype(input.value.dtype())),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Products::Metal(products) => products.uncombined(shape, input.value.dtype()),
+        })
     }
 
     fn combine_outputs(
@@ -949,12 +1019,31 @@ impl GroupedGatedProductOperator<CandleTensor> for CandleGatedProductGroups {
         }
         let mut shape = selections.group_indices().value.dims().to_vec();
         *shape.last_mut().ok_or_else(unavailable)? = width;
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if context.placement().is_metal() && tokens != 0 && width != 0 {
+            let products = metal::Products {
+                rows: outputs
+                    .value
+                    .to_dtype(DType::F32)
+                    .and_then(|x| x.reshape((ids.len(), width)))
+                    .map_err(Error::other_source)?,
+                positions: (0..u32::try_from(ids.len()).map_err(Error::from)?).collect(),
+            };
+            return CandleTensor::wrap(products.reduce(
+                &ids,
+                &selections.coefficients().value,
+                &shape,
+                outputs.value.dtype(),
+                slots,
+                self.geometry().reduction == GroupReduction::SequentialGroupOrder,
+            ));
+        }
         self.geometry().reduce_rows(
             GroupedRows {
                 tokens,
                 slots,
                 ids,
-                outputs: outputs.to_f32_vec(context)?,
+                outputs: Products::Host(outputs.to_f32_vec(context)?),
             },
             selections,
             &shape,

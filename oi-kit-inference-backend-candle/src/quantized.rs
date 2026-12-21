@@ -417,6 +417,19 @@ fn dot_block(values: &[f32], columns: usize, column: usize, weights: &[f32], out
 }
 
 impl PackedMatrix {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn indexed_geometry(&self) -> Option<(u32, usize, usize, bool)> {
+        let ordered = matches!(self.ggml_type, GgmlType::IQ4NL | GgmlType::IQ4XS);
+        if self.arithmetic.q8_reduction().is_some()
+            || !optimized_metal(self.ggml_type)
+            || (self.arithmetic == LinearArithmetic::GgmlBlockDot && !ordered)
+        {
+            return None;
+        }
+        let (id, width, bytes) = crate::metal_quantized::format_geometry(self.ggml_type).ok()?;
+        Some((id, width, bytes, ordered))
+    }
+
     fn with_blocks<R>(
         &self,
         value: &NativeTensor,

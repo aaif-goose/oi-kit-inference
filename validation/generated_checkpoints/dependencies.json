@@ -355,6 +355,14 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-backend-candle/src/device.rs",
+      "all": true
+    },
+    {
+      "prefix": "oi-kit-inference-backend-candle/src/grouped/",
+      "all": true
+    },
+    {
       "prefix": "oi-kit-inference-backend-candle/",
       "all": true
     },

@@ -71,6 +71,39 @@ struct ProductShape {
     uint rb, rh, rr, rc;
 };
 
+// The ordinary and indexed projections share the exact stored-row tree.
+inline void bf16_stored_row(device const bfloat* left, device const bfloat* right,
+    device bfloat* output, size_t item, uint width, uint lc, uint stride,
+    uint row_end, uint tail_limit, uint lane) {
+    float sum = 0.f;
+    const uint aligned = row_end;
+    for (uint k = lane; k < aligned; k += 32) {
+        sum += float(left[size_t(k) * lc]) * float(right[size_t(k) * stride]);
+    }
+    sum += simd_shuffle_down(sum, 16);
+    sum += simd_shuffle_down(sum, 8);
+    sum += simd_shuffle_down(sum, 4);
+    const float s1 = simd_shuffle(sum, 1);
+    const float s2 = simd_shuffle(sum, 2);
+    const float s3 = simd_shuffle(sum, 3);
+    if (lane != 0) return;
+
+    float result = (sum + s1) + (s2 + s3);
+    const uint tail_end = tail_limit;
+    float tail[4] = {0.f, 0.f, 0.f, 0.f};
+    for (uint k = aligned; k < tail_end; k += 8) {
+        for (uint i = 0; i < 4; ++i) {
+            tail[i] += float(left[size_t(k + i) * lc]) * float(right[size_t(k + i) * stride]);
+            tail[i] += float(left[size_t(k + i + 4) * lc]) * float(right[size_t(k + i + 4) * stride]);
+        }
+    }
+    result += (tail[0] + tail[1]) + (tail[2] + tail[3]);
+    for (uint k = tail_end; k < width; ++k) {
+        result += float(left[size_t(k) * lc]) * float(right[size_t(k) * stride]);
+    }
+    output[item] = bfloat(result);
+}
+
 kernel void bf16_product(
     device const bfloat* left [[buffer(0)]],
     device const bfloat* right [[buffer(1)]],
@@ -103,33 +136,8 @@ kernel void bf16_product(
         return;
     }
 
-    float sum = 0.f;
-    const uint aligned = shape.row_end;
-    for (uint k = lane; k < aligned; k += 32) {
-        sum += float(left[size_t(k) * shape.lc]) * float(right[size_t(k) * stride]);
-    }
-    sum += simd_shuffle_down(sum, 16);
-    sum += simd_shuffle_down(sum, 8);
-    sum += simd_shuffle_down(sum, 4);
-    const float s1 = simd_shuffle(sum, 1);
-    const float s2 = simd_shuffle(sum, 2);
-    const float s3 = simd_shuffle(sum, 3);
-    if (lane != 0) return;
-
-    float result = (sum + s1) + (s2 + s3);
-    const uint tail_end = shape.tail_end;
-    float tail[4] = {0.f, 0.f, 0.f, 0.f};
-    for (uint k = aligned; k < tail_end; k += 8) {
-        for (uint i = 0; i < 4; ++i) {
-            tail[i] += float(left[size_t(k + i) * shape.lc]) * float(right[size_t(k + i) * stride]);
-            tail[i] += float(left[size_t(k + i + 4) * shape.lc]) * float(right[size_t(k + i + 4) * stride]);
-        }
-    }
-    result += (tail[0] + tail[1]) + (tail[2] + tail[3]);
-    for (uint k = tail_end; k < shape.width; ++k) {
-        result += float(left[size_t(k) * shape.lc]) * float(right[size_t(k) * stride]);
-    }
-    output[item] = bfloat(result);
+    bf16_stored_row(left, right, output, item, shape.width, shape.lc, stride,
+                    shape.row_end, shape.tail_end, lane);
 }
 
 inline float softmax_inverse(float4 lanes, uint width) {

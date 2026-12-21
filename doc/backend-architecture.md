@@ -69,6 +69,30 @@ Candle compiles general operators, ordered FP32 operators and paged KV
 operators independently on first use. Each library and its pipelines belong
 to the current thread and Metal device.
 
+## Expert routing and completion on Candle Metal
+
+The [sigmoid selector](../oi-kit-inference-backend-candle/src/grouped/selection.metal)
+scores, ranks and normalizes FP32 routes for banks of up to 256 groups and
+16 selected slots. A correction bias changes ranking only. Partition filtering,
+per-group coefficient scales, supplied indices and interventions use the
+general selector. Selected IDs, scores and coefficients remain on the device.
+A device status scalar accumulates invalid ranking or normalization results
+until the next context synchronization. Invalid rows receive bounded indices
+and nonfinite weights. A failed completion fences the context.
+
+For resident, contiguous gated banks with FP32 or BF16 inputs, the
+[indexed projections](../oi-kit-inference-backend-candle/src/grouped/indexed.metal)
+address each selected row directly. With FP32 inputs, dense weights use per-group
+row counts saturated at four to select the same reduction tree as a grouped
+projection. BF16 operands share the ordinary stored-row dot product.
+Supported packed rows decode in registers. The mixed softcap uses an explicit
+FP32 division before tanh through the neutral tensor contract. Gate and up reuse the
+source token, and down consumes one activation per slot. Sequential reductions
+visit ascending group IDs with stable slot order. Independent parameters,
+observers and other unsupported layouts use host scheduling, which reads IDs
+and keeps products on the device. Observers receive activated rows with the
+original selection indices.
+
 ## Committed attention for auxiliary execution
 
 Architectures select the publishing layers and declare rotary and visibility
