@@ -3,10 +3,10 @@ inline float ordered_row_value(float value) {
     return SQUARE ? value * value : value;
 }
 
-template <uint WIDTH, bool SQUARE, typename Row>
-inline float ordered_row_sum(Row values) {
-    constexpr uint blocks = WIDTH / 16;
-    constexpr uint paired_blocks = blocks == 1 ? 1 : (blocks & ~1u);
+template <bool SQUARE, typename Row>
+inline float ordered_row_sum(Row values, uint WIDTH) {
+    const uint blocks = WIDTH / 16;
+    const uint paired_blocks = blocks == 1 ? 1 : (blocks & ~1u);
     float4 lanes = 0.0f;
     if (paired_blocks > 0) {
         for (uint lane = 0; lane < 4; ++lane) {
@@ -43,4 +43,9 @@ inline float ordered_row_sum(Row values) {
     }
     if (i < WIDTH) lanes.x += ordered_row_value<SQUARE>(values[i]);
     return (lanes.x + lanes.y) + (lanes.z + lanes.w);
+}
+
+template <uint WIDTH, bool SQUARE, typename Row>
+inline float ordered_row_sum(Row values) {
+    return ordered_row_sum<SQUARE>(values, WIDTH);
 }
