@@ -107,3 +107,8 @@ opt-level = 3
 # Released GGUF acceptance materializes decoded selections through this crate.
 [profile.conformance.package.oi-kit-inference-gguf]
 opt-level = 3
+
+# Objective-C signature verification on each message dominates Metal dispatch.
+# Keep assertions and overflow checks in workspace crates.
+[profile.conformance.package.objc2]
+debug-assertions = false
