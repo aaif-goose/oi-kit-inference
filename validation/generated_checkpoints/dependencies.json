@@ -1238,6 +1238,18 @@
       "all": true
     },
     {
+      "path": "validation/muse_glimmer_reference.py",
+      "tags": ["muse-glimmer-15"]
+    },
+    {
+      "path": "validation/muse_glimmer_media.py",
+      "tags": ["muse-glimmer-15"]
+    },
+    {
+      "path": "validation/muse_glimmer_inventory.json",
+      "tags": ["muse-glimmer-15"]
+    },
+    {
       "path": "validation/generated_checkpoints/glimmer_packed.py",
       "tags": ["muse-glimmer-15"]
     },

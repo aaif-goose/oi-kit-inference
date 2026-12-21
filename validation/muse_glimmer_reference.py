@@ -20,20 +20,39 @@ import gguf_text
 import glimmer_packed
 import publisher
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "oi-kit-inference-evaluation/scripts"))
+from gguf_fp32_reference import decode_fp32, open_pinned_gguf
 
-def verify(path, *, assistant=False):
-    inventory = json.loads(Path(__file__).with_name("muse_glimmer_inventory.json").read_text())
-    for name, release in inventory.items():
-        if path.is_dir() and name.endswith("-assistant") != assistant:
+INVENTORY = json.loads(Path(__file__).with_name("muse_glimmer_inventory.json").read_text())
+GGUF_RELEASE = "meta-models/Muse-Glimmer-1.5-30B-GGUF"
+
+
+def read_gguf(path):
+    """Authenticate and densely decode each published target, projector or assistant."""
+    digest = INVENTORY[GGUF_RELEASE]["files"][path.name]["sha256"]
+    reader = open_pinned_gguf(path, digest)
+    tensors = {}
+    for tensor in reader.tensors:
+        if tensor.name in tensors:
+            raise ValueError(f"duplicate GGUF tensor {tensor.name}")
+        tensors[tensor.name] = torch.from_numpy(decode_fp32(tensor))
+    return reader, tensors
+
+
+def identify_release(path, *, assistant=False):
+    if path.is_file():
+        # The shared reader checks the file digest when it opens each GGUF.
+        release = INVENTORY[GGUF_RELEASE]
+        if path.name not in release["files"] or not path.name.startswith("dflash-" if assistant else "Muse-"):
+            raise ValueError(f"unexpected Glimmer GGUF role or filename for {path}")
+        print(GGUF_RELEASE, release["revision"], flush=True)
+        return GGUF_RELEASE
+    for name, release in INVENTORY.items():
+        if name == GGUF_RELEASE or name.endswith("-assistant") != assistant:
             continue
-        if path.is_file():
-            if path.name not in release["files"] or not path.name.startswith("dflash-" if assistant else "Muse-"):
-                continue
-            files = {path: release["files"][path.name]}
-        else:
-            files = {path / key: entry for key, entry in release["files"].items()}
-            if not all(file.is_file() and file.stat().st_size == data["bytes"] for file, data in files.items()):
-                continue
+        files = {path / key: entry for key, entry in release["files"].items()}
+        if not all(file.is_file() and file.stat().st_size == data["bytes"] for file, data in files.items()):
+            continue
         for file, data in files.items():
             if "sha256" in data:
                 with file.open("rb") as source:
@@ -49,20 +68,15 @@ def verify(path, *, assistant=False):
 
 
 def load_target(path, *, media=False):
-    release = verify(path)
+    release = identify_release(path)
     policy = None
     if path.is_file() and media:
         import gguf_image
 
-        (projector,) = path.parent.glob("mmproj-*.gguf")
-        inventory = json.loads(Path(__file__).with_name("muse_glimmer_inventory.json").read_text())
-        with projector.open("rb") as source:
-            if hashlib.file_digest(source, "sha256").hexdigest() != inventory[release]["files"][projector.name]["sha256"]:
-                raise ValueError("projector digest mismatch")
-        (outer, weights), _ = gguf_image.translate(path, "muse_glimmer", publisher.read_gguf)
+        (outer, weights), _ = gguf_image.translate(path, "muse_glimmer", read_gguf)
         config = outer["text_config"]
     elif path.is_file():
-        config, weights = gguf_text.translate(*publisher.read_gguf(path), "muse_glimmer")
+        config, weights = gguf_text.translate(*read_gguf(path), "muse_glimmer")
     else:
         outer, raw = publisher.safetensors(path)
         config = outer["text_config"]
@@ -141,7 +155,7 @@ def compare(probe, atol, draft, capture):
     torch.testing.assert_close(native.argmax(-1), reference.argmax(-1))
     torch.testing.assert_close(native, reference, rtol=0, atol=atol)
     if draft is not None:
-        if verify(draft, assistant=True) != release:
+        if identify_release(draft, assistant=True) != release:
             raise ValueError("draft and target belong to different releases")
         compare_verification(capture, reference, atol)
         compare_block(model, draft, capture, report["input"]["token_ids"], atol)
@@ -181,7 +195,7 @@ def compare_block(model, draft, directory, prompt, atol):
     tokens = [data["committed_ids"][0], *native.argmax(-1).tolist()]
     if draft.is_file():
         rows = assistant_reference.dflash(
-            model, "muse_glimmer", *publisher.read_gguf(draft), prompt, tokens, 3
+            model, "muse_glimmer", *read_gguf(draft), prompt, tokens, 3
         )
     else:
         rows = assistant_reference.glimmer_dflash2(

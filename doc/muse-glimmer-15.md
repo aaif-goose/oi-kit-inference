@@ -78,7 +78,10 @@ cargo run --locked --profile conformance -p oi-kit-inference --no-default-featur
 OMP_NUM_THREADS=8 python validation/muse_glimmer_reference.py "$OUT.json" --atol "$ATOL"
 ```
 
-The runner verifies the inventory, binds the exact decoded weights to the
+The runner authenticates each GGUF target, projector and assistant with
+the [shared reader](../oi-kit-inference-evaluation/scripts/gguf_fp32_reference.py)
+and decodes each tensor to dense FP32. For SafeTensors it verifies the
+complete snapshot against the inventory. It binds the exact decoded weights to the
 eager Transformers text model and compares every score in the final prefill
 row and four cached rows, plus the greedy IDs. Relative tolerance is zero.
 
