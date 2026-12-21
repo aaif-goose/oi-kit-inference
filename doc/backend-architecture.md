@@ -93,6 +93,12 @@ observers and other unsupported layouts use host scheduling, which reads IDs
 and keeps products on the device. Observers receive activated rows with the
 original selection indices.
 
+Reserved resident suffixes are disjoint. A successful append submits writes
+on the same Metal queue as subsequent reads. Command buffers retain bound
+resources. A partial failure settles submitted writes before releasing their
+operands or quarantines them on completion failure. Resident relative attention
+uses the same queue ordering. Paged reads settle before releasing leases.
+
 ## Committed attention for auxiliary execution
 
 Architectures select the publishing layers and declare rotary and visibility

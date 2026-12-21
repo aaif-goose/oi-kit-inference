@@ -355,6 +355,10 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-backend-candle/src/cache.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-backend-candle/src/device.rs",
       "all": true
     },

@@ -368,6 +368,12 @@ impl<R: 'static> CandleSettlement<R> {
         Ok(self.resources.take().expect("settled native scope"))
     }
 
+    /// Only for queue-owned operands with no leases or submission authority.
+    pub(crate) fn release_to_queue(mut self) {
+        debug_assert!(self.queue.placement().is_metal());
+        self.resources.take();
+    }
+
     pub(crate) fn release_settled(mut self) {
         self.resources.take();
     }

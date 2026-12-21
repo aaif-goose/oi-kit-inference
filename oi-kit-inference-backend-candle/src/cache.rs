@@ -505,7 +505,11 @@ impl ResidentKeyValueStorage for CandleCacheStorage {
         capacity: i32,
         queue: &CandleContext,
     ) -> Result<[Self::Prefix; N], BackendFailure> {
-        appends
+        // Only Metal can reserve disjoint suffixes. Its command buffers retain
+        // the bindings and subsequent views use the same FIFO. Keep an error
+        // guard until the entire append is encoded, including fallback copies.
+        let mut writes = None;
+        let result = appends
             .into_iter()
             .map(|(prefix, update)| {
                 use std::sync::atomic::Ordering;
@@ -523,16 +527,17 @@ impl ResidentKeyValueStorage for CandleCacheStorage {
                             .value
                             .contiguous()
                             .map_err(|e| BackendFailure::from_error(Error::other_source(e)))?;
-                        let written =
-                            prefix
-                                .backing
-                                .value
-                                .slice_set(&src, 2, prefix.length as usize);
-                        if let Err(error) = queue.synchronize() {
-                            queue.quarantine((src, prefix.clone(), update.clone()));
-                            return Err(error);
-                        }
-                        written.map_err(|e| BackendFailure::from_error(Error::other_source(e)))?;
+                        let scope = writes.get_or_insert_with(|| {
+                            crate::device::CandleSettlement::new(queue, Vec::with_capacity(N))
+                        });
+                        scope
+                            .resources_mut()
+                            .push((src.clone(), prefix.clone(), update.clone()));
+                        prefix
+                            .backing
+                            .value
+                            .slice_set(&src, 2, prefix.length as usize)
+                            .map_err(|e| BackendFailure::from_error(Error::other_source(e)))?;
                         return Ok(CandleCachePrefix {
                             length: end,
                             ..prefix.clone()
@@ -543,7 +548,15 @@ impl ResidentKeyValueStorage for CandleCacheStorage {
                 let joined = Self::concatenate_tokens(&[&committed, update], 2, queue)?;
                 Self::new_prefix(&joined, capacity, queue)
             })
-            .collect::<Result<Vec<_>, _>>()?
+            .collect::<Result<Vec<_>, _>>();
+        if let Some(scope) = writes {
+            if result.is_err() {
+                scope.finish()?;
+            } else {
+                scope.release_to_queue();
+            }
+        }
+        result?
             .try_into()
             .map_err(|_| BackendFailure::invalid_input("cache append result count differs"))
     }

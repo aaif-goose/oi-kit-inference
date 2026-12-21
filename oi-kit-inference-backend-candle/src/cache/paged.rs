@@ -421,7 +421,12 @@ pub(crate) fn resident_relative_attention(
         }
         attention.accumulate_page(start..end, start..end, [input.keys, input.values], queue)?;
     }
-    attention.finish(queue).map_err(Error::from)
+    // Resident inputs are ordinary tensors on the same Metal queue. Native
+    // command buffers retain their bindings until completion. There is no
+    // page lease to retire here, and the output gate uses this queue too.
+    attention
+        .finish_inner(queue, queue.placement().is_metal())
+        .map_err(Error::from)
 }
 
 struct CandlePagedAttention {
@@ -1257,7 +1262,17 @@ impl CacheAttentionAccumulator<CandleTensor, CandleContext> for CandlePagedAtten
         accumulated.map_err(BackendFailure::from_error)
     }
 
-    fn finish(mut self, queue: &CandleContext) -> Result<CandleTensor, BackendFailure> {
+    fn finish(self, queue: &CandleContext) -> Result<CandleTensor, BackendFailure> {
+        self.finish_inner(queue, false)
+    }
+}
+
+impl CandlePagedAttention {
+    fn finish_inner(
+        mut self,
+        queue: &CandleContext,
+        resident_metal: bool,
+    ) -> Result<CandleTensor, BackendFailure> {
         if let Some(ordered) = self.ordered {
             return ordered.finish(self.geometry.context_end, queue);
         }
@@ -1296,7 +1311,7 @@ impl CacheAttentionAccumulator<CandleTensor, CandleContext> for CandlePagedAtten
             CandleTensor::wrap(value.to_dtype(self.output_dtype))
                 .map_err(BackendFailure::from_error)
         })();
-        if needs_completion {
+        if needs_completion && (!resident_metal || result.is_err()) {
             if let Err(error) = queue.synchronize() {
                 queue.quarantine((
                     self.sinks,
