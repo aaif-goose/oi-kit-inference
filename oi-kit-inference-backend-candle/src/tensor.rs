@@ -674,6 +674,30 @@ impl Tensor for CandleTensor {
         })())
     }
 
+    // Attention and routing share the same four-lane reduction. Flatten
+    // only the leading axes and keep any layout conversion on the device.
+    #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
+    fn try_four_lane_f32_softmax(input: &Self, _: &Self::Context) -> Result<Option<Self>, Error> {
+        let values = &input.value;
+        if values.device().is_cpu() {
+            return Ok(None);
+        }
+        let width = values
+            .dim(candle_core::D::Minus1)
+            .map_err(Error::other_source)?;
+        if width == 0 || values.dtype() != DType::F32 {
+            return Ok(None);
+        }
+        let rows = values.elem_count() / width;
+        Self::wrap(
+            values
+                .reshape((rows, width))
+                .and_then(|matrix| crate::row_kernels::softmax(&matrix))
+                .and_then(|output| output.reshape(values.shape())),
+        )
+        .map(Some)
+    }
+
     fn softmax_axis(&self, dim: i32, precise: bool, _: &Self::Context) -> Result<Self, Error> {
         let dim = self.axis(dim)?;
         let dtype = self.value.dtype();

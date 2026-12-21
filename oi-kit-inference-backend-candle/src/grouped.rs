@@ -126,10 +126,6 @@ impl CandleSelector {
                 .apply(&projected, context);
         }
         match self.spec.selection().scoring() {
-            #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
-            GroupScoring::Softmax if dtype == DType::F32 && !context.placement().is_cpu() => {
-                CandleTensor::wrap(crate::row_kernels::softmax(&projected.value))
-            }
             GroupScoring::Softmax if dtype == DType::F32 => {
                 oi_kit_inference_nn::arithmetic::four_lane_f32_softmax(&projected, context)
             }
