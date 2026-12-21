@@ -38,6 +38,7 @@ fn pipeline(device: &MetalDevice, name: &'static str) -> Result<ComputePipeline>
                         include_str!("metal_bf16.metal"),
                         include_str!("metal_quantized.metal"),
                         include_str!("metal_f32.metal"),
+                        include_str!("residual_depthwise.metal"),
                         oi_kit_inference_nn::kv_encoding::METAL_SOURCE,
                         include_str!("cache/encoding.metal"),
                     ]
@@ -190,10 +191,63 @@ impl Launch<'_> {
             },
         )
     }
+
+    /// Forward-only dispatch with two independently owned results. Bind the
+    /// second output separately so retaining it never pins the first one.
+    pub(crate) fn pair<const N: usize>(
+        self,
+        tensors: &[&Tensor],
+        second: Shape,
+        args: [u32; N],
+    ) -> Result<(Tensor, Tensor)> {
+        let guards = tensors
+            .iter()
+            .map(|t| t.storage_and_layout())
+            .collect::<Vec<_>>();
+        let mut inputs = Vec::with_capacity(guards.len());
+        for (storage, layout) in &guards {
+            let candle_core::Storage::Metal(storage) = &**storage else {
+                candle_core::bail!("expected Metal storage")
+            };
+            if !layout.is_contiguous() {
+                candle_core::bail!("expected contiguous Metal inputs")
+            }
+            inputs.push((storage, *layout));
+        }
+        let device = inputs[0].0.device();
+        if inputs.iter().any(|(s, _)| s.device().id() != device.id()) {
+            candle_core::bail!("Metal input device mismatch")
+        }
+        let buffer = device
+            .new_buffer_builder()
+            .with_size_for(second.elem_count(), self.dtype)
+            .build()?;
+        let extra = MetalStorage::new(buffer, device.clone(), second.elem_count(), self.dtype);
+        let (first, shape) = self.dispatch(&inputs, args, Some(&extra))?;
+        let tensor = |storage, shape| {
+            Tensor::from_storage(
+                candle_core::Storage::Metal(storage),
+                shape,
+                candle_core::op::BackpropOp::none(),
+                false,
+            )
+        };
+        Ok((tensor(first, shape), tensor(extra, second)))
+    }
+
     pub(crate) fn run<const N: usize>(
         self,
         inputs: &[(&MetalStorage, &Layout)],
         args: [u32; N],
+    ) -> Result<(MetalStorage, Shape)> {
+        self.dispatch(inputs, args, None)
+    }
+
+    fn dispatch<const N: usize>(
+        self,
+        inputs: &[(&MetalStorage, &Layout)],
+        args: [u32; N],
+        extra: Option<&MetalStorage>,
     ) -> Result<(MetalStorage, Shape)> {
         let _ = u32::try_from(self.grid.width)?;
         let _ = u32::try_from(self.grid.height)?;
@@ -212,8 +266,11 @@ impl Launch<'_> {
             encoder.set_input_buffer(slot, Some(input.buffer()), offset);
         }
         encoder.set_output_buffer(inputs.len(), Some(&output), 0);
+        if let Some(extra) = extra {
+            encoder.set_output_buffer(inputs.len() + 1, Some(extra.buffer()), 0);
+        }
         if N != 0 {
-            encoder.set_bytes(inputs.len() + 1, &args);
+            encoder.set_bytes(inputs.len() + 1 + usize::from(extra.is_some()), &args);
         }
         encoder.dispatch_threads(self.grid, size(self.group));
         Ok((
