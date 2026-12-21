@@ -259,6 +259,9 @@ pub fn four_lane_f32_softmax<T: Tensor>(input: &T, context: &T::Context) -> Resu
             "four-lane softmax requires nonempty F32 rows",
         ));
     }
+    if let Some(output) = T::try_four_lane_f32_softmax(input, context)? {
+        return Ok(output);
+    }
     let mut values = input.to_f32_vec(context)?;
     for row in values.chunks_exact_mut(width as usize) {
         four_lane_f32_softmax_row(row);

@@ -7461,6 +7461,17 @@ pub trait Tensor: Clone + Debug + Sized + 'static {
         let rhs = rhs.cast_float(compute, context)?;
         Self::matmul(&lhs, &rhs, context)?.cast_float(output, context)
     }
+    /// Optional device implementation of [`arithmetic::four_lane_f32_softmax`].
+    /// The caller validates F32 input and a positive last dimension. Preserve
+    /// the shape, stable exponential, four-lane sum and rounded reciprocal.
+    /// Return `None` to use the portable row implementation.
+    fn try_four_lane_f32_softmax(
+        _input: &Self,
+        _context: &Self::Context,
+    ) -> Result<Option<Self>, Error> {
+        Ok(None)
+    }
+
     /// Attends with shared F32 queries and position-specific keys and values.
     /// Queries have shape `[1, 1, queries, width]` and the key/value bank has
     /// shape `[batch, positions, entries, width]`. Scores apply the supplied

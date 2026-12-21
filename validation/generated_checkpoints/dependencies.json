@@ -323,6 +323,10 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-nn/src/lib.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-nn/src/arithmetic.rs",
       "all": true
     },
