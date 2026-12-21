@@ -268,7 +268,13 @@ pub(crate) fn bf16_column_projection(
     ordered_bf16_affine(input, weight, None, true, stream)
 }
 
-/// Complete FP32 row-dot plus bias, with one BF16 output rounding.
+#[cfg(target_vendor = "apple")]
+pub(crate) const AFFINE_WORKERS: usize = 8;
+#[cfg(target_vendor = "apple")]
+pub(crate) const AFFINE_TILE_ELEMENTS: usize = 262_144;
+
+/// Complete a BF16 affine with one output rounding, or widen bounded
+/// tiles for a bias-free single-row FP32 projection on Apple CPUs.
 pub(crate) fn bf16_affine_projection(
     input: &Array,
     weight: &Array,
@@ -295,19 +301,40 @@ pub(crate) fn bf16_affine_projection(
         *shape.last_mut().expect("nonempty projection shape") = weight.dim(0);
         let x = input.contiguous(false, stream)?.into_evaluated()?;
         let w = weight.clone().into_evaluated()?;
-        let tile = (262_144 / width).max(1) * width;
-        let mut values = Vec::with_capacity(weight.dim(0) as usize);
-        let mut wide = Vec::with_capacity(tile.min(weight.size()));
-        for rows in w.as_slice::<half::bf16>().chunks(tile) {
-            wide.clear();
-            wide.extend(rows.iter().map(|value| value.to_f32()));
-            values.extend(safemlx::ops::aligned_f32_projection(
-                x.as_slice::<f32>(),
-                &wide,
-                width,
-                false,
-            )?);
-        }
+        use rayon::prelude::*;
+
+        let input = x.as_slice::<f32>();
+        let weights = w.as_slice::<half::bf16>();
+        let mut values = vec![0.0; weight.dim(0) as usize];
+        // Accelerate also selects a reduction by matrix height. Schedule
+        // whole tiles so only the last product can have a partial height.
+        let tile_rows = (AFFINE_TILE_ELEMENTS / width).max(1);
+        let tiles = values.len().div_ceil(tile_rows);
+        let tasks = rayon::current_num_threads().min(AFFINE_WORKERS);
+        let task_rows = tiles.div_ceil(tasks).max(1) * tile_rows;
+        values
+            .par_chunks_mut(task_rows)
+            .zip(weights.par_chunks(task_rows * width))
+            .try_for_each(|(dest, source)| -> Result<(), Exception> {
+                let tile = tile_rows * width;
+                let mut scratch = vec![0.0f32; tile.min(source.len()) + 15];
+                let start = scratch.as_ptr().align_offset(64);
+                for (out, rows) in dest.chunks_mut(tile_rows).zip(source.chunks(tile)) {
+                    let wide = &mut scratch[start..start + rows.len()];
+                    let (blocks, tail) = rows.as_chunks::<16>();
+                    let (converted, rest) = wide.as_chunks_mut::<16>();
+                    for (dst, src) in converted.iter_mut().zip(blocks) {
+                        *dst = src.map(half::bf16::to_f32);
+                    }
+                    for (dst, src) in rest.iter_mut().zip(tail) {
+                        *dst = src.to_f32();
+                    }
+                    out.copy_from_slice(&safemlx::ops::aligned_f32_projection(
+                        input, wide, width, false,
+                    )?);
+                }
+                Ok(())
+            })?;
         return Ok(Some(Array::from_slice(&values, &shape)));
     }
     ordered_bf16_affine(input, weight, bias, false, stream)

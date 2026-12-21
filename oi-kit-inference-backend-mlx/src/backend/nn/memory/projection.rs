@@ -40,6 +40,40 @@ pub(super) fn record(
             }
         }
     }
+    #[cfg(target_vendor = "apple")]
+    if arithmetic == oi_kit_inference_nn::LinearArithmetic::RowMajorAffine
+        && device == Some(safemlx::DeviceType::Cpu)
+        && format == LinearFormat::Dense
+        && element == TensorElementType::F32
+        && weight_element == Some(TensorElementType::Bf16)
+        && !bias
+        && rows == 1
+        && input > 0
+        && output > 0
+    {
+        use crate::backend::nn::matrix::{AFFINE_TILE_ELEMENTS, AFFINE_WORKERS};
+        let height = (AFFINE_TILE_ELEMENTS as u64 / input).max(1).min(output);
+        let workers = output.div_ceil(height).min(AFFINE_WORKERS as u64);
+        let mut tiles = allocation(
+            "aligned_affine_host_tiles",
+            bytes(
+                &[
+                    workers,
+                    (height * input)
+                        .checked_add(15)
+                        .ok_or_else(|| Error::backend("affine tile padding overflow"))?,
+                ],
+                4,
+            )?,
+            MechanismStorageRole::ParameterConversion,
+            StorageRetention::Evaluation,
+        );
+        tiles.placement = MechanismPlacement::Host;
+        tiles.payload.lower = 0;
+        tiles.capacity = MechanismBytes::unknown(0);
+        tiles.detail = "Conditional on contiguous BF16 rows. Each task reuses one aligned FP32 tile, including up to 15 padding elements.".into();
+        result.storage.push(tiles);
+    }
     if matches!(
         arithmetic,
         oi_kit_inference_nn::LinearArithmetic::ChannelMajorAffine

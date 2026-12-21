@@ -455,6 +455,10 @@
       "all": true
     },
     {
+      "prefix": "oi-kit-inference-backend-mlx/src/backend/nn/memory/",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-backend-mlx/src/backend/nn/matrix.rs",
       "all": true
     },
