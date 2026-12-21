@@ -13,7 +13,7 @@ use oi_kit_inference_checkpoint::{Endian, GgmlType, LinearFormat};
 use oi_kit_inference_gguf::packed_dot::{
     ArmKQuantReduction, KQuantReduction, PackedDotActivations,
 };
-use oi_kit_inference_nn::{Error, LinearArithmetic, LinearFormatSpec, Tensor};
+use oi_kit_inference_nn::{Error, LinearArithmetic, LinearFormatSpec};
 use rayon::prelude::*;
 
 use crate::{tensor::rounded_bf16_binary, CandleContext, CandleTensor};
@@ -303,7 +303,15 @@ pub(crate) fn matrix_slot(
         return Err(Error::backend("invalid native matrix geometry"));
     }
     match format.encoding() {
-        LinearFormat::Dense => Ok((CandleTensor::unloaded_f32(&[rows, columns], context)?, None)),
+        // The loader replaces the whole slot. Keep one zero even when the
+        // placeholder is broadcast over an additional group dimension.
+        LinearFormat::Dense => Ok((
+            CandleTensor::wrap(
+                crate::tensor::zeros((), DType::F32, &context.device)
+                    .and_then(|zero| zero.broadcast_as((rows as usize, columns as usize))),
+            )?,
+            None,
+        )),
         encoding @ (LinearFormat::Affine(_)
         | LinearFormat::MxFp4
         | LinearFormat::MxFp8

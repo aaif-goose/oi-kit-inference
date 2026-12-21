@@ -1,6 +1,22 @@
 {
   "rules": [
     {
+      "path": "oi-kit-inference-backend-candle/src/tensor.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-candle/src/quantized.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-candle/src/grouped.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-candle/src/cache/paged.rs",
+      "all": true
+    },
+    {
       "path": "Cargo.toml",
       "all": true
     },

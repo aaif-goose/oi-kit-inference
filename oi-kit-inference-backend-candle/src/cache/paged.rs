@@ -600,8 +600,10 @@ impl CandlePagedAttention {
                     .and_then(|valid| valid.to_dtype(compute)),
             )?,
             maximum: CandleTensor::wrap(maximum.value.clamp(minimum, -minimum))?,
-            weighted_values: CandleTensor::wrap(NativeTensor::zeros_like(
-                &partial.weighted_values.value,
+            weighted_values: CandleTensor::wrap(crate::tensor::zeros(
+                partial.weighted_values.value.shape(),
+                partial.weighted_values.value.dtype(),
+                partial.weighted_values.value.device(),
             ))?,
         };
         self.partial = Some(merge_softmax(
@@ -1084,7 +1086,7 @@ impl CandlePagedAttention {
                 .map_err(Error::other_source)?;
             let mass = CandleTensor::wrap(weights.sum_keepdim(D::Minus1))?;
             let weighted_values = CandleTensor::wrap(if self.rounded {
-                NativeTensor::zeros(
+                crate::tensor::zeros(
                     (
                         batch,
                         heads,
