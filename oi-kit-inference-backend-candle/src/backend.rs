@@ -132,6 +132,36 @@ impl NeuralBackend for CandleNeuralBackend {
     type Rotary = CandleRotary;
     type ParallelContext = Infallible;
 
+    fn ordered_f32_projection(
+        input: &CandleTensor,
+        weights: &CandleTensor,
+        context: &CandleContext,
+    ) -> Result<CandleTensor, Error> {
+        use oi_kit_inference_nn::arithmetic::ordered_f32;
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if input.value.device().is_metal() && input.value.elem_count() != 0 {
+            let shape = oi_kit_inference_nn::arithmetic::f32_projection_shape(input, weights)?;
+            let matrix = ordered_f32::uses_matrix_dot(input.shape(), weights.dim(0));
+            let shape =
+                candle_core::Shape::from(shape.into_iter().map(|n| n as usize).collect::<Vec<_>>());
+            let columns = weights.dim(1);
+            return CandleTensor::wrap(
+                crate::metal::Launch::ordered(
+                    "of32_project",
+                    &shape,
+                    weights.dim(0) as usize,
+                    input.value.elem_count() / columns as usize,
+                )
+                .binary(
+                    &input.value,
+                    &weights.value,
+                    [columns as u32, matrix as u32],
+                ),
+            );
+        }
+        ordered_f32::project_rows(input, weights, context)
+    }
+
     fn linear(spec: LinearSpec, context: &CandleContext) -> Result<CandleLinear, Error> {
         CandleLinear::new(spec, context)
     }
@@ -358,6 +388,63 @@ impl NeuralBackend for CandleNeuralBackend {
 
     fn gelu_approximate_f16(input: CandleTensor, _: &CandleContext) -> Result<CandleTensor, Error> {
         CandleTensor::wrap(operators::gelu_approximate_f16(&input.value))
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    fn try_tanh_gated_rms(
+        input: &CandleTensor,
+        message: &CandleTensor,
+        gates: &CandleTensor,
+        gains: &[CandleTensor],
+        epsilon: f32,
+        profile: oi_kit_inference_nn::arithmetic::GatedRmsArithmetic,
+        context: &CandleContext,
+    ) -> Result<Option<CandleTensor>, Error> {
+        use oi_kit_inference_nn::arithmetic::GatedRmsArithmetic;
+        let [banks, batch, tokens, width] = *input.shape() else {
+            return Ok(None);
+        };
+        if profile != GatedRmsArithmetic::PairedF32
+            || !context.placement().is_metal()
+            || input.value.elem_count() == 0
+            || message.shape() != input.shape()
+            || banks > i32::MAX / 2
+            || gates.shape() != [2 * banks, batch, tokens, width]
+            || [input, message, gates].iter().any(|x| {
+                x.value.dtype() != DType::F32 || !x.value.device().same_device(&context.device)
+            })
+            || gains.len() != banks as usize
+            || gains.iter().any(|g| {
+                g.shape() != [width]
+                    || !g.value.device().same_device(&context.device)
+                    || !matches!(g.value.dtype(), DType::F32 | DType::BF16 | DType::F16)
+            })
+        {
+            return Ok(None);
+        }
+        // Merge both gate banks in one pass. Normalize all rows together
+        // using the same wide FP32 inverse as ordinary weighted RMS.
+        let merged = CandleTensor::wrap(
+            crate::metal::Launch::ordered(
+                "of32_paired_merge",
+                input.value.shape(),
+                input.value.elem_count(),
+                1,
+            )
+            .ternary(&input.value, &message.value, &gates.value, []),
+        )?;
+        let normalized = Self::rms_norm_without_weight(&merged, epsilon, context)?;
+        let gains = gains
+            .iter()
+            .map(|g| g.value.to_dtype(DType::F32))
+            .collect::<candle_core::Result<Vec<_>>>()
+            .map_err(Error::other_source)?;
+        CandleTensor::wrap(
+            NativeTensor::stack(&gains, 0)
+                .and_then(|gain| gain.reshape((banks as usize, 1, 1, width as usize)))
+                .and_then(|gain| normalized.value.broadcast_mul(&gain)),
+        )
+        .map(Some)
     }
 
     fn rms_norm_without_weight(

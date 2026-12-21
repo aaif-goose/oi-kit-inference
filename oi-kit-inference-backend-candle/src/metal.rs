@@ -14,11 +14,12 @@ struct Kernels {
 }
 
 // Keep independent caches per thread and device. An ordinary operator never
-// compiles paged attention, even on first use of the device.
+// compiles attention or ordered arithmetic, even on first use of the device.
 type Cache = RefCell<Option<(candle_core::metal_backend::DeviceId, Kernels)>>;
 thread_local! {
     static GENERAL: Cache = const { RefCell::new(None) };
     static KV: Cache = const { RefCell::new(None) };
+    static ORDERED: Cache = const { RefCell::new(None) };
 }
 
 const PRELUDE: &str = "#include <metal_stdlib>\nusing namespace metal;\n";
@@ -48,9 +49,29 @@ fn kv_source() -> String {
     .join("\n")
 }
 
+fn ordered_source() -> String {
+    use oi_kit_inference_nn::arithmetic::{ordered_metal as math, STABLE_EXP_SOURCE};
+    [
+        PRELUDE,
+        STABLE_EXP_SOURCE,
+        oi_kit_inference_nn::routing_selection::PARTITION_SOURCE,
+        oi_kit_inference_nn::routing_selection::F32_ROUTING_SOURCE,
+        math::sigmoid_header(),
+        math::TANH,
+        math::PAIRED_TANH,
+        math::VECTOR_EXP,
+        math::SOFTMAX_MASS,
+        math::ROW_SUM,
+        include_str!("ordered.metal"),
+    ]
+    .join("\n")
+}
+
 fn pipeline(device: &MetalDevice, name: &'static str) -> Result<ComputePipeline> {
     let (cache, source): (_, fn() -> String) = if name.starts_with("kv_") {
         (&KV, kv_source)
+    } else if name.starts_with("of32_") {
+        (&ORDERED, ordered_source)
     } else {
         (&GENERAL, general_source)
     };
@@ -121,7 +142,28 @@ pub(crate) struct Launch<'a> {
     pub(crate) group: usize,
 }
 
-impl Launch<'_> {
+impl<'a> Launch<'a> {
+    /// An exact two-dimensional FP32 grid. Row kernels use one SIMD group
+    /// along x, while pointwise kernels use the flattened element count.
+    pub(crate) fn ordered(
+        kernel: &'static str,
+        shape: &'a Shape,
+        width: usize,
+        height: usize,
+    ) -> Self {
+        Self {
+            kernel,
+            shape,
+            dtype: DType::F32,
+            grid: MTLSize {
+                width,
+                height,
+                depth: 1,
+            },
+            group: 32,
+        }
+    }
+
     pub(crate) fn unary<const N: usize>(self, input: &Tensor, args: [u32; N]) -> Result<Tensor> {
         input.contiguous()?.apply_op1_no_bwd(&Operator {
             launch: self,

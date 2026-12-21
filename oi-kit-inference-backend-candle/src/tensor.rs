@@ -1113,6 +1113,195 @@ impl Tensor for CandleTensor {
         Self::matmul(&left, &right, context)?.cast_float(output, context)
     }
 
+    fn ordered_f32_row_mix(
+        values: &Self,
+        queries: &Self,
+        query_count: i32,
+        scale: f32,
+        context: &Self::Context,
+    ) -> Result<Self, Error> {
+        use oi_kit_inference_nn::arithmetic::ordered_f32;
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if values.value.device().is_metal() && values.value.elem_count() != 0 {
+            let [batch, tokens, rows, width] =
+                ordered_f32::row_mix_shape(values, queries, query_count, scale)?;
+            // One threadgroup holds up to 256 scores in local memory.
+            if rows <= 256 {
+                let shape =
+                    candle_core::Shape::from(dimensions(&[batch, tokens, query_count, width])?);
+                return Self::wrap(
+                    crate::metal::Launch::ordered(
+                        "of32_mix",
+                        &shape,
+                        32,
+                        shape.elem_count() / width as usize,
+                    )
+                    .binary(
+                        &values.value,
+                        &queries.value,
+                        [
+                            rows as u32,
+                            width as u32,
+                            query_count as u32,
+                            scale.to_bits(),
+                        ],
+                    ),
+                );
+            }
+        }
+        ordered_f32::mix_rows(values, queries, query_count, scale, context)
+    }
+
+    fn divided_tanh_cap(input: &Self, bound: f32, context: &Self::Context) -> Result<Self, Error> {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if crate::metal_f32::applies(&input.value) && input.value.elem_count() != 0 {
+            return Self::wrap(
+                crate::metal::Launch::ordered(
+                    "of32_divided_tanh",
+                    input.value.shape(),
+                    input.value.elem_count(),
+                    1,
+                )
+                .unary(&input.value, [bound.to_bits()]),
+            );
+        }
+        oi_kit_inference_nn::arithmetic::ordered_f32::divided_tanh_cap(input, bound, context)
+    }
+
+    fn scalar_f32_activation(
+        input: &Self,
+        activation: oi_kit_inference_nn::arithmetic::ScalarF32Activation,
+        context: &Self::Context,
+    ) -> Result<Self, Error> {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if input.value.device().is_metal()
+            && input.value.elem_count() != 0
+            && input.value.dtype() == DType::F32
+        {
+            use oi_kit_inference_nn::arithmetic::ScalarF32Activation;
+            let launch = |name| {
+                crate::metal::Launch::ordered(
+                    name,
+                    input.value.shape(),
+                    input.value.elem_count(),
+                    1,
+                )
+            };
+            return Self::wrap(match activation {
+                ScalarF32Activation::PairedTanh => {
+                    launch("of32_paired_tanh").unary(&input.value, [])
+                }
+                ScalarF32Activation::Sigmoid => launch("of32_activation").unary(&input.value, [1]),
+                ScalarF32Activation::Tanh => launch("of32_activation").unary(&input.value, [0]),
+            });
+        }
+        activation.apply(input, context)
+    }
+
+    fn ordered_f32_softcapped_silu(
+        gate: &Self,
+        up: &Self,
+        gate_cap: f32,
+        up_cap: f32,
+        context: &Self::Context,
+    ) -> Result<Self, Error> {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if gate.value.device().is_metal()
+            && gate.value.elem_count() != 0
+            && gate.shape() == up.shape()
+            && gate.value.dtype() == DType::F32
+            && up.value.dtype() == DType::F32
+            && [gate_cap, up_cap]
+                .into_iter()
+                .all(|cap| cap.is_finite() && cap > 0.0)
+        {
+            return Self::wrap(
+                crate::metal::Launch::ordered(
+                    "of32_softcap",
+                    gate.value.shape(),
+                    gate.value.elem_count(),
+                    1,
+                )
+                .binary(
+                    &gate.value,
+                    &up.value,
+                    [gate_cap, up_cap, gate_cap.recip(), up_cap.recip()].map(f32::to_bits),
+                ),
+            );
+        }
+        oi_kit_inference_nn::arithmetic::ordered_f32::softcapped_silu(
+            gate, up, gate_cap, up_cap, context,
+        )
+    }
+
+    fn ordered_f32_sum_last(input: &Self, context: &Self::Context) -> Result<Self, Error> {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if input.value.device().is_metal()
+            && input.value.elem_count() != 0
+            && input.value.dtype() == DType::F32
+            && !input.shape().is_empty()
+        {
+            let width = *input.shape().last().unwrap();
+            let mut dims = input.value.dims().to_vec();
+            *dims.last_mut().unwrap() = 1;
+            return Self::wrap(
+                crate::metal::Launch::ordered(
+                    "of32_sum",
+                    &dims.into(),
+                    input.value.elem_count() / width as usize,
+                    1,
+                )
+                .unary(&input.value, [width as u32]),
+            );
+        }
+        oi_kit_inference_nn::arithmetic::ordered_f32::sum_last(input, context)
+    }
+
+    fn ordered_f32_l2_clip(
+        input: &Self,
+        gain: Option<&Self>,
+        threshold: f32,
+        epsilon: f32,
+        arithmetic: oi_kit_inference_nn::L2ClipArithmetic,
+        output: TensorElementType,
+        context: &Self::Context,
+    ) -> Result<Self, Error> {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if input.value.device().is_metal()
+            && input.value.elem_count() != 0
+            && !input.shape().is_empty()
+            && gain.is_none_or(|g| g.value.elem_count() != 0)
+        {
+            use oi_kit_inference_nn::L2ClipArithmetic;
+            let mut x = input.cast_float(TensorElementType::F32, context)?;
+            if let Some(g) = gain {
+                x = x.multiply(&g.cast_float(TensorElementType::F32, context)?, context)?;
+            }
+            let width = *x.shape().last().unwrap() as usize;
+            let mode = match arithmetic {
+                L2ClipArithmetic::Serial => 0,
+                L2ClipArithmetic::FourLane => 1,
+                L2ClipArithmetic::Blocked => 2,
+            };
+            return Self::wrap(
+                crate::metal::Launch::ordered(
+                    "of32_clip",
+                    x.value.shape(),
+                    32,
+                    x.value.elem_count() / width,
+                )
+                .unary(
+                    &x.value,
+                    [width as u32, mode, threshold.to_bits(), epsilon.to_bits()],
+                ),
+            )?
+            .cast_float(output, context);
+        }
+        oi_kit_inference_nn::arithmetic::ordered_f32::l2_clip(
+            input, gain, threshold, epsilon, arithmetic, output, context,
+        )
+    }
+
     fn sum_axis(value: &Self, dim: i32, keep_dims: bool, _: &Self::Context) -> Result<Self, Error> {
         let dim = value.axis(dim)?;
         let sum = |input: &NativeTensor| {

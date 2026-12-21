@@ -351,6 +351,10 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-backend-candle/src/ordered.metal",
+      "all": true
+    },
+    {
       "prefix": "oi-kit-inference-backend-candle/",
       "all": true
     },

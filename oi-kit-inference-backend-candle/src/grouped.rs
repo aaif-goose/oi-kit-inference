@@ -83,7 +83,7 @@ impl CandleSelector {
             transformed = CandleTensor::wrap(transformed.value.to_dtype(DType::F32))?;
         }
         let projected = if self.spec.uses_ordered_f32_routing() {
-            let value = oi_kit_inference_nn::arithmetic::ordered_f32::project_rows(
+            let value = <CandleNeuralBackend as oi_kit_inference_nn::NeuralBackend>::ordered_f32_projection(
                 &transformed.cast_float(oi_kit_inference_nn::TensorElementType::F32, context)?,
                 &self
                     .projection
@@ -122,8 +122,11 @@ impl CandleSelector {
         );
         let projected = CandleTensor::wrap(projected.value.to_dtype(dtype))?;
         if self.spec.uses_ordered_f32_routing() {
-            return oi_kit_inference_nn::arithmetic::ScalarF32Activation::Sigmoid
-                .apply(&projected, context);
+            return CandleTensor::scalar_f32_activation(
+                &projected,
+                oi_kit_inference_nn::arithmetic::ScalarF32Activation::Sigmoid,
+                context,
+            );
         }
         match self.spec.selection().scoring() {
             GroupScoring::Softmax if dtype == DType::F32 => {
