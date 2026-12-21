@@ -210,14 +210,16 @@ starts after host resizing and normalization. The publisher model consumes
 the same patch tensors, with eight image and two video placeholders.
 The continuation is teacher-forced with IDs `100,200,300,400`.
 
-Both MLX CPU runs match the five greedy decisions. **Both fail the absolute
-score tolerance of 0.0002** with zero relative tolerance. Each comparison
-covers 1,010,240 scores.
+The MLX CPU row-major FP32 affine uses the bias as the initial accumulator
+for dense and streamed weight-only vision projections. The latter consumes
+decoded blocks directly. Both released pairs match all five greedy decisions
+and pass all 1,010,240 scores at absolute tolerance 0.0002 and zero
+relative tolerance.
 
 | Target | Greedy IDs | Maximum absolute error | Scores outside tolerance |
 | --- | --- | --- | --- |
-| BF16 | 1106, 858, 100, 858, 198 | 0.00022149 | 1 |
-| Q4_K with official projector | 19, 858, 100, 858, 198 | 0.00069857 | 75,747 |
+| BF16 | 1106, 858, 100, 858, 198 | 0.00008535 | 0 |
+| Q4_K with official projector | 19, 858, 100, 858, 198 | 0.00013208 | 0 |
 
 Use the [publisher source setup](../validation/VALIDATION.md) for the
 generated checkpoint environment. Set `OUT` to a new absolute path outside
