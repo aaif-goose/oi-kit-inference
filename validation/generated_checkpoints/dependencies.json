@@ -1,6 +1,10 @@
 {
   "rules": [
     {
+      "path": "Cargo.toml",
+      "all": true
+    },
+    {
       "prefix": "validation/generated_checkpoints/",
       "all": true
     },
