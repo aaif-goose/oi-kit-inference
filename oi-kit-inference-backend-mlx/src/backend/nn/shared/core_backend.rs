@@ -114,6 +114,34 @@ impl CheckpointParameterBackend for MlxNeuralBackend {
         Ok(weight.clone())
     }
 
+    fn validate_bind_with_layout(
+        parameter: &Self::Parameter,
+        weight: &Self::MaterializedWeight,
+        layout: oi_kit_inference_nn::ParameterStorageLayout,
+    ) -> Result<(), Self::ParameterError> {
+        if layout == oi_kit_inference_nn::ParameterStorageLayout::BlockProjectionRows
+            && weight.as_array().dtype() == safemlx::Dtype::Uint8
+            && weight.as_array().ndim() == 3
+        {
+            let shape = weight
+                .as_array()
+                .shape()
+                .iter()
+                .map(|&n| n as usize)
+                .collect::<Vec<_>>();
+            if let Some([rows, width]) =
+                oi_kit_inference_checkpoint::recipe::BlockEncoding::projection_shape(&shape)
+            {
+                if parameter.as_array().shape() == [rows as i32, width as i32]
+                    && parameter.as_array().dtype().is_float()
+                {
+                    return Ok(());
+                }
+            }
+        }
+        Self::validate_bind(parameter, weight)
+    }
+
     fn validate_bind(
         parameter: &Self::Parameter,
         weight: &Self::MaterializedWeight,
@@ -193,6 +221,20 @@ impl NeuralBackend for MlxNeuralBackend {
         module.nvfp4_outer_factor = spec.format.nvfp4_outer_factor();
         let mut topology = parameter_topology(&module, spec.weight, spec.bias, &spec.format)?;
         if spec.format.encoding() == oi_kit_inference_checkpoint::LinearFormat::Dense
+            && spec.format.arithmetic() == oi_kit_inference_nn::LinearArithmetic::RowMajorAffine
+            && module.bias.as_ref().is_none()
+            && context
+                .get_device()
+                .and_then(|d| d.get_type())
+                .map_err(ComputeError::classified)?
+                == safemlx::DeviceType::Cpu
+        {
+            if let Some(weight) = topology.get_mut("weight") {
+                weight.storage_layout =
+                    oi_kit_inference_nn::ParameterStorageLayout::BlockProjectionRows;
+            }
+        }
+        if spec.format.encoding() == oi_kit_inference_checkpoint::LinearFormat::Dense
             && spec.format.compute_element() == Some(oi_kit_inference_nn::TensorElementType::Bf16)
         {
             if let Some(weight) = topology.get_mut("weight").filter(|weight| {
@@ -223,7 +265,18 @@ impl NeuralBackend for MlxNeuralBackend {
         })
     }
 
-    fn embedding(spec: EmbeddingSpec, context: &Stream) -> Result<MlxEmbedding, ComputeError> {
+    fn embedding(mut spec: EmbeddingSpec, context: &Stream) -> Result<MlxEmbedding, ComputeError> {
+        if spec.f32_lookup
+            && spec.format.encoding() == oi_kit_inference_checkpoint::LinearFormat::Dense
+            && context
+                .get_device()
+                .and_then(|d| d.get_type())
+                .map_err(ComputeError::classified)?
+                == safemlx::DeviceType::Cpu
+        {
+            spec.weight.storage_layout =
+                oi_kit_inference_nn::ParameterStorageLayout::BlockProjectionRows;
+        }
         let mut module = compute(common::linear::unloaded_embedding(
             spec.vocabulary,
             spec.dimensions,

@@ -505,3 +505,59 @@ pub(crate) fn explicit_rotary(
         });
     Tensor::from_vec(values, input.shape(), input.device())?.to_dtype(input.dtype())
 }
+
+/// Each worker decodes one output row at a time and reuses it across
+/// input tokens. Keep the same ordered FMAs as the BF16 row projection.
+pub(crate) fn project_block_rows(input: &Tensor, weight: &Tensor) -> Result<Tensor> {
+    use oi_kit_inference_checkpoint::recipe::BlockEncoding;
+    let Some([outputs, width]) = BlockEncoding::projection_shape(weight.dims()) else {
+        candle_core::bail!("invalid packed projection shape")
+    };
+    let mut shape = input.dims().to_vec();
+    if shape.last() != Some(&width) || input.elem_count() == 0 {
+        candle_core::bail!("invalid packed projection input");
+    }
+    *shape.last_mut().expect("checked final axis") = outputs;
+    let input = input.to_dtype(DType::F32)?.contiguous()?;
+    let (xs, xl) = input.storage_and_layout();
+    let (ws, wl) = weight.storage_and_layout();
+    let (Storage::Cpu(CpuStorage::F32(x)), Storage::Cpu(CpuStorage::U8(w))) = (&*xs, &*ws) else {
+        candle_core::bail!("packed row projection requires CPU storage");
+    };
+    let x = &x[xl.start_offset()..xl.start_offset() + input.elem_count()];
+    let Some((start, end)) = wl.contiguous_offsets() else {
+        candle_core::bail!("expected contiguous packed matrix");
+    };
+    let w = &w[start..end];
+    let tokens = x.len() / width;
+    let mut result =
+        vec![
+            0f32;
+            tokens
+                .checked_mul(outputs)
+                .ok_or_else(|| candle_core::Error::Msg("projection size overflow".into()))?
+        ];
+    let group_bytes = weight.dims()[2];
+    let stride = w.len() / outputs;
+    result
+        .par_chunks_mut(tokens)
+        .zip(w.par_chunks_exact(stride))
+        .try_for_each_init(
+            || vec![0f32; width],
+            |row, (out, codes)| -> Result<()> {
+                BlockEncoding::projection_tile(group_bytes, codes, row)
+                    .map_err(candle_core::Error::wrap)?;
+                for (dest, features) in out.iter_mut().zip(x.chunks_exact(width)) {
+                    *dest = features
+                        .iter()
+                        .zip(row.iter())
+                        .fold(0., |acc, (&v, &w)| v.mul_add(w, acc));
+                }
+                Ok(())
+            },
+        )?;
+    Tensor::from_vec(result, (outputs, tokens), input.device())?
+        .t()?
+        .contiguous()?
+        .reshape(shape)
+}

@@ -41,6 +41,34 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-runtime/src/parameter.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-runtime/src/exact_parameter_materialization/reads.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-core/src/checkpoint_mechanisms.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-nn/src/weighted_embedding.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/shared/core_backend.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-mlx/src/backend/runtime/residency/manager/materialization.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-mlx/src/backend/runtime/residency/manager/transfer.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-runtime/src/cache/resident_persistence.rs",
       "all": true
     },

@@ -218,6 +218,22 @@ impl ParameterReadScope for CandleWeightRead<'_> {
     ) -> Result<Self::Pending, Self::Error> {
         self.context.submit_direct(reads)
     }
+    fn submit_with_layout(
+        &mut self,
+        name: &str,
+        input: ParameterReadInput<'_>,
+        layout: ParameterStorageLayout,
+    ) -> Result<Self::Pending, Self::Error> {
+        if let Some((shape, bytes)) = input.projection_rows(layout)? {
+            let value = CandleTensor::wrap(candle_core::Tensor::from_vec(
+                bytes,
+                shape.as_slice(),
+                &self.context.device,
+            ))?;
+            return Ok(vec![value]);
+        }
+        self.submit_ordinary(name, input)
+    }
     fn submit_ordinary(
         &mut self,
         name: &str,
@@ -239,7 +255,7 @@ fn realized_copy(
     tier: MemoryTier,
     direction: TransferDirection,
 ) -> Result<RealizedResidencyCopy<CandleWeightCopy>, ParameterReadError> {
-    let bytes = request
+    let capacity = request
         .bindings
         .iter()
         .filter(|binding| !binding.is_alias())
@@ -249,7 +265,28 @@ fn realized_copy(
                 .ok_or_else(|| BackendFailure::invalid_input("realized parameter is missing"))?;
             let size =
                 tensor.value.elem_count() as u64 * tensor.value.dtype().size_in_bytes() as u64;
-            if size != binding.expected_bytes() {
+            let logical = if binding.storage_layout() == ParameterStorageLayout::BlockProjectionRows
+                && tensor.value.dtype() == candle_core::DType::U8
+                && tensor.value.rank() == 3
+            {
+                let [rows, width] =
+                    oi_kit_inference_checkpoint::recipe::BlockEncoding::projection_shape(
+                        tensor.value.dims(),
+                    )
+                    .ok_or_else(|| {
+                        BackendFailure::invalid_input("invalid packed projection shape")
+                    })?;
+                (rows as u64)
+                    .checked_mul(width as u64)
+                    .and_then(|n| n.checked_mul(2))
+                    .filter(|&n| n >= size)
+                    .ok_or_else(|| {
+                        BackendFailure::invalid_input("invalid packed projection size")
+                    })?
+            } else {
+                size
+            };
+            if logical != binding.expected_bytes() {
                 return Err(BackendFailure::invalid_input(
                     "realized parameter extent differs from the binding",
                 )
@@ -259,7 +296,7 @@ fn realized_copy(
                 .checked_add(size)
                 .ok_or_else(|| BackendFailure::invalid_input("parameter copy size overflow").into())
         })?;
-    if bytes != request.logical_bytes || bytes > request.reserved_capacity {
+    if capacity > request.logical_bytes || capacity > request.reserved_capacity {
         return Err(BackendFailure::invalid_input(
             "realized parameter copy exceeds its admitted extent",
         )
@@ -271,8 +308,8 @@ fn realized_copy(
             tier,
             weights: Arc::new(tensors),
         },
-        capacity: bytes,
-        bytes,
+        capacity,
+        bytes: request.logical_bytes,
         direction,
     })
 }

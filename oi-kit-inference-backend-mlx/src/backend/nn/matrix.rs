@@ -1500,3 +1500,87 @@ pub(super) fn project_banks(
             .map(Some)
     })
 }
+
+/// Project directly from encoded storage. On CPU the portable path
+/// accumulates input columns in order, preserving FP32 rounding before
+/// the next activation grid. Apple INT4 uses bounded aligned BLAS tiles.
+pub(crate) fn block_row_projection(
+    input: &Array,
+    weight: &Array,
+    stream: &Stream,
+) -> Result<Array, Exception> {
+    use oi_kit_inference_checkpoint::recipe::BlockEncoding;
+    let dimensions = weight
+        .shape()
+        .iter()
+        .map(|&n| n as usize)
+        .collect::<Vec<_>>();
+    let invalid = || Exception::custom("invalid packed projection shape");
+    let [rows, width] = BlockEncoding::projection_shape(&dimensions).ok_or_else(invalid)?;
+    if input.ndim() == 0 || input.dim(-1) as usize != width || input.size() == 0 {
+        return Err(invalid());
+    }
+    let tokens = input.size() / width;
+    let mut shape = input.shape().to_vec();
+    *shape.last_mut().ok_or_else(invalid)? = weight.dim(0);
+    let x = input.contiguous(false, stream)?.into_evaluated()?;
+    let w = weight.clone().into_evaluated()?;
+    let bytes = w
+        .try_as_cow::<u8>()
+        .map_err(|e| Exception::custom(e.to_string()))?;
+    let input = x.as_slice::<f32>();
+    let stride = dimensions[1] * dimensions[2];
+    let len = tokens.checked_mul(rows).ok_or_else(invalid)?;
+    #[cfg(target_vendor = "apple")]
+    if dimensions[2] != 12 {
+        let mut result = vec![0.; len];
+        let tile_rows = (AFFINE_TILE_ELEMENTS / width).max(1).min(rows);
+        let mut scratch = vec![0f32; tile_rows * width + 15];
+        let alignment = scratch.as_ptr().align_offset(64);
+        for start in (0..rows).step_by(tile_rows) {
+            let count = tile_rows.min(rows - start);
+            let tile = &mut scratch[alignment..alignment + count * width];
+            BlockEncoding::projection_tile(
+                dimensions[2],
+                &bytes[start * stride..(start + count) * stride],
+                tile,
+            )
+            .map_err(|e| Exception::custom(e.to_string()))?;
+            let scores = safemlx::ops::aligned_f32_projection(input, tile, width, false)?;
+            for (dst, src) in result
+                .chunks_exact_mut(rows)
+                .zip(scores.chunks_exact(count))
+            {
+                dst[start..start + count].copy_from_slice(src);
+            }
+        }
+        return Ok(Array::from_slice(&result, &shape));
+    }
+
+    use rayon::prelude::*;
+    let mut result = vec![0f32; len];
+    result
+        .par_chunks_mut(tokens)
+        .zip(bytes.par_chunks_exact(stride))
+        .try_for_each_init(
+            || vec![0f32; width],
+            |row, (scores, codes)| {
+                BlockEncoding::projection_tile(dimensions[2], codes, row)?;
+                for (score, x) in scores.iter_mut().zip(input.chunks_exact(width)) {
+                    *score = x
+                        .iter()
+                        .zip(row.iter())
+                        .fold(0., |sum, (&a, &b)| a.mul_add(b, sum));
+                }
+                Ok::<_, oi_kit_inference_checkpoint::store::StoreError>(())
+            },
+        )
+        .map_err(|e| Exception::custom(e.to_string()))?;
+    let transposed = Array::from_slice(
+        &result,
+        &[weight.dim(0), i32::try_from(tokens).map_err(|_| invalid())?],
+    );
+    transposed
+        .transpose_axes(&[1, 0], stream)?
+        .reshape(&shape, stream)
+}

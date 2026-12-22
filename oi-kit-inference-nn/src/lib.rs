@@ -678,6 +678,10 @@ pub enum ParameterStorageLayout {
     TransposedMatrix,
     /// Row projection whose immutable weight may also have a budgeted prefill layout.
     ProjectionRows,
+    /// A bias-free immutable projection accepting complete four-bit groups
+    /// in [output, input groups, bytes per group] storage. Its logical
+    /// shape and admission budget remain those of the BF16 matrix.
+    BlockProjectionRows,
 }
 
 /// Complete logical declaration for one parameter slot.
@@ -7060,9 +7064,9 @@ pub trait Tensor: Clone + Debug + Sized + 'static {
         Ok(false)
     }
 
-    /// Reads the committed packed bytes in logical order, without widening
-    /// the cache to floating point. Required when host_fractional_rows is true.
-    fn with_fractional_rows<R>(
+    /// Reads packed U8 storage in logical order, without widening
+    /// to floating point. Required when host_fractional_rows is true.
+    fn with_packed_bytes<R>(
         &self,
         _context: &Self::Context,
         _read: impl FnOnce(&[u8]) -> Result<R, Error>,

@@ -40,13 +40,24 @@ raw embeddings and vocabulary scores. Draft scores bypass the target final
 normalization, multiplier and tanh cap. Verification applies the target's
 ordinary readout and only verified output reaches the caller.
 
-Packed SafeTensors recipes decode selected matrix rows to BF16 on the host.
-Contiguous operands borrow their checkpoint leases directly. Disjoint groups
-in large matrices can decode concurrently into a single output buffer.
-For a complete block conversion on non-CUDA MLX, that buffer is the
-native BF16 array. Nested layout transforms use intermediate leases.
-Budget for the decoded matrices and conversion workspace. The INT4 target
-rounds projection inputs to a symmetric per-token INT8 grid. Global K and V
+MLX on Apple CPUs and Candle CPU retain complete four-bit projection
+rows for bias-free row-major linears and FP32 embedding lookups in
+device-resident parameter units. INT4 uses 128 bytes of codes and two
+binary16 companions per 256 weights. NVFP4 uses eight bytes of codes
+and the combined FP32 scale per 16 weights. Conversion checks each
+decoded value for finite BF16 representation. Lookups gather codes
+before decoding. Projections round to BF16 as they expand a row per
+Candle worker or a bounded tile of at most 262,144 FP32 elements
+(or one complete row) for MLX. The residency ledger publishes packed
+capacity. Cold admission retains the BF16 upper bound.
+
+Other devices, host-staged matrices, nested transforms such as
+unaligned column selections, and other matrix formats can use dense
+BF16 storage. Contiguous operands borrow checkpoint leases. Complete
+dense block conversions on non-CUDA MLX initialize the native array
+directly. Budget for dense fallbacks and conversion workspace.
+
+The INT4 target rounds projection inputs to a symmetric per-token INT8 grid. Global K and V
 use fractional Q4 groups of 32 before cache insertion. MLX and Candle CPU
 store each resident full-attention group as 16 code bytes and two FP16
 values for scale and offset. A 128-channel head occupies 80 bytes per key or value.

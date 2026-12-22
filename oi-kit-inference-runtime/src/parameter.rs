@@ -1655,7 +1655,9 @@ where
                 });
                 return;
             };
-            if let Err(error) = B::validate_bind(parameter, weight) {
+            if let Err(error) =
+                B::validate_bind_with_layout(parameter, weight, metadata.storage_layout)
+            {
                 self.error = Some(ParameterOrchestrationError::Backend(error));
             }
         }

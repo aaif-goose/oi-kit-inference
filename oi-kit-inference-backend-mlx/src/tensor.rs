@@ -475,7 +475,7 @@ impl Tensor for MlxTensor {
     fn host_fractional_rows(context: &Stream) -> Result<bool, Error> {
         Ok(backend(backend(context.get_device())?.get_type())? == safemlx::DeviceType::Cpu)
     }
-    fn with_fractional_rows<R>(
+    fn with_packed_bytes<R>(
         &self,
         _: &Stream,
         read: impl FnOnce(&[u8]) -> Result<R, Error>,
