@@ -196,6 +196,23 @@ pub struct CandleWeightRead<'a> {
     context: CandleContext,
 }
 
+fn read_weight(
+    context: &mut CandleContext,
+    name: &str,
+    input: ParameterReadInput<'_>,
+    layout: ParameterStorageLayout,
+) -> Result<Vec<CandleTensor>, ParameterReadError> {
+    if let Some((shape, bytes)) = input.projection_rows(layout)? {
+        let value = CandleTensor::wrap(candle_core::Tensor::from_vec(
+            bytes,
+            shape.as_slice(),
+            &context.device,
+        ))?;
+        return Ok(vec![value]);
+    }
+    context.submit_ordinary(name, input)
+}
+
 impl ParameterReadScope for CandleWeightRead<'_> {
     type DirectRead = EncodedRecipeRead;
     type Value = CandleTensor;
@@ -224,15 +241,7 @@ impl ParameterReadScope for CandleWeightRead<'_> {
         input: ParameterReadInput<'_>,
         layout: ParameterStorageLayout,
     ) -> Result<Self::Pending, Self::Error> {
-        if let Some((shape, bytes)) = input.projection_rows(layout)? {
-            let value = CandleTensor::wrap(candle_core::Tensor::from_vec(
-                bytes,
-                shape.as_slice(),
-                &self.context.device,
-            ))?;
-            return Ok(vec![value]);
-        }
-        self.submit_ordinary(name, input)
+        read_weight(&mut self.context, name, input, layout)
     }
     fn submit_ordinary(
         &mut self,
@@ -347,7 +356,7 @@ impl ResidencyCopyScope for CandleWeightRead<'_> {
         input: ParameterReadInput<'_>,
     ) -> Result<CandleTensor, Self::Error> {
         let mut host = CandleContext::cpu();
-        host.submit_ordinary(binding.name(), input)?
+        read_weight(&mut host, binding.name(), input, binding.storage_layout())?
             .pop()
             .ok_or_else(|| {
                 BackendFailure::invalid_input("host parameter read produced no tensor").into()

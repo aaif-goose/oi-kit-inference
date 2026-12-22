@@ -15,6 +15,54 @@ impl Retention for HostMaterialization {
     fn observe(&self, _: Status) {}
 }
 
+pub(super) fn packed_projection(
+    input: &ParameterReadInput<'_>,
+    layout: oi_kit_inference_nn::ParameterStorageLayout,
+) -> Result<Option<Array>, ResidencyError> {
+    if let Some((shape, bytes)) = input.projection_rows(layout)? {
+        let shape = shape
+            .into_iter()
+            .map(i32::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| ResidencyError::ArithmeticOverflow {
+                context: "packed projection dimensions",
+            })?;
+        return Ok(Some(Array::from_slice(&bytes, &shape)));
+    }
+    Ok(None)
+}
+
+// Check the logical BF16 extent independently of physical storage in either tier.
+fn binding_payload(array: &Array, binding: &WeightBinding) -> Result<u64, ResidencyError> {
+    let bytes = u64::try_from(array.nbytes()).map_err(|_| ResidencyError::ArithmeticOverflow {
+        context: "array byte conversion",
+    })?;
+    // Validate logical geometry before publishing the physical extent.
+    if binding.storage_layout() == oi_kit_inference_nn::ParameterStorageLayout::BlockProjectionRows
+        && array.dtype() == safemlx::Dtype::Uint8
+        && array.ndim() == 3
+    {
+        let dimensions = array
+            .shape()
+            .iter()
+            .map(|&n| n as usize)
+            .collect::<Vec<_>>();
+        let [rows, width] =
+            oi_kit_inference_checkpoint::recipe::BlockEncoding::projection_shape(&dimensions)
+                .ok_or(ResidencyError::StatePoisoned)?;
+        let expected = (rows as u64)
+            .checked_mul(width as u64)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or(ResidencyError::StatePoisoned)?;
+        if expected != binding.expected_bytes() || bytes > expected {
+            return Err(ResidencyError::StatePoisoned);
+        }
+    } else if bytes != binding.expected_bytes() {
+        return Err(ResidencyError::StatePoisoned);
+    }
+    Ok(bytes)
+}
+
 pub(super) fn materialize_host_buffer(
     id: &OffloadUnitId,
     binding: &WeightBinding,
@@ -22,21 +70,27 @@ pub(super) fn materialize_host_buffer(
     context: &MlxParameterMaterializationContext,
 ) -> Result<Arc<ResidentHostAllocation>, ResidencyError> {
     let source_stream = context.source_stream();
-    let (array, sources) = match input {
-        ParameterReadInput::Recipe(recipe, source) => recipe
-            .prepare_materialization(source, context)
-            .map_err(|source| ResidencyError::Recipe {
-                binding: binding.name().to_owned(),
-                source,
-            })?
-            .into_parts(),
-        ParameterReadInput::Lease(lease) => {
-            let pending = context
-                .weight_lease(lease)?
-                .prepare_materialization(source_stream, source_stream)?;
-            (pending.output().clone(), vec![pending])
+    let (array, sources) = if let Some(array) = packed_projection(&input, binding.storage_layout())?
+    {
+        (array, Vec::new())
+    } else {
+        match input {
+            ParameterReadInput::Recipe(recipe, source) => recipe
+                .prepare_materialization(source, context)
+                .map_err(|source| ResidencyError::Recipe {
+                    binding: binding.name().to_owned(),
+                    source,
+                })?
+                .into_parts(),
+            ParameterReadInput::Lease(lease) => {
+                let pending = context
+                    .weight_lease(lease)?
+                    .prepare_materialization(source_stream, source_stream)?;
+                (pending.output().clone(), vec![pending])
+            }
         }
     };
+    let payload = binding_payload(&array, binding)?;
     let mut retained = Recovery::begin(HostMaterialization {
         array,
         _sources: sources,
@@ -92,11 +146,11 @@ pub(super) fn materialize_host_buffer(
     .map_err(|_| ResidencyError::ArithmeticOverflow {
         context: "host-buffer byte conversion",
     })?;
-    if actual != binding.expected_bytes() {
+    if actual != payload {
         return Err(ResidencyError::BindingByteMismatch {
             id: id.clone(),
             binding: binding.name().to_owned(),
-            expected_bytes: binding.expected_bytes(),
+            expected_bytes: payload,
             actual_bytes: actual,
         });
     }
@@ -153,36 +207,7 @@ pub(super) fn arrays_nbytes(
             let array = arrays
                 .get(binding.name())
                 .ok_or(ResidencyError::StatePoisoned)?;
-            let bytes =
-                u64::try_from(array.nbytes()).map_err(|_| ResidencyError::ArithmeticOverflow {
-                    context: "array byte conversion",
-                })?;
-            // Validate logical geometry before publishing the physical extent.
-            if binding.storage_layout()
-                == oi_kit_inference_nn::ParameterStorageLayout::BlockProjectionRows
-                && array.dtype() == safemlx::Dtype::Uint8
-                && array.ndim() == 3
-            {
-                let dimensions = array
-                    .shape()
-                    .iter()
-                    .map(|&n| n as usize)
-                    .collect::<Vec<_>>();
-                let [rows, width] =
-                    oi_kit_inference_checkpoint::recipe::BlockEncoding::projection_shape(
-                        &dimensions,
-                    )
-                    .ok_or(ResidencyError::StatePoisoned)?;
-                let expected = (rows as u64)
-                    .checked_mul(width as u64)
-                    .and_then(|n| n.checked_mul(2))
-                    .ok_or(ResidencyError::StatePoisoned)?;
-                if expected != binding.expected_bytes() || bytes > expected {
-                    return Err(ResidencyError::StatePoisoned);
-                }
-            } else if bytes != binding.expected_bytes() {
-                return Err(ResidencyError::StatePoisoned);
-            }
+            let bytes = binding_payload(array, binding)?;
             total
                 .checked_add(bytes)
                 .ok_or(ResidencyError::ArithmeticOverflow {
@@ -235,7 +260,7 @@ pub fn host_capacity_upper_bound_for_bindings(
         })
 }
 
-pub(super) fn host_buffers_nbytes(
+pub(super) fn host_logical_bytes(
     buffers: &ResidentHostBuffers,
     bindings: &[WeightBinding],
 ) -> Result<u64, ResidencyError> {
@@ -243,24 +268,12 @@ pub(super) fn host_buffers_nbytes(
         .iter()
         .filter(|binding| !binding.is_alias())
         .try_fold(0u64, |total, binding| {
-            let buffer = buffers
-                .buffers
-                .get(binding.name())
-                .ok_or(ResidencyError::StatePoisoned)?;
-            let bytes =
-                u64::try_from(
-                    buffer
-                        .buffer
-                        .nbytes()
-                        .map_err(|source| ResidencyError::Mlx {
-                            id: internal_id(),
-                            operation: "host-buffer byte inspection",
-                            source,
-                        })?,
-                )
-                .map_err(|_| ResidencyError::ArithmeticOverflow {
-                    context: "host-buffer byte conversion",
-                })?;
+            // The producer checks the exact transfer size before freezing each
+            // buffer. The plan tracks logical bytes and charges capacity separately.
+            if !buffers.buffers.contains_key(binding.name()) {
+                return Err(ResidencyError::StatePoisoned);
+            }
+            let bytes = binding.expected_bytes();
             total
                 .checked_add(bytes)
                 .ok_or(ResidencyError::ArithmeticOverflow {

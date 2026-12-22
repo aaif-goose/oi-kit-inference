@@ -620,15 +620,7 @@ impl ParameterReadScope for NativeResidencyReadScope<'_> {
         input: ParameterReadInput<'_>,
         layout: oi_kit_inference_nn::ParameterStorageLayout,
     ) -> Result<Self::Pending, Self::Error> {
-        if let Some((shape, bytes)) = input.projection_rows(layout)? {
-            let shape = shape
-                .into_iter()
-                .map(i32::try_from)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|_| ResidencyError::ArithmeticOverflow {
-                    context: "packed projection dimensions",
-                })?;
-            let weight = Array::from_slice(&bytes, &shape);
+        if let Some(weight) = packed_projection(&input, layout)? {
             self.transfer_resources()
                 .retained_arrays
                 .push(weight.clone());
@@ -783,7 +775,7 @@ impl ResidencyCopyScope for NativeResidencyReadScope<'_> {
             owner: host_resources::identity("mlx.resident_host_owner"),
             buffers,
         };
-        let logical = host_buffers_nbytes(&buffers, &request.bindings)?;
+        let logical = host_logical_bytes(&buffers, &request.bindings)?;
         if logical != request.logical_bytes {
             return Err(ResidencyError::UnitByteMismatch {
                 id: request.id.clone(),

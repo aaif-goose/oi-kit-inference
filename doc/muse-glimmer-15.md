@@ -42,7 +42,8 @@ ordinary readout and only verified output reaches the caller.
 
 MLX on Apple CPUs and Candle CPU retain complete four-bit projection
 rows for bias-free row-major linears and FP32 embedding lookups in
-device-resident parameter units. INT4 uses 128 bytes of codes and two
+both host-staged and device-resident parameter units. Transfers preserve
+the packed shape and encoding. INT4 uses 128 bytes of codes and two
 binary16 companions per 256 weights. NVFP4 uses eight bytes of codes
 and the combined FP32 scale per 16 weights. Conversion checks each
 decoded value for finite BF16 representation. Lookups gather codes
@@ -51,7 +52,7 @@ Candle worker or a bounded tile of at most 262,144 FP32 elements
 (or one complete row) for MLX. The residency ledger publishes packed
 capacity. Cold admission retains the BF16 upper bound.
 
-Other devices, host-staged matrices, nested transforms such as
+Other devices, nested transforms such as
 unaligned column selections, and other matrix formats can use dense
 BF16 storage. Contiguous operands borrow checkpoint leases. Complete
 dense block conversions on non-CUDA MLX initialize the native array
@@ -145,7 +146,10 @@ four cached steps. The first step fills the resident 128-position allocation
 and the next grows it. Both prompts include image and video IDs without
 attached features. Glimmer substitutes embedding row zero for those IDs
 before inserting any projected features. The draft's raw embedding lookup
-continues to read the original table. The INT4 case saves the populated
+continues to read the original table. For both four-bit text cases, CPU runs
+compare the final prefill row and four
+cached rows under a one-layer device window with fully resident scores.
+The INT4 case saves the populated
 127-token prefix to a directory, resets the live session, restores the
 prefix and compares all four continuation rows with uninterrupted decoding.
 It repeats the comparison for the final two steps after restoring 129
