@@ -61,9 +61,10 @@ The INT4 target rounds projection inputs to a symmetric per-token INT8 grid. Glo
 use fractional Q4 groups of 32 before cache insertion. MLX and Candle CPU
 store each resident full-attention group as 16 code bytes and two FP16
 values for scale and offset. A 128-channel head occupies 80 bytes per key or value.
-For causal FP32 batches of up to 16 tokens, MLX CPU and Candle CPU
-read packed K and V in 32-channel groups and reuse a single score row.
-Longer prefills, explicit masks, activation observers and other devices
+For causal FP32 prefill and decode, MLX CPU and Candle CPU read K and V
+in 32-channel groups. Each group serves up to eight query rows at once.
+Scratch holds one score row per query in that batch, including a single
+row for ordinary decode. Explicit masks, activation observers and other devices
 use floating history views. Allow space for those views when sizing the
 cache. In-memory forks preserve the encoding. Prompt-cache export
 decodes one page of at most 128 positions per transfer, preserving the

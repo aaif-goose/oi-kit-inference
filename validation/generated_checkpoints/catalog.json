@@ -15754,6 +15754,7 @@
       "recipe": "muse-glimmer-15-text-int4",
       "reference_inputs": ["image", "video", "video-sampled", "text"],
       "tags": [
+        "fractional-kv-prefill",
         "packed-projection-rows",
         "prompt-cache-restore",
         "multi-page-restore",
@@ -15895,6 +15896,7 @@
         "draft-accept"
       ],
       "tags": [
+        "fractional-kv-prefill",
         "packed-projection-rows",
         "muse-checkpoint",
         "muse-glimmer-15",

@@ -238,10 +238,9 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> At
         let fractional = self.package == Some(Package::Fractional) && self.window.is_none();
         instrumentation.observe("attention.queries", &queries)?;
         let mut cache = cache;
-        // Short causal batches can consume the packed history directly.
+        // Causal batches can consume the packed history directly.
         // Explicit masks and observers require the ordinary logical views.
         let packed = if fractional
-            && sequence <= 16
             && explicit_mask.is_none()
             && !instrumentation.observed()
             && self.arithmetic == oi_kit_inference_nn::AttentionArithmetic::InputScores
