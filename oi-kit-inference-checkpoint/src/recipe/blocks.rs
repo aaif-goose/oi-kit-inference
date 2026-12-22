@@ -82,6 +82,48 @@ impl BlockEncoding {
         inputs: &[Recipe],
         source: &dyn CheckpointSource,
     ) -> Result<CheckpointLease, StoreError> {
+        let (meta, output) = self.metadata(inputs, source)?;
+        let size = usize::try_from(output.byte_len()).map_err(|_| {
+            StoreError::InvalidPreparation("decoded matrix exceeds address space".into())
+        })?;
+        let mut bytes = vec![0; size];
+        self.write(inputs, source, &meta, &mut bytes)?;
+        let key = "decoded.weight".to_owned();
+        MemoryWeightStore::from_safetensors([(
+            key.clone(),
+            safetensors::Dtype::BF16,
+            output.shape().to_vec(),
+            bytes,
+        )])?
+        .acquire_lease(TensorReadRequest {
+            key,
+            selection: TensorSelection::Full,
+            policy: ReadPolicy::RequireBounded,
+        })
+    }
+
+    /// Initializes exactly one selected BF16 matrix in caller-owned storage.
+    /// The caller must discard the entire destination on a decoding failure.
+    pub fn decode_into(
+        self,
+        inputs: &[Recipe],
+        source: &dyn CheckpointSource,
+        bytes: &mut [u8],
+    ) -> Result<(), StoreError> {
+        let (meta, output) = self.metadata(inputs, source)?;
+        if usize::try_from(output.byte_len()).ok() != Some(bytes.len()) {
+            return Err(StoreError::InvalidPreparation(
+                "incorrect decoded matrix extent".into(),
+            ));
+        }
+        self.write(inputs, source, &meta, bytes)
+    }
+
+    fn metadata(
+        self,
+        inputs: &[Recipe],
+        source: &dyn CheckpointSource,
+    ) -> Result<(Vec<RecipeMetadata>, RecipeMetadata), StoreError> {
         let invalid =
             || StoreError::InvalidPreparation("invalid packed matrix or companion".into());
         let meta = inputs
@@ -89,10 +131,21 @@ impl BlockEncoding {
             .map(|x| x.infer(source).map_err(|_| invalid()))
             .collect::<Result<Vec<_>, _>>()?;
         let output = self.infer(&meta).map_err(|_| invalid())?;
-        let size = usize::try_from(output.byte_len()).map_err(|_| invalid())?;
+        Ok((meta, output))
+    }
+
+    fn write(
+        self,
+        inputs: &[Recipe],
+        source: &dyn CheckpointSource,
+        meta: &[RecipeMetadata],
+        bytes: &mut [u8],
+    ) -> Result<(), StoreError> {
+        let invalid =
+            || StoreError::InvalidPreparation("invalid packed matrix or companion".into());
         let operands = inputs
             .iter()
-            .zip(&meta)
+            .zip(meta)
             .map(|(input, metadata)| {
                 let size = usize::try_from(metadata.byte_len()).map_err(|_| invalid())?;
                 let operand = Operand::read(input, source, size)?;
@@ -116,7 +169,6 @@ impl BlockEncoding {
         if !global.is_finite() || global <= 0. {
             return Err(invalid());
         }
-        let mut bytes = vec![0u8; size];
         let packed = self.group() / self.per_byte();
         let decoded = self.group() * 2;
         let decode = |(i, output): (usize, &mut [u8])| -> Result<(), StoreError> {
@@ -163,7 +215,7 @@ impl BlockEncoding {
         // Bound each task to at least 256 KiB of work, with no worker-local
         // matrix copies. Small tensors and non-Unix hosts decode serially.
         #[cfg(unix)]
-        if size >= 4 * 1024 * 1024 && rayon::current_num_threads() > 1 {
+        if bytes.len() >= 4 * 1024 * 1024 && rayon::current_num_threads() > 1 {
             use rayon::prelude::*;
             bytes
                 .par_chunks_exact_mut(decoded)
@@ -181,18 +233,7 @@ impl BlockEncoding {
             .chunks_exact_mut(decoded)
             .enumerate()
             .try_for_each(decode)?;
-        let key = "decoded.weight".to_owned();
-        MemoryWeightStore::from_safetensors([(
-            key.clone(),
-            safetensors::Dtype::BF16,
-            output.shape().to_vec(),
-            bytes,
-        )])?
-        .acquire_lease(TensorReadRequest {
-            key,
-            selection: TensorSelection::Full,
-            policy: ReadPolicy::RequireBounded,
-        })
+        Ok(())
     }
 }
 

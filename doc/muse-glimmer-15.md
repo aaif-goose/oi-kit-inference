@@ -43,6 +43,8 @@ ordinary readout and only verified output reaches the caller.
 Packed SafeTensors recipes decode selected matrix rows to BF16 on the host.
 Contiguous operands borrow their checkpoint leases directly. Disjoint groups
 in large matrices can decode concurrently into a single output buffer.
+For a complete block conversion on non-CUDA MLX, that buffer is the
+native BF16 array. Nested layout transforms use intermediate leases.
 Budget for the decoded matrices and conversion workspace. The INT4 target
 rounds projection inputs to a symmetric per-token INT8 grid. Global K and V
 use fractional Q4 groups of 32 before cache insertion. MLX and Candle CPU
