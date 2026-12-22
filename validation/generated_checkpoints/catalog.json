@@ -15757,6 +15757,7 @@
         "fractional-kv-selective-capture",
         "fractional-kv-prefill",
         "packed-host-promotion",
+        "metal-block-projection",
         "packed-projection-rows",
         "prompt-cache-restore",
         "multi-page-restore",
@@ -15791,6 +15792,7 @@
       "reference_inputs": ["image", "video", "video-sampled", "text"],
       "tags": [
         "packed-host-promotion",
+        "metal-block-projection",
         "packed-projection-rows",
         "cache-growth",
         "muse-glimmer-15",
@@ -15902,6 +15904,7 @@
         "packed-column-shards",
         "fractional-kv-selective-capture",
         "fractional-kv-prefill",
+        "metal-block-projection",
         "packed-projection-rows",
         "muse-checkpoint",
         "muse-glimmer-15",
@@ -15953,6 +15956,7 @@
         "draft"
       ],
       "tags": [
+        "metal-block-projection",
         "packed-projection-rows",
         "muse-checkpoint",
         "muse-glimmer-15",

@@ -1,4 +1,6 @@
 //! Matrix projections and their FP32 reduction policies.
+#[cfg(all(feature = "metal", not(feature = "cuda"), target_vendor = "apple"))]
+pub(crate) mod block_rows;
 #[cfg(all(feature = "metal", not(feature = "cuda")))]
 pub(crate) mod fragments;
 use oi_kit_inference_nn::arithmetic::{bf16_row_block_ends, Bf16DotGeometry};
@@ -1509,6 +1511,10 @@ pub(crate) fn block_row_projection(
     weight: &Array,
     stream: &Stream,
 ) -> Result<Array, Exception> {
+    #[cfg(all(feature = "metal", not(feature = "cuda"), target_vendor = "apple"))]
+    if stream.get_device()?.get_type()? == safemlx::DeviceType::Gpu {
+        return block_rows::apply(input, weight, false, stream);
+    }
     use oi_kit_inference_checkpoint::recipe::BlockEncoding;
     let dimensions = weight
         .shape()

@@ -1,6 +1,14 @@
 {
   "rules": [
     {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/matrix/block_rows.rs",
+      "tags": ["metal-block-projection"]
+    },
+    {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/matrix/block_rows.metal",
+      "tags": ["metal-block-projection"]
+    },
+    {
       "path": "oi-kit-inference-checkpoint/src/recipe/blocks.rs",
       "all": true
     },

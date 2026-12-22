@@ -416,6 +416,23 @@ pub struct MlxEmbedding {
     pub(super) vocabulary_range: Option<VocabularyParallelRange>,
 }
 
+fn lookup_block_rows(
+    table: &MlxTensor,
+    ids: &MlxTensor,
+    context: &Stream,
+) -> Result<MlxTensor, ComputeError> {
+    #[cfg(all(feature = "metal", not(feature = "cuda"), target_vendor = "apple"))]
+    if compute(compute(context.get_device())?.get_type())? == safemlx::DeviceType::Gpu {
+        return compute_tensor(super::super::matrix::block_rows::apply(
+            ids.as_array(),
+            table.as_array(),
+            true,
+            context,
+        ));
+    }
+    oi_kit_inference_nn::weighted_embedding::lookup_block_rows(table, ids, context)
+}
+
 impl MlxEmbedding {
     fn block_table(&self) -> Option<&MlxTensor> {
         match &self.module {
@@ -478,9 +495,7 @@ impl EmbeddingOperator<MlxTensor> for MlxEmbedding {
                 MlxTensor::ref_cast(&coefficients),
                 rows,
                 context,
-                |ids| {
-                    oi_kit_inference_nn::weighted_embedding::lookup_block_rows(table, ids, context)
-                },
+                |ids| lookup_block_rows(table, ids, context),
                 |value| compute(value.as_array().evaluated()).map(|_| ()),
             );
         }
@@ -510,12 +525,8 @@ impl EmbeddingOperator<MlxTensor> for MlxEmbedding {
         let packed = self.block_table().cloned();
         let mut gather = |ids: &Array| {
             if let Some(table) = &packed {
-                return oi_kit_inference_nn::weighted_embedding::lookup_block_rows(
-                    table,
-                    MlxTensor::ref_cast(ids),
-                    context,
-                )
-                .map(|v| v.as_array().clone());
+                return lookup_block_rows(table, MlxTensor::ref_cast(ids), context)
+                    .map(|v| v.as_array().clone());
             }
             let rows = compute(self.module.forward(ids, context))?;
             if self.f32_lookup {
