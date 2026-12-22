@@ -60,6 +60,40 @@ fn scale16(x: f32) -> f32 {
     f16::from_f32(x.max(f16::from_bits(1).to_f32())).to_f32()
 }
 
+fn fractional_parameters(row: &[f32]) -> (f32, f32) {
+    let lo = row.iter().copied().fold(f32::INFINITY, f32::min);
+    let hi = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let span = if hi > lo { hi - lo } else { hi.abs() };
+    let scale = scale16(span / 15.);
+    let offset = f16::from_f32(lo / scale).to_f32();
+    (scale, offset)
+}
+
+/// Packs a host group into the fractional cache layout. Byte j stores
+/// channels j and j + 16 in its low and high nibbles, followed by the
+/// little-endian binary16 scale and offset for the whole group.
+pub fn pack_fractional4_group(row: &[f32; 32]) -> [u8; 20] {
+    let (scale, offset) = fractional_parameters(row);
+    let code = |x: f32| (x / scale - offset).round_ties_even().clamp(0., 15.) as u8;
+    let mut group = [0; 20];
+    for j in 0..16 {
+        group[j] = code(row[j]) | (code(row[j + 16]) << 4);
+    }
+    group[16..18].copy_from_slice(&f16::from_f32(scale).to_le_bytes());
+    group[18..].copy_from_slice(&f16::from_f32(offset).to_le_bytes());
+    group
+}
+
+/// Decodes one stored fractional cache group in channel order.
+pub fn unpack_fractional4_group(group: &[u8; 20]) -> [f32; 32] {
+    let scale = f16::from_le_bytes([group[16], group[17]]).to_f32();
+    let offset = f16::from_le_bytes([group[18], group[19]]).to_f32();
+    std::array::from_fn(|j| {
+        let code = (group[j % 16] >> (4 * (j / 16))) & 15;
+        (f32::from(code) + offset) * scale
+    })
+}
+
 pub(crate) fn peaks<T: Tensor>(x: &T, ctx: &T::Context) -> Result<T, Error> {
     let width = ActivationGrid::SymmetricInt8 { peaks: None }.group_width(x)?;
     let mut shape = x.shape().to_vec();
@@ -104,11 +138,7 @@ pub(crate) fn round<T: Tensor>(
         }
         ActivationGrid::Fractional4 => {
             for row in groups {
-                let lo = row.iter().copied().fold(f32::INFINITY, f32::min);
-                let hi = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let span = if hi > lo { hi - lo } else { hi.abs() };
-                let scale = scale16(span / 15.);
-                let offset = f16::from_f32(lo / scale).to_f32();
+                let (scale, offset) = fractional_parameters(row);
                 for v in row {
                     *v = ((*v / scale - offset).round_ties_even().clamp(0., 15.) + offset) * scale;
                 }

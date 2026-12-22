@@ -495,6 +495,52 @@ impl Tensor for CandleTensor {
         import_slice(values, shape, context)
     }
 
+    fn pack_fractional4(&self, context: &Self::Context) -> Result<Option<Self>, Error> {
+        use oi_kit_inference_nn::{activation_grid::pack_fractional4_group, ActivationGrid};
+        // Avoid transferring the full attention history from an accelerator.
+        if !self.value.device().is_cpu() {
+            return Ok(None);
+        }
+        let group = ActivationGrid::Fractional4.group_width(self)?;
+        let mut shape = self.shape().to_vec();
+        let width = shape.last_mut().expect("checked activation axis");
+        *width = *width / group * 20;
+        let values = self.to_f32_vec(context)?;
+        let bytes = values
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .flat_map(pack_fractional4_group)
+            .collect::<Vec<_>>();
+        import_slice(&bytes, &shape, context).map(Some)
+    }
+
+    fn unpack_fractional4(
+        &self,
+        element: TensorElementType,
+        context: &Self::Context,
+    ) -> Result<Self, Error> {
+        use oi_kit_inference_nn::activation_grid::unpack_fractional4_group;
+        let mut shape = self.shape().to_vec();
+        let width = shape
+            .last_mut()
+            .ok_or_else(|| Error::backend("missing packed row axis"))?;
+        if self.value.dtype() != DType::U8 || *width <= 0 || *width % 20 != 0 {
+            return Err(Error::backend("invalid fractional cache rows"));
+        }
+        *width = (*width / 20)
+            .checked_mul(32)
+            .ok_or_else(|| Error::backend("fractional row width overflow"))?;
+        let bytes = crate::quantized::read_tile::<u8>(&self.value).map_err(Error::other_source)?;
+        let values = bytes
+            .as_chunks::<20>()
+            .0
+            .iter()
+            .flat_map(unpack_fractional4_group)
+            .collect::<Vec<_>>();
+        import_slice(&values, &shape, context)?.cast_float(element, context)
+    }
+
     fn to_f32_vec(&self, _: &Self::Context) -> Result<Vec<f32>, Error> {
         self.value
             .to_dtype(DType::F32)
