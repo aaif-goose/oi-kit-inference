@@ -157,7 +157,29 @@ pub(crate) fn prepare_ordinary_recipe(
     context: &MlxParameterMaterializationContext,
     borrow_sources: bool,
 ) -> Result<PendingWeightRecipe, WeightRecipeError> {
-    recipe.infer(store)?;
+    let metadata = recipe.infer(store)?;
+    #[cfg(feature = "cuda")]
+    let _ = metadata;
+    // Like a direct encoded read, a complete block conversion can initialize
+    // immutable host-addressable storage without retaining a second decoded
+    // matrix until stream completion. Nested transforms use the ordinary walker.
+    #[cfg(not(feature = "cuda"))]
+    if let DerivedWeightRecipe::DecodeBlocks { format, inputs } = recipe {
+        let shape = metadata
+            .shape()
+            .iter()
+            .map(|&n| usize_to_i32(n, "decoded matrix shape"))
+            .collect::<Result<Vec<_>, _>>()?;
+        let output = Array::try_init_with(&shape, Dtype::Bfloat16, |bytes| {
+            format
+                .decode_into(inputs, store, bytes)
+                .map_err(WeightRecipeError::CheckpointStore)
+        })?;
+        return Ok(PendingWeightRecipe {
+            output,
+            sources: Vec::new(),
+        });
+    }
     let mut sources = Vec::new();
     let source_stream = context.source_stream();
     let output =

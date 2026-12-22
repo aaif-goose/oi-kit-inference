@@ -169,7 +169,11 @@
       "all": true
     },
     {
-      "path": "oi-kit-inference-checkpoint/src/recipe/blocks.rs",
+      "path": "oi-kit-inference-checkpoint/src/recipe.rs",
+      "all": true
+    },
+    {
+      "prefix": "oi-kit-inference-checkpoint/src/recipe/",
       "all": true
     },
     {
