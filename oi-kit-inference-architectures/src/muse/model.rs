@@ -1400,7 +1400,7 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Mu
             // Preserve implicit causality across partition boundaries. Each layer
             // derives visibility from its retained history, including sliding windows.
             None if self.args.package == Some(super::checkpoint::packed::Package::Fractional)
-                && B::Tensor::host_fractional_rows(context)? =>
+                && B::Tensor::supports_fractional_causal(self.args.head_dim, context)? =>
             {
                 None
             }

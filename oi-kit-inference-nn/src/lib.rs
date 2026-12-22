@@ -7059,6 +7059,25 @@ pub trait Tensor: Clone + Debug + Sized + 'static {
         activation_grid::peaks(self, context)
     }
 
+    /// Whether causal FP32 attention can read fractional history directly
+    /// on this context for a given head width.
+    fn supports_fractional_causal(_width: i32, context: &Self::Context) -> Result<bool, Error> {
+        Self::host_fractional_rows(context)
+    }
+
+    /// Attend to packed K/V, including the newly appended query positions.
+    /// The default host scan requires readable encoded rows. A device
+    /// implementation must enforce the same grouped-query geometry.
+    fn fractional_causal(
+        &self,
+        keys: &Self,
+        values: &Self,
+        scale: f32,
+        context: &Self::Context,
+    ) -> Result<Self, Error> {
+        activation_grid::fractional_causal(self, keys, values, scale, context)
+    }
+
     /// Whether this execution context exposes packed cache bytes on the host.
     fn host_fractional_rows(_context: &Self::Context) -> Result<bool, Error> {
         Ok(false)

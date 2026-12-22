@@ -15755,6 +15755,7 @@
       "reference_inputs": ["image", "video", "video-sampled", "text"],
       "tags": [
         "fractional-kv-selective-capture",
+        "metal-fractional-attention",
         "fractional-kv-prefill",
         "packed-host-promotion",
         "metal-block-projection",
@@ -15903,6 +15904,7 @@
       "tags": [
         "packed-column-shards",
         "fractional-kv-selective-capture",
+        "metal-fractional-attention",
         "fractional-kv-prefill",
         "metal-block-projection",
         "packed-projection-rows",

@@ -472,6 +472,73 @@ impl Tensor for MlxTensor {
         tensor(activation_grid::peaks(&self.0, context))
     }
 
+    #[cfg(all(feature = "metal", not(feature = "cuda")))]
+    fn supports_fractional_causal(width: i32, context: &Stream) -> Result<bool, Error> {
+        Ok(Self::host_fractional_rows(context)?
+            || matches!(width, 32 | 64 | 96 | 128 | 160 | 192 | 224 | 256))
+    }
+
+    #[cfg(all(feature = "metal", not(feature = "cuda")))]
+    fn fractional_causal(
+        &self,
+        keys: &Self,
+        values: &Self,
+        scale: f32,
+        context: &Stream,
+    ) -> Result<Self, Error> {
+        if Self::host_fractional_rows(context)? {
+            return oi_kit_inference_nn::activation_grid::fractional_causal(
+                self, keys, values, scale, context,
+            );
+        }
+        let [batch, heads, tokens, width, ..] =
+            oi_kit_inference_nn::activation_grid::fractional_geometry(self, keys, values, scale)?;
+        if !Self::supports_fractional_causal(width, context)? {
+            return Err(Error::backend("unsupported Metal fractional head width"));
+        }
+        let banks = batch
+            .checked_mul(heads)
+            .ok_or_else(|| Error::backend("fractional attention grid overflow"))?;
+        use safemlx::fast::{CustomKernelConfig, MetalKernel};
+        use std::cell::RefCell;
+        let config = CustomKernelConfig::new()
+            .with_template_arg_int("GROUPS", width / 32)
+            .with_grid([128, tokens, banks])
+            .with_thread_group([128, 1, 1])
+            .with_output_arg(self.shape(), Dtype::Float32);
+        thread_local! { static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) }; }
+        KERNEL.with(|cell| {
+            if cell.borrow().is_none() {
+                *cell.borrow_mut() = Some(backend(MetalKernel::new(
+                    "fractional_causal",
+                    ["q", "k", "v", "scale"],
+                    ["out"],
+                    include_str!("tensor/fractional_causal.metal"),
+                    r#"
+inline float fractional_lane(const device uchar* group, uint lane) {
+    uint code = (group[lane % 16] >> (4 * (lane / 16))) & 15;
+    ushort s = ushort(group[16]) | (ushort(group[17]) << 8);
+    ushort o = ushort(group[18]) | (ushort(group[19]) << 8);
+    return (float(code) + float(as_type<half>(o))) * float(as_type<half>(s));
+}
+"#,
+                    true,
+                    false,
+                ))?);
+            }
+            tensor(
+                cell.borrow()
+                    .as_ref()
+                    .expect("initialized fractional kernel")
+                    .apply_one_device(
+                        [&self.0, &keys.0, &values.0, &Array::from_f32(scale)],
+                        &config,
+                        context,
+                    ),
+            )
+        })
+    }
+
     fn host_fractional_rows(context: &Stream) -> Result<bool, Error> {
         Ok(backend(backend(context.get_device())?.get_type())? == safemlx::DeviceType::Cpu)
     }
