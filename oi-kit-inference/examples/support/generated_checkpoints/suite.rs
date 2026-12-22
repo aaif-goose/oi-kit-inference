@@ -1253,7 +1253,8 @@ fn load(path: &Path, fixture: &Fixture, check_encoding: bool) -> Result<Runtime>
     );
     let prepared = PreparedTextModel::from_artifact(inspected, Default::default())?;
     let (device, factory) = backend::selection()?;
-    let plan = ExecutionPlan::fully_resident(device);
+    let plan = ExecutionPlan::fully_resident(device)
+        .with_prompt_cache_persistence(matches!(fixture.encoding, Encoding::GlimmerPacked(false)));
     let selected = oi_kit_inference_core::select_execution_plan_target(
         &factory,
         &plan,
@@ -1340,6 +1341,49 @@ fn greedy(scores: &[f32]) -> usize {
         .0
 }
 
+/// Persist the logical prefix, discard the live state, and resume the
+/// same continuation. Physical row encodings can differ after restore.
+fn restore_prefix(runtime: &mut Runtime, tokens: &[i32]) -> Result<()> {
+    use oi_kit_inference_core::{
+        backend::TextOperationDriver,
+        cache::{PromptCacheDescriptor, PromptCacheOptions, PromptCacheStore},
+        AutomaticPromptCacheSession as Cache,
+    };
+    let directory = tempfile::tempdir()?;
+    let store = oi_kit_inference_runtime::DirectoryPromptCacheStore::new(
+        directory.path().join("prefix"),
+        64 << 20,
+    );
+    let prefix = tokens
+        .iter()
+        .copied()
+        .map(u32::try_from)
+        .collect::<Result<Vec<_>, _>>()?;
+    let input = <TextDriver as TextOperationDriver<_>>::prepare_text_prompt(
+        runtime.backend(),
+        prefix.clone(),
+    )?;
+    runtime.reset()?;
+    runtime.prefill(input)?.wait()?;
+    let descriptor = PromptCacheDescriptor::from_model_identity(
+        <TextDriver as Cache<_>>::prompt_cache_model_identity(runtime)?,
+        "generated-fixture",
+        <TextDriver as Cache<_>>::prompt_cache_prefix_fingerprint(runtime, &prefix)?,
+        1,
+    )?;
+    <TextDriver as Cache<_>>::save_prompt_cache(
+        runtime,
+        &store,
+        descriptor.clone(),
+        &prefix,
+        &PromptCacheOptions::new(None, false)?,
+    )?;
+    runtime.reset()?;
+    let read = store.open()?.context("generated prefix is absent")?;
+    <TextDriver as Cache<_>>::restore_prompt_cache(runtime, &*read, &descriptor, &prefix)?;
+    Ok(())
+}
+
 fn causal(fixture: Fixture) -> Result<()> {
     causal_probe(fixture, None)
 }
@@ -1406,6 +1450,14 @@ fn causal_probe(fixture: Fixture, audio: Option<&Path>) -> Result<()> {
             compare_row("cache conformance", step, cached, expected)?;
             if let Some(next) = continuation.get(step) {
                 history.push(*next);
+            }
+        }
+        if matches!(fixture.encoding, Encoding::GlimmerPacked(false)) {
+            restore_prefix(&mut actual, &prefix)?;
+            for (step, &id) in continuation.iter().enumerate() {
+                let scores = decode_scores(&mut actual, id)?;
+                let resumed = row(&actual, scores, fixture.vocabulary)?;
+                compare_row("restored prefix", step, &observed[step + 1], resumed)?;
             }
         }
         Ok(())

@@ -41,6 +41,22 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-runtime/src/cache/resident_persistence.rs",
+      "all": true
+    },
+    {
+      "prefix": "oi-kit-inference-runtime/src/cache/persistence/",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-runtime/src/state/text.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-runtime/src/text_session_driver/prompt_cache.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-runtime/src/cache/resident_key_value.rs",
       "all": true
     },
