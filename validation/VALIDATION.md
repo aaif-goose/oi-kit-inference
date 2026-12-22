@@ -835,7 +835,10 @@ publisher model and cache for every input. `--fresh-references` isolates
 every probe in its own interpreter. The runner uses case-local scratch
 directories and records a log for each case. Exclusive cases run alone in
 fresh interpreters and allow 900 seconds by default, including
-full-geometry tensor preparation. Large sparse LFM3 Audio and Omni backbones
+full-geometry tensor preparation. Generated checkpoint CI allows 1,500 seconds
+per exclusive case on CPU placements, where native and publisher inference
+both run on the host. Compact cases retain the 120-second default.
+Large sparse LFM3 Audio and Omni backbones
 decode the complete GGUF payload in bounded chunks. Between operations, the
 reference retains nonzero rows and restores each matrix in dense FP32 for the
 publisher module. VoiceChat uses the SafeTensors `pread` backend for the
