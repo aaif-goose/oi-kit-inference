@@ -45,7 +45,7 @@ Contiguous operands borrow their checkpoint leases directly. Disjoint groups
 in large matrices can decode concurrently into a single output buffer.
 Budget for the decoded matrices and conversion workspace. The INT4 target
 rounds projection inputs to a symmetric per-token INT8 grid. Global K and V
-use fractional Q4 groups of 32 before cache insertion. MLX resident full
+use fractional Q4 groups of 32 before cache insertion. MLX and Candle CPU resident full
 attention stores each group as 16 code bytes and two FP16 values for
 scale and offset. A 128-channel head occupies 80 bytes per key or value.
 Attention and observation reconstruct the visible rows at the activation
