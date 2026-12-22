@@ -431,6 +431,15 @@ impl<M: ResidentKeyValueStorage> ResidentKeyValueCache<M> {
         Ok((keys, values))
     }
 
+    /// Exposes the retained encoding to page-wise persistence. The caller
+    /// must restrict both arrays to the committed length.
+    pub(super) fn fractional_storage(&self) -> Option<(TensorElementType, [&Storage<M>; 2])> {
+        Some((
+            self.fractional?,
+            [self.keys.as_ref()?, self.values.as_ref()?],
+        ))
+    }
+
     fn logical_arrays(
         &self,
         stream: &Queue<M>,
@@ -516,6 +525,41 @@ impl<M: ResidentKeyValueStorage> ResidentKeyValueCache<M> {
 }
 
 impl<M: ResidentKeyValueStorage> ResidentKeyValueCache<M> {
+    // A dense imported prefix has no append buffer. Once a dense
+    // continuation has allocated one, avoid retrying on each decode.
+    fn prepare_fractional_prefix(
+        &mut self,
+        element: TensorElementType,
+        context: &Queue<M>,
+    ) -> Result<bool, oi_kit_inference_nn::Error> {
+        if self.keys.is_none() || self.fractional.is_some() {
+            return Ok(true);
+        }
+        if self.key_buffer.is_some() {
+            return Ok(false);
+        }
+        let repack = |array: &Storage<M>| {
+            let value = M::into_value(array.clone());
+            if value.element_type() != Some(element) {
+                return Ok(None);
+            }
+            value.try_repack_fractional4(context)
+        };
+        let (Some(keys), Some(values)) = (&self.keys, &self.values) else {
+            return Ok(false);
+        };
+        let Some(keys) = repack(keys)? else {
+            return Ok(false);
+        };
+        let Some(values) = repack(values)? else {
+            return Ok(false);
+        };
+        self.keys = Some(M::into_storage(keys));
+        self.values = Some(M::into_storage(values));
+        self.fractional = Some(element);
+        Ok(true)
+    }
+
     fn append_candidate(
         &mut self,
         keys: Storage<M>,
@@ -862,26 +906,26 @@ impl<M: ResidentKeyValueStorage> oi_kit_inference_nn::AttentionCache<M::Value>
         context: &Queue<M>,
     ) -> Result<(M::Value, M::Value), oi_kit_inference_nn::Error> {
         use oi_kit_inference_nn::{ActivationGrid, Error};
-        // Imported prompt pages are logical floats. Keep them dense to
-        // avoid ever re-quantizing an already rounded prefix.
-        let eligible = self.append_only
-            && !self.key_only
-            && self.attention_window.is_none()
-            && (self.keys.is_none() || self.fractional.is_some());
+        let eligible = self.append_only && !self.key_only && self.attention_window.is_none();
         if eligible {
-            if let Some(k) = keys.pack_fractional4(context)? {
-                let element = keys
-                    .element_type()
-                    .ok_or_else(|| Error::backend("missing fractional row precision"))?;
-                if values.element_type() != Some(element)
-                    || self.fractional.is_some_and(|e| e != element)
-                {
-                    return Err(Error::backend("fractional cache precision changed"));
-                }
+            let element = keys
+                .element_type()
+                .ok_or_else(|| Error::backend("missing fractional row precision"))?;
+            if values.element_type() != Some(element)
+                || self.fractional.is_some_and(|e| e != element)
+            {
+                return Err(Error::backend("fractional cache precision changed"));
+            }
+            let mut candidate = self.clone();
+            let packed = if candidate.prepare_fractional_prefix(element, context)? {
+                keys.pack_fractional4(context)?
+            } else {
+                None
+            };
+            if let Some(k) = packed {
                 let v = values
                     .pack_fractional4(context)?
                     .ok_or_else(|| Error::backend("inconsistent fractional cache operands"))?;
-                let mut candidate = self.clone();
                 let (k, v) =
                     candidate.append_candidate(M::into_storage(k), M::into_storage(v), context)?;
                 let k = M::into_value(k).unpack_fractional4(element, context)?;

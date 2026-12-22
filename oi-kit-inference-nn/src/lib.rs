@@ -7050,6 +7050,13 @@ pub trait Tensor: Clone + Debug + Sized + 'static {
         Ok(None)
     }
 
+    /// Re-encode an imported floating prefix only if decoding preserves
+    /// every bit at its original precision. Unlike a fresh append, restored
+    /// values are already rounded. Returning None keeps their dense storage.
+    fn try_repack_fractional4(&self, _context: &Self::Context) -> Result<Option<Self>, Error> {
+        Ok(None)
+    }
+
     /// Restore 32 floating channels per 20 stored bytes at the original precision.
     fn unpack_fractional4(
         &self,

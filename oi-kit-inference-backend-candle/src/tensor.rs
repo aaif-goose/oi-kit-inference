@@ -515,6 +515,23 @@ impl Tensor for CandleTensor {
         import_slice(&bytes, &shape, context).map(Some)
     }
 
+    fn try_repack_fractional4(&self, context: &Self::Context) -> Result<Option<Self>, Error> {
+        let Some(
+            element @ (TensorElementType::F32 | TensorElementType::F16 | TensorElementType::Bf16),
+        ) = self.element_type()
+        else {
+            return Ok(None);
+        };
+        let Some(packed) = self.pack_fractional4(context)? else {
+            return Ok(None);
+        };
+        let decoded = packed.unpack_fractional4(element, context)?;
+        let bits = |x: &Self| -> Result<_, Error> {
+            Ok(x.to_f32_vec(context)?.into_iter().map(f32::to_bits))
+        };
+        Ok(bits(self)?.eq(bits(&decoded)?).then_some(packed))
+    }
+
     fn unpack_fractional4(
         &self,
         element: TensorElementType,

@@ -15,6 +15,9 @@ use oi_kit_inference_core::{
     BackendFailure, BackendFailureKind,
 };
 
+use oi_kit_inference_core::cache::mechanisms::PromptCacheTensorLayout;
+use oi_kit_inference_nn::{Tensor, TensorElementType};
+
 use super::{
     live::prompt_cache::{
         import_prompt_block, native_prompt_layout, transfer_prompt_state, CachePayload,
@@ -31,9 +34,41 @@ fn invalid(detail: &'static str) -> BackendFailure {
     )
 }
 
+struct ExportPage<T> {
+    tensors: [T; 2],
+    fractional: Option<TensorElementType>,
+}
+
+// The manifest describes the decoded page. Defer the allocation until
+// transfer so the inventory never holds a floating copy of every layer.
+fn page_layout<M: ResidentKeyValueStorage>(
+    tensor: &M::Tensor,
+    fractional: Option<TensorElementType>,
+) -> Result<PromptCacheTensorLayout, BackendFailure> {
+    let Some(element) = fractional else {
+        return native_prompt_layout::<M>(tensor).map_err(BackendFailure::from_error);
+    };
+    let dtype = match element {
+        TensorElementType::F32 => "Float32",
+        TensorElementType::F16 => "Float16",
+        TensorElementType::Bf16 => "Bfloat16",
+        TensorElementType::F64 => "Float64",
+        _ => return Err(invalid("invalid fractional page precision")),
+    };
+    let mut shape = M::shape(tensor).to_vec();
+    let width = shape
+        .last_mut()
+        .filter(|n| **n > 0 && **n % 20 == 0)
+        .ok_or_else(|| invalid("invalid fractional page width"))?;
+    *width = (*width / 20)
+        .checked_mul(32)
+        .ok_or_else(|| invalid("fractional page width overflow"))?;
+    PromptCacheTensorLayout::new(shape, dtype.into()).map_err(BackendFailure::from_error)
+}
+
 pub(crate) struct ResidentExport<M: ResidentKeyValueStorage> {
     inventory: PromptCacheExportInventory,
-    blocks: Vec<[M::Tensor; 2]>,
+    blocks: Vec<ExportPage<M::Tensor>>,
     tensors: Vec<M::Tensor>,
     queue: M::Queue,
 }
@@ -73,6 +108,16 @@ impl<M: ResidentKeyValueStorage> ResidentExport<M> {
                 "resident attention differs from the prefix frontier",
             ));
         }
+        if let Some((element, tensors)) = cache.fractional_storage() {
+            return self.add_pages(
+                layer,
+                CacheRepresentation::KeyValue,
+                2,
+                frontier - cache.length()..frontier,
+                tensors,
+                Some(element),
+            );
+        }
         let Some((keys, values)) = cache.snapshot_arrays(&self.queue)? else {
             return Ok(());
         };
@@ -80,9 +125,9 @@ impl<M: ResidentKeyValueStorage> ResidentExport<M> {
             layer,
             CacheRepresentation::KeyValue,
             2,
-            frontier - cache.length(),
-            cache.length(),
+            frontier - cache.length()..frontier,
             [&keys, &values],
+            None,
         )
     }
 
@@ -91,10 +136,12 @@ impl<M: ResidentKeyValueStorage> ResidentExport<M> {
         layer: usize,
         representation: CacheRepresentation,
         token_axis: usize,
-        origin: i32,
-        length: i32,
+        range: std::ops::Range<i32>,
         tensors: [&M::Tensor; 2],
+        fractional: Option<TensorElementType>,
     ) -> Result<(), BackendFailure> {
+        let origin = range.start;
+        let length = range.end - origin;
         for start in (0..length).step_by(BLOCK_TOKENS as usize) {
             let stop = start.saturating_add(BLOCK_TOKENS).min(length);
             let arrays = [
@@ -102,8 +149,8 @@ impl<M: ResidentKeyValueStorage> ResidentExport<M> {
                 M::slice_tokens(tensors[1], token_axis, start..stop, &self.queue)?,
             ];
             let layouts = [
-                native_prompt_layout::<M>(&arrays[0]).map_err(BackendFailure::from_error)?,
-                native_prompt_layout::<M>(&arrays[1]).map_err(BackendFailure::from_error)?,
+                page_layout::<M>(&arrays[0], fractional)?,
+                page_layout::<M>(&arrays[1], fractional)?,
             ];
             self.account(
                 layouts[0]
@@ -122,7 +169,10 @@ impl<M: ResidentKeyValueStorage> ResidentExport<M> {
                 },
                 tensors: layouts,
             });
-            self.blocks.push(arrays);
+            self.blocks.push(ExportPage {
+                tensors: arrays,
+                fractional,
+            });
         }
         Ok(())
     }
@@ -154,7 +204,18 @@ impl<M: ResidentKeyValueStorage> PromptCacheExport for ResidentExport<M> {
     }
 
     fn transfer_block(&self, index: usize) -> Result<Self::Payload, BackendFailure> {
-        CachePayload::transfer_block(self.blocks[index].each_ref(), &self.queue)
+        let page = &self.blocks[index];
+        let Some(element) = page.fractional else {
+            return CachePayload::transfer_block(page.tensors.each_ref(), &self.queue);
+        };
+        let decode = |row: &M::Tensor| {
+            M::into_value(row.clone())
+                .unpack_fractional4(element, &self.queue)
+                .map(M::into_storage)
+                .map_err(BackendFailure::from_error)
+        };
+        let [keys, values] = &page.tensors;
+        CachePayload::transfer_block([&decode(keys)?, &decode(values)?], &self.queue)
     }
 
     fn transfer_state(&self, index: usize) -> Result<Self::Payload, BackendFailure> {
