@@ -1228,6 +1228,8 @@ pub struct StaticModules<B: GroupedNeuralBackend + oi_kit_inference_nn::Distribu
     #[parameter(skip)]
     package: Option<Package>,
     #[parameter(skip)]
+    visual_placeholders: Option<[i32; 2]>,
+    #[parameter(skip)]
     tied_head: bool,
     #[parameter(skip)]
     embedding_epsilon: f32,
@@ -1294,6 +1296,14 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> St
         Ok(Self {
             resources,
             package: args.package,
+            visual_placeholders: if args.identity == super::config::MuseIdentity::Glimmer {
+                Some([
+                    i32::try_from(args.image_token_id).map_err(Error::backend)?,
+                    i32::try_from(args.video_token_id).map_err(Error::backend)?,
+                ])
+            } else {
+                None
+            },
             tied_head: args.tie_word_embeddings,
             embedding_epsilon: args.rms_norm_eps,
             vocabulary_arithmetic: args.vocabulary_arithmetic(),
@@ -1336,8 +1346,27 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> St
         tokens: &B::Tensor,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<B::Tensor, Error> {
-        let hidden = self.raw_embeddings(tokens, None, context)?;
+        let hidden = self.input_embeddings(tokens, None, context)?;
         self.normalize_embeddings(&hidden, context)
+    }
+
+    /// The Glimmer input path substitutes row zero for visual placeholders
+    /// before feature insertion. Drafts that borrow the raw table bypass it.
+    pub(super) fn input_embeddings(
+        &mut self,
+        tokens: &B::Tensor,
+        parallel: Option<&B::ParallelContext>,
+        context: &<B::Tensor as Tensor>::Context,
+    ) -> Result<B::Tensor, Error> {
+        let Some([image, video]) = self.visual_placeholders else {
+            return self.raw_embeddings(tokens, parallel, context);
+        };
+        let mask = tokens
+            .equal_i32(image, context)?
+            .logical_or(&tokens.equal_i32(video, context)?, context)?;
+        let zero = B::Tensor::full_i32(0, &[], context)?;
+        let ids = B::Tensor::where_condition(&mask, &zero, tokens, context)?;
+        self.raw_embeddings(&ids, parallel, context)
     }
 
     /// Looks up the raw token table, reducing rank-local vocabulary contributions first.

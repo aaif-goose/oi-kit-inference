@@ -12,8 +12,7 @@ use crate::decoder::DecoderStaticResources;
 use oi_kit_inference_runtime::{ComponentEquations as _, ParallelComponentKernel as _};
 
 use oi_kit_inference_nn::{
-    AttentionCache, EmbeddingLookupPolicy, EmbeddingOperator, Error, GroupedNeuralBackend,
-    Parameterized, Tensor,
+    AttentionCache, EmbeddingOperator, Error, GroupedNeuralBackend, Parameterized, Tensor,
 };
 use oi_kit_inference_runtime::{
     ArchitectureParameterDescription, ExecutionUnitLayout, ExpertPass, LayerRuntimeState,
@@ -1314,13 +1313,9 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Mu
         parallel: &B::ParallelContext,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<B::Tensor, Error> {
-        B::vocabulary_parallel_lookup(
-            self.static_modules.text.embedding_mut()?,
-            tokens,
-            EmbeddingLookupPolicy::Strict,
-            parallel,
-            context,
-        )
+        self.static_modules
+            .text
+            .input_embeddings(tokens, Some(parallel), context)
     }
 
     /// Applies final normalization and architecture-owned tensor-parallel
@@ -1628,11 +1623,9 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Mu
                     })
                 }
                 DecoderInputPart::Text(tokens) => {
-                    let embeddings = B::vocabulary_parallel_lookup(
-                        self.static_modules.text.embedding_mut()?,
+                    let embeddings = self.static_modules.text.input_embeddings(
                         tokens,
-                        EmbeddingLookupPolicy::Strict,
-                        parallel,
+                        Some(parallel),
                         context,
                     )?;
                     Ok(PreparedPart::Text {
@@ -2130,11 +2123,9 @@ where
         if group == 1 && self.owns_input {
             for part in &mut forward.parts {
                 if let PreparedPart::PendingText { tokens } = part {
-                    let embeddings = B::vocabulary_parallel_lookup(
-                        self.static_modules.text.embedding_mut()?,
+                    let embeddings = self.static_modules.text.input_embeddings(
                         tokens,
-                        EmbeddingLookupPolicy::Strict,
-                        parallel,
+                        Some(parallel),
                         context,
                     )?;
                     *part = PreparedPart::Text {

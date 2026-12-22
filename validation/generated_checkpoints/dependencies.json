@@ -1284,6 +1284,7 @@
     {
       "prefix": "oi-kit-inference-architectures/src/muse/",
       "tags": [
+        "cache-growth",
         "muse-glimmer-15",
         "muse-glimmer-dflash2",
         "muse-checkpoint",

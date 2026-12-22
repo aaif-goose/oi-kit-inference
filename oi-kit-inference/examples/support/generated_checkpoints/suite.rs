@@ -1354,6 +1354,12 @@ fn causal_probe(fixture: Fixture, audio: Option<&Path>) -> Result<()> {
     };
     let prefix = if audio.is_some() {
         vec![1, 0, 62, 61, 60]
+    } else if matches!(fixture.encoding, Encoding::GlimmerPacked(_)) {
+        // Fill a resident 128-position allocation on the first decode,
+        // then grow it while sliding layers have already dropped history.
+        // Include visual placeholders in the ID-only request to exercise
+        // the publisher's embedding substitution without attached features.
+        (1..=127).map(|id| id % 64).collect()
     } else if fixture.family == "deepseek_v4" {
         // Complete a ratio-128 block and select from multiple ratio-four blocks.
         (1..=129).map(|id| id % 64).collect()
