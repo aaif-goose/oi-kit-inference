@@ -52,8 +52,14 @@ Candle worker or a bounded tile of at most 262,144 FP32 elements
 (or one complete row) for MLX. The residency ledger publishes packed
 capacity. Cold admission retains the BF16 upper bound.
 
-Other devices, nested transforms such as
-unaligned column selections, and other matrix formats can use dense
+Tensor-parallel INT4 projections with column boundaries at multiples of
+32 keep the selected codes. When a boundary splits a 256-weight group,
+each 128-, 64- or 32-weight subdivision carries its original two FP16
+companions. This costs 68, 36 or 20 bytes respectively. Conversion holds
+the enclosing packed groups while extracting the shard.
+
+Other devices, finer column selections, nested transforms and other
+matrix formats can use dense
 BF16 storage. Contiguous operands borrow checkpoint leases. Complete
 dense block conversions on non-CUDA MLX initialize the native array
 directly. Budget for dense fallbacks and conversion workspace.
