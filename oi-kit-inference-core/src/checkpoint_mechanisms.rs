@@ -459,15 +459,8 @@ impl ParameterReadInput<'_> {
         layout: oi_kit_inference_nn::ParameterStorageLayout,
     ) -> Result<Option<([usize; 3], Vec<u8>)>, oi_kit_inference_checkpoint::store::StoreError> {
         if layout == oi_kit_inference_nn::ParameterStorageLayout::BlockProjectionRows {
-            if let Self::Recipe(
-                oi_kit_inference_checkpoint::recipe::DerivedWeightRecipe::DecodeBlocks {
-                    format,
-                    inputs,
-                },
-                source,
-            ) = self
-            {
-                return format.projection_rows(inputs, *source);
+            if let Self::Recipe(recipe, source) = self {
+                return recipe.projection_rows(*source);
             }
         }
         Ok(None)

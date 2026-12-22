@@ -15898,6 +15898,7 @@
         "draft-accept"
       ],
       "tags": [
+        "packed-column-shards",
         "fractional-kv-prefill",
         "packed-projection-rows",
         "muse-checkpoint",

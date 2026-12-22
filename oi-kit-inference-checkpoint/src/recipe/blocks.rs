@@ -21,6 +21,68 @@ pub enum BlockEncoding {
     MxFp8,
 }
 
+impl Recipe {
+    /// Retain the encoded rows of a projection, including a column shard
+    /// trimmed to a subrange of the enclosing fractional groups.
+    pub fn projection_rows(
+        &self,
+        source: &dyn CheckpointSource,
+    ) -> Result<Option<([usize; 3], Vec<u8>)>, StoreError> {
+        let (input, start, end) = match self {
+            Self::DecodeBlocks { format, inputs } => return format.projection_rows(inputs, source),
+            Self::Select {
+                input,
+                selection:
+                    TensorSelection::Range {
+                        axis: 1,
+                        start,
+                        end,
+                    },
+            } => (input.as_ref(), *start, *end),
+            _ => return Ok(None),
+        };
+        let Self::DecodeBlocks {
+            format: BlockEncoding::Fractional4,
+            inputs,
+        } = input
+        else {
+            return Ok(None);
+        };
+        // Choose the largest subdivision shared by the two boundaries.
+        // Each subpacket carries the original scale and zero point, so no
+        // new quantization or cross-rank reads are needed at execution.
+        let Some(width) = [128, 64, 32]
+            .into_iter()
+            .find(|&n| start.is_multiple_of(n) && end.is_multiple_of(n))
+        else {
+            return Ok(None);
+        };
+        let invalid =
+            || StoreError::InvalidPreparation("invalid fractional projection range".into());
+        let ([rows, groups, packet], bytes) = BlockEncoding::Fractional4
+            .projection_rows(inputs, source)?
+            .ok_or_else(invalid)?;
+        if start >= end || end > groups.checked_mul(256).ok_or_else(invalid)? {
+            return Err(invalid());
+        }
+        let shape = [rows, (end - start) / width, width / 2 + 4];
+        let size = shape
+            .into_iter()
+            .try_fold(1usize, usize::checked_mul)
+            .ok_or_else(invalid)?;
+        let mut selected = Vec::with_capacity(size);
+        for row in bytes.chunks_exact(groups * packet) {
+            for column in (start..end).step_by(width) {
+                let base = column / 256 * packet;
+                let codes = base + column % 256 / 2;
+                selected.extend_from_slice(&row[codes..codes + width / 2]);
+                selected.extend_from_slice(&row[base + 128..base + packet]);
+            }
+        }
+        Ok(Some((shape, selected)))
+    }
+}
+
 impl BlockEncoding {
     pub(super) fn group(self) -> usize {
         match self {
@@ -153,7 +215,7 @@ impl BlockEncoding {
         let &[rows, groups, size] = shape else {
             return None;
         };
-        if rows == 0 || groups == 0 || !matches!(size, 132 | 12) {
+        if rows == 0 || groups == 0 || !matches!(size, 132 | 68 | 36 | 20 | 12) {
             return None;
         }
         Some([rows, groups.checked_mul((size - 4) * 2)?])
@@ -167,7 +229,9 @@ impl BlockEncoding {
         output: &mut [f32],
     ) -> Result<(), StoreError> {
         let invalid = || StoreError::InvalidPreparation("invalid projection tile".into());
-        if !matches!(group_bytes, 132 | 12) || !bytes.len().is_multiple_of(group_bytes) {
+        if !matches!(group_bytes, 132 | 68 | 36 | 20 | 12)
+            || !bytes.len().is_multiple_of(group_bytes)
+        {
             return Err(invalid());
         }
         let width = (group_bytes - 4) * 2;
@@ -179,7 +243,7 @@ impl BlockEncoding {
             .zip(output.chunks_exact_mut(width))
         {
             let (codes, meta) = src.split_at(group_bytes - 4);
-            let (format, scale, offset) = if group_bytes == 132 {
+            let (format, scale, offset) = if group_bytes != 12 {
                 (
                     Self::Fractional4,
                     f16::from_le_bytes([meta[0], meta[1]]).to_f32(),
