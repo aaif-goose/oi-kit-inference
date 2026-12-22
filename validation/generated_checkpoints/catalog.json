@@ -15754,6 +15754,7 @@
       "recipe": "muse-glimmer-15-text-int4",
       "reference_inputs": ["image", "video", "video-sampled", "text"],
       "tags": [
+        "fractional-kv-selective-capture",
         "fractional-kv-prefill",
         "packed-host-promotion",
         "packed-projection-rows",
@@ -15899,6 +15900,7 @@
       ],
       "tags": [
         "packed-column-shards",
+        "fractional-kv-selective-capture",
         "fractional-kv-prefill",
         "packed-projection-rows",
         "muse-checkpoint",

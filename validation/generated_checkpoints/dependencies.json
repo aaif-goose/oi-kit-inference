@@ -1348,6 +1348,7 @@
     {
       "prefix": "oi-kit-inference-architectures/src/muse/",
       "tags": [
+        "fractional-kv-selective-capture",
         "fractional-kv-prefill",
         "cache-growth",
         "muse-glimmer-15",

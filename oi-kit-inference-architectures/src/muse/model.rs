@@ -1397,6 +1397,13 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Mu
         };
         let mask = match explicit_mask {
             Some(mask) => Some(mask.clone()),
+            // Preserve implicit causality across partition boundaries. Each layer
+            // derives visibility from its retained history, including sliding windows.
+            None if self.args.package == Some(super::checkpoint::packed::Package::Fractional)
+                && B::Tensor::host_fractional_rows(context)? =>
+            {
+                None
+            }
             None if sequence > 1 => Some(B::causal_mask(sequence, offset, None, context)?),
             None => None,
         };

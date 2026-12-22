@@ -98,6 +98,14 @@ impl<T: Clone> ComponentInstrumentation<'_, T> {
             .is_some_and(|observer| !observer.is_noop())
     }
 
+    /// Whether this boundary needs a logical tensor for an attached observer.
+    pub(crate) fn wants_tensor(&self, boundary: &str) -> bool {
+        self.observer.as_ref().is_some_and(|observer| {
+            !observer.is_noop()
+                && observer.wants_tensor(&format!("{}.{}", self.unit_path, boundary))
+        })
+    }
+
     /// Read-only evidence from an existing value, without a second mutable hook.
     pub(crate) fn observe(&mut self, boundary: &str, value: &T) -> Result<(), Error> {
         if let Some(observer) = self.observer.as_deref_mut() {
