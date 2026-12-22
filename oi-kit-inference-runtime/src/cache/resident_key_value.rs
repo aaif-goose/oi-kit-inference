@@ -943,14 +943,14 @@ impl<M: ResidentKeyValueStorage> oi_kit_inference_nn::AttentionCache<M::Value>
         scale: f32,
         context: &Queue<M>,
     ) -> Result<Option<M::Value>, oi_kit_inference_nn::Error> {
-        if !M::Value::host_fractional_rows(context)?
-            || queries.element_type() != Some(TensorElementType::F32)
+        if queries.element_type() != Some(TensorElementType::F32)
             || keys.element_type() != queries.element_type()
             || values.element_type() != queries.element_type()
             || keys.shape() != values.shape()
             || queries.shape().len() != 4
             || keys.shape().len() != 4
             || queries.shape()[2..] != keys.shape()[2..]
+            || !M::Value::supports_fractional_causal(queries.dim(3), context)?
         {
             return Ok(None);
         }
@@ -958,9 +958,7 @@ impl<M: ResidentKeyValueStorage> oi_kit_inference_nn::AttentionCache<M::Value>
         let Some((k, v, _)) = candidate.append_fractional(keys, values, context)? else {
             return Ok(None);
         };
-        let output = oi_kit_inference_nn::activation_grid::fractional_causal(
-            queries, &k, &v, scale, context,
-        )?;
+        let output = queries.fractional_causal(&k, &v, scale, context)?;
         *self = candidate;
         Ok(Some(output))
     }

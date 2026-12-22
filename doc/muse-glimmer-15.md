@@ -40,16 +40,19 @@ raw embeddings and vocabulary scores. Draft scores bypass the target final
 normalization, multiplier and tanh cap. Verification applies the target's
 ordinary readout and only verified output reaches the caller.
 
-MLX on Apple CPUs and Metal, and Candle CPU, retain complete four-bit projection
+MLX CPU, MLX Metal and Candle CPU retain complete four-bit projection
 rows for bias-free row-major linears and FP32 embedding lookups in
 both host-staged and device-resident parameter units. Transfers preserve
 the packed shape and encoding. INT4 uses 128 bytes of codes and two
 binary16 companions per 256 weights. NVFP4 uses eight bytes of codes
 and the combined FP32 scale per 16 weights. Conversion checks each
 decoded value for finite BF16 representation. Lookups gather codes
-before decoding. Projections round to BF16 as they expand a row per
-Candle worker or a bounded tile of at most 262,144 FP32 elements
-(or one complete row) for MLX CPU. MLX Metal decodes each selected code in the
+before decoding. CPU projections expand one row per worker and accumulate
+FP32 products in column order after rounding the weights to BF16. On Apple
+CPUs, MLX uses aligned BLAS tiles for INT4, bounded to 262,144 FP32 elements
+or one complete row. Candle Metal widens dense BF16 weights in registers
+and preserves column order for bias-free FP32 row-major affine projections.
+MLX Metal decodes each selected code in the
 kernel and uses row-major FP32 fused multiply-add order. A lane owns
 one output and reuses a weight across up to four input rows. Embedding
 lookups decode the requested rows directly on the device.
@@ -75,7 +78,11 @@ values for scale and offset. A 128-channel head occupies 80 bytes per key or val
 For causal FP32 prefill and decode, MLX CPU and Candle CPU read K and V
 in 32-channel groups. Each group serves up to eight query rows at once.
 Scratch holds one score row per query in that batch, including a single
-row for ordinary decode. The same path handles implicit causal attention
+row for ordinary decode. MLX Metal handles FP32 heads from 32 to 256
+channels in multiples of 32. Four SIMD groups scan disjoint positions for
+each query, combining online softmax sums and weighted values in
+threadgroup memory. Neither the decoded history nor a score matrix is
+needed. The packed paths handle implicit causal attention
 across partition boundaries and observers that select only logits or other
 non-KV values. Explicit masks, observers requesting keys or values, and
 other devices use floating history views. Allow space for those views when
@@ -170,10 +177,20 @@ tokens from two pages of global attention history.
 | Generated case | Maximum text error | Maximum image error | Maximum video error | Maximum sampled video error |
 | --- | --- | --- | --- | --- |
 | MLX CPU INT4 | 8.94e-8 | 2.98e-8 | 5.96e-8 | 5.96e-8 |
-| MLX CPU NVFP4 | 2.24e-7 | 1.49e-7 | 8.94e-8 | 1.34e-7 |
+| MLX CPU NVFP4 | 2.38e-7 | 1.79e-7 | 2.09e-7 | 1.94e-7 |
+| MLX Metal INT4 | 1.49e-7 | 1.19e-7 | 2.38e-7 | 1.49e-7 |
 | MLX Metal NVFP4 | 2.38e-7 | 2.09e-7 | 2.38e-7 | 2.79e-7 |
-| Candle INT4 | 1.49e-7 | 1.19e-7 | 2.38e-7 | 1.49e-7 |
-| Candle NVFP4 | 2.16e-7 | 2.98e-7 | 2.09e-7 | 3.09e-7 |
+| Candle CPU INT4 | 1.49e-7 | 1.19e-7 | 2.38e-7 | 1.49e-7 |
+| Candle Metal NVFP4 | 2.38e-7 | 2.09e-7 | 2.09e-7 | 1.79e-7 |
+| Candle CPU NVFP4 | 2.16e-7 | 2.98e-7 | 2.09e-7 | 3.09e-7 |
+
+The generated INT4 and NVFP4 DFlash2 cases run exclusively so the
+52-layer targets, media probes and speculative replays can use all CPU
+workers. On one MLX Metal device the generated INT4 DFlash2 case passes both
+proposal seeds, with maximum absolute target and draft errors of 0.00106
+and 0.00780. NVFP4 passes with maxima of 1.79e-7 and 8.34e-7 and rejects
+all 18 proposals in seven rounds. These comparisons use the same generated
+checkpoint runner and tolerances as CPU execution.
 
 The generated INT4 target with DFlash2 passes MLX CPU Ring loopback with
 two tensor ranks, two pipeline stages and combined 2×2 execution.
@@ -194,7 +211,6 @@ for format in int4 nvfp4; do
   target/conformance/examples/generated_checkpoint "muse-glimmer-15-text-$format" \
     --backend mlx --device cpu:0 || exit 1
 done
-# For Metal, include metal in the build features and use --device metal:0.
 for topology in 2x1x1 1x2x1 2x2x1; do
   target/conformance/examples/generated_checkpoint muse-glimmer-15-draft-int4 \
     --backend mlx --device cpu:0 --ring "$topology" || exit 1
@@ -203,6 +219,17 @@ done
 
 For Candle CPU, use `--features candle,image,audio,tensor-capture` and
 `--backend candle` for the text cases. The Ring loop uses MLX.
+
+Run the single-device Metal cases with the Metal feature enabled.
+
+```sh
+cargo build --locked --profile conformance -p oi-kit-inference --no-default-features \
+  --features mlx,metal,distributed,image,audio,tensor-capture --example generated_checkpoint
+for recipe in text-int4 text-nvfp4 draft-int4 draft-nvfp4; do
+  target/conformance/examples/generated_checkpoint "muse-glimmer-15-$recipe" \
+    --backend mlx --device metal:0 || exit 1
+done
+```
 
 For the same GGUF target and prompt, teacher-forced continuation
 `100,200,300,400` gives greedy IDs `946,2325,200,858,198` and maximum absolute

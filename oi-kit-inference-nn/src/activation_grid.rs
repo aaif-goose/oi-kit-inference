@@ -175,16 +175,15 @@ pub(crate) fn round<T: Tensor>(
     T::from_f32_slice(&values, x.shape(), ctx)?.cast_float(dtype, ctx)
 }
 
-/// Causal grouped-query attention for FP32 queries and fractional KV.
-/// Reuse each decoded group across a small panel of queries. Scratch
-/// contains at most eight score rows, independent of heads and channels.
-pub fn fractional_causal<T: Tensor>(
+/// Check causal FP32 queries against packed grouped-query K/V history.
+/// Returns batch, query heads, query length, head width, KV heads, cache
+/// length and encoded head bytes in logical axis order.
+pub fn fractional_geometry<T: Tensor>(
     queries: &T,
     keys: &T,
     values: &T,
     scale: f32,
-    context: &T::Context,
-) -> Result<T, Error> {
+) -> Result<[i32; 7], Error> {
     let bad = || Error::backend("invalid fractional attention geometry");
     let [batch, heads, tokens, width] = *queries.shape() else {
         return Err(bad());
@@ -211,8 +210,22 @@ pub fn fractional_causal<T: Tensor>(
     {
         return Err(bad());
     }
+    Ok([batch, heads, tokens, width, kv_heads, length, packed])
+}
+
+/// Causal grouped-query attention for FP32 queries and fractional KV.
+/// Reuse each decoded group across a small panel of queries. Scratch
+/// contains at most eight score rows, independent of heads and channels.
+pub fn fractional_causal<T: Tensor>(
+    queries: &T,
+    keys: &T,
+    values: &T,
+    scale: f32,
+    context: &T::Context,
+) -> Result<T, Error> {
+    let bad = || Error::backend("invalid fractional attention geometry");
     let [batch, heads, tokens, width, kv_heads, length, packed] =
-        [batch, heads, tokens, width, kv_heads, length, packed].map(|n| n as usize);
+        fractional_geometry(queries, keys, values, scale)?.map(|n| n as usize);
     let extent = |dims: [usize; 4]| {
         dims.into_iter()
             .try_fold(1usize, usize::checked_mul)
