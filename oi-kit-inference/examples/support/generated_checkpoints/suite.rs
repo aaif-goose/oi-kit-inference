@@ -1240,6 +1240,15 @@ struct Fixture {
 }
 
 fn load(path: &Path, fixture: &Fixture, check_encoding: bool) -> Result<Runtime> {
+    load_with_residency(path, fixture, check_encoding, Default::default())
+}
+
+fn load_with_residency(
+    path: &Path,
+    fixture: &Fixture,
+    check_encoding: bool,
+    residency: oi_kit_inference_core::ResidencyPlan,
+) -> Result<Runtime> {
     let source = ArtifactSource::new(path);
     let inspected = inspect_artifact(&source)?;
     ensure!(
@@ -1254,6 +1263,7 @@ fn load(path: &Path, fixture: &Fixture, check_encoding: bool) -> Result<Runtime>
     let prepared = PreparedTextModel::from_artifact(inspected, Default::default())?;
     let (device, factory) = backend::selection()?;
     let plan = ExecutionPlan::fully_resident(device)
+        .with_residency(residency)
         .with_prompt_cache_persistence(matches!(fixture.encoding, Encoding::GlimmerPacked(false)));
     let selected = oi_kit_inference_core::select_execution_plan_target(
         &factory,
@@ -1450,6 +1460,24 @@ fn causal_probe(fixture: Fixture, audio: Option<&Path>) -> Result<()> {
             compare_row("cache conformance", step, cached, expected)?;
             if let Some(next) = continuation.get(step) {
                 history.push(*next);
+            }
+        }
+        if matches!(fixture.encoding, Encoding::GlimmerPacked(_))
+            && super::selected_device()?.device().starts_with("cpu")
+        {
+            let mut staged = load_with_residency(
+                &fixture.checkpoint,
+                &fixture,
+                true,
+                oi_kit_inference_core::ResidencyPlan::LayerwiseHost {
+                    device_layer_window: 1,
+                    device_budget_bytes: None,
+                    host_budget_bytes: None,
+                },
+            )?;
+            let rows = collect(&mut staged, false)?;
+            for (step, (cached, expected)) in rows.iter().zip(&observed).enumerate() {
+                compare_row("host layerwise", step, cached, expected.clone())?;
             }
         }
         if matches!(fixture.encoding, Encoding::GlimmerPacked(false)) {

@@ -15755,6 +15755,7 @@
       "reference_inputs": ["image", "video", "video-sampled", "text"],
       "tags": [
         "fractional-kv-prefill",
+        "packed-host-promotion",
         "packed-projection-rows",
         "prompt-cache-restore",
         "multi-page-restore",
@@ -15788,6 +15789,7 @@
       "recipe": "muse-glimmer-15-text-nvfp4",
       "reference_inputs": ["image", "video", "video-sampled", "text"],
       "tags": [
+        "packed-host-promotion",
         "packed-projection-rows",
         "cache-growth",
         "muse-glimmer-15",
