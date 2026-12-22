@@ -359,6 +359,20 @@ impl<M: HybridCacheStorage> AttentionCache<M::Value> for HybridLayerState<M> {
             _ => Err(ComputeError::backend("layer lacks attention history")),
         }
     }
+    fn update_fractional4(
+        &mut self,
+        keys: M::Value,
+        values: M::Value,
+        context: &M::Queue,
+    ) -> Result<(M::Value, M::Value), oi_kit_inference_nn::Error> {
+        match self.attention.as_mut() {
+            Some(HybridAttentionState::KeyValue(cache)) => {
+                cache.update_fractional4(keys, values, context)
+            }
+            _ => Err(ComputeError::backend("layer lacks attention history")),
+        }
+    }
+
     fn uses_blockwise_attention(&self) -> bool {
         match self.attention.as_ref() {
             Some(HybridAttentionState::KeyValue(cache)) => {

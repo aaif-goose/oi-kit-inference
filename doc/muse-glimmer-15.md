@@ -45,8 +45,17 @@ Contiguous operands borrow their checkpoint leases directly. Disjoint groups
 in large matrices can decode concurrently into a single output buffer.
 Budget for the decoded matrices and conversion workspace. The INT4 target
 rounds projection inputs to a symmetric per-token INT8 grid. Global K and V
-use fractional Q4 groups of 32 before cache insertion. The cache stores the
-rounded values at the activation dtype. Tensor-parallel row projections share
+use fractional Q4 groups of 32 before cache insertion. MLX resident full
+attention stores each group as 16 code bytes and two FP16 values for
+scale and offset. A 128-channel head occupies 80 bytes per key or value.
+Attention and observation reconstruct the visible rows at the activation
+dtype. Allow space for this dense working set as well as the packed
+history. In-memory forks preserve the encoding. Prompt-cache export
+reconstructs the declared floating head geometry. Restored prefixes stay
+dense to avoid quantizing their rounded values a second time. Cold cache
+estimates retain the dense upper bound. Paged caches
+apply their own storage policy to rounded values. Other backends keep
+the rounded activation dtype. Tensor-parallel row projections share
 per-token maxima. The ModelOpt target uses the stored MLP input scales and
 E2M1 groups of 16 with E4M3 scales. It follows the package's unquantized KV
 default. MLX computes the scales and rounded activations on the selected

@@ -41,6 +41,18 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-runtime/src/cache/resident_key_value.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-runtime/src/state/key_value.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-runtime/src/state/hybrid.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-runtime/src/speculative/causal_verification.rs",
       "all": true
     },
