@@ -495,6 +495,24 @@ impl Tensor for CandleTensor {
         import_slice(values, shape, context)
     }
 
+    fn host_fractional_rows(context: &CandleContext) -> Result<bool, Error> {
+        Ok(context.device.is_cpu())
+    }
+    fn with_fractional_rows<R>(
+        &self,
+        _: &CandleContext,
+        read: impl FnOnce(&[u8]) -> Result<R, Error>,
+    ) -> Result<R, Error> {
+        let (storage, layout) = self.value.storage_and_layout();
+        if let (candle_core::Storage::Cpu(candle_core::CpuStorage::U8(bytes)), Some((start, end))) =
+            (&*storage, layout.contiguous_offsets())
+        {
+            return read(&bytes[start..end]);
+        }
+        drop(storage);
+        read(&crate::quantized::read_tile::<u8>(&self.value).map_err(Error::other_source)?)
+    }
+
     fn pack_fractional4(&self, context: &Self::Context) -> Result<Option<Self>, Error> {
         use oi_kit_inference_nn::{activation_grid::pack_fractional4_group, ActivationGrid};
         // Avoid transferring the full attention history from an accelerator.

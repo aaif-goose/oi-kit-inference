@@ -61,6 +61,10 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-architectures/src/muse/text.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-runtime/src/state/key_value.rs",
       "all": true
     },

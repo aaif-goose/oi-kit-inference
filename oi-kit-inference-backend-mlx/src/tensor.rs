@@ -472,6 +472,18 @@ impl Tensor for MlxTensor {
         tensor(activation_grid::peaks(&self.0, context))
     }
 
+    fn host_fractional_rows(context: &Stream) -> Result<bool, Error> {
+        Ok(backend(backend(context.get_device())?.get_type())? == safemlx::DeviceType::Cpu)
+    }
+    fn with_fractional_rows<R>(
+        &self,
+        _: &Stream,
+        read: impl FnOnce(&[u8]) -> Result<R, Error>,
+    ) -> Result<R, Error> {
+        let evaluated = backend(self.0.evaluated())?;
+        read(&evaluated.try_as_cow::<u8>().map_err(Error::backend)?)
+    }
+
     fn pack_fractional4(&self, context: &Stream) -> Result<Option<Self>, Error> {
         oi_kit_inference_nn::ActivationGrid::Fractional4.group_width(self)?;
         tensor(activation_grid::pack(&self.0, context)).map(Some)

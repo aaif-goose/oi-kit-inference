@@ -50,9 +50,11 @@ rounds projection inputs to a symmetric per-token INT8 grid. Global K and V
 use fractional Q4 groups of 32 before cache insertion. MLX and Candle CPU
 store each resident full-attention group as 16 code bytes and two FP16
 values for scale and offset. A 128-channel head occupies 80 bytes per key or value.
-Attention and observation reconstruct the visible rows at the activation
-dtype. Allow space for this dense working set as well as the packed
-history. In-memory forks preserve the encoding. Prompt-cache export
+For causal FP32 batches of up to 16 tokens, MLX CPU and Candle CPU
+read packed K and V in 32-channel groups and reuse a single score row.
+Longer prefills, explicit masks, activation observers and other devices
+use floating history views. Allow space for those views when sizing the
+cache. In-memory forks preserve the encoding. Prompt-cache export
 decodes one page of at most 128 positions per transfer, preserving the
 floating head geometry on disk. On the first fractional append after
 restore, MLX and Candle CPU repack the prefix only if decoding reproduces
