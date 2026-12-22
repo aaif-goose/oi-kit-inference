@@ -40,7 +40,7 @@ raw embeddings and vocabulary scores. Draft scores bypass the target final
 normalization, multiplier and tanh cap. Verification applies the target's
 ordinary readout and only verified output reaches the caller.
 
-MLX on Apple CPUs and Candle CPU retain complete four-bit projection
+MLX on Apple CPUs and Metal, and Candle CPU, retain complete four-bit projection
 rows for bias-free row-major linears and FP32 embedding lookups in
 both host-staged and device-resident parameter units. Transfers preserve
 the packed shape and encoding. INT4 uses 128 bytes of codes and two
@@ -49,7 +49,11 @@ and the combined FP32 scale per 16 weights. Conversion checks each
 decoded value for finite BF16 representation. Lookups gather codes
 before decoding. Projections round to BF16 as they expand a row per
 Candle worker or a bounded tile of at most 262,144 FP32 elements
-(or one complete row) for MLX. The residency ledger publishes packed
+(or one complete row) for MLX CPU. MLX Metal decodes each selected code in the
+kernel and uses row-major FP32 fused multiply-add order. A lane owns
+one output and reuses a weight across up to four input rows. Embedding
+lookups decode the requested rows directly on the device.
+The residency ledger publishes packed
 capacity. Cold admission retains the BF16 upper bound.
 
 Tensor-parallel INT4 projections with column boundaries at multiples of
@@ -163,10 +167,11 @@ continuation rows with uninterrupted decoding.
 It repeats the comparison for the final two steps after restoring 129
 tokens from two pages of global attention history.
 
-| Generated CPU case | Maximum text error | Maximum image error | Maximum video error | Maximum sampled video error |
+| Generated case | Maximum text error | Maximum image error | Maximum video error | Maximum sampled video error |
 | --- | --- | --- | --- | --- |
-| MLX INT4 | 8.94e-8 | 2.98e-8 | 5.96e-8 | 5.96e-8 |
-| MLX NVFP4 | 2.24e-7 | 1.49e-7 | 8.94e-8 | 1.34e-7 |
+| MLX CPU INT4 | 8.94e-8 | 2.98e-8 | 5.96e-8 | 5.96e-8 |
+| MLX CPU NVFP4 | 2.24e-7 | 1.49e-7 | 8.94e-8 | 1.34e-7 |
+| MLX Metal NVFP4 | 2.38e-7 | 2.09e-7 | 2.38e-7 | 2.79e-7 |
 | Candle INT4 | 1.49e-7 | 1.19e-7 | 2.38e-7 | 1.49e-7 |
 | Candle NVFP4 | 2.16e-7 | 2.98e-7 | 2.09e-7 | 3.09e-7 |
 
@@ -189,6 +194,7 @@ for format in int4 nvfp4; do
   target/conformance/examples/generated_checkpoint "muse-glimmer-15-text-$format" \
     --backend mlx --device cpu:0 || exit 1
 done
+# For Metal, include metal in the build features and use --device metal:0.
 for topology in 2x1x1 1x2x1 2x2x1; do
   target/conformance/examples/generated_checkpoint muse-glimmer-15-draft-int4 \
     --backend mlx --device cpu:0 --ring "$topology" || exit 1

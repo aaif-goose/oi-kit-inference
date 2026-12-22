@@ -1,6 +1,13 @@
 use super::*;
 use super::{operators::*, parameters::*};
 
+fn supports_block_rows(context: &Stream) -> Result<bool, ComputeError> {
+    let device = compute(compute(context.get_device())?.get_type())?;
+    Ok(device == safemlx::DeviceType::Cpu
+        || cfg!(all(feature = "metal", not(feature = "cuda")))
+            && device == safemlx::DeviceType::Gpu)
+}
+
 /// MLX failure while lowering a neutral checkpoint lease or recipe.
 #[derive(Debug, thiserror::Error)]
 pub enum MlxParameterError {
@@ -223,11 +230,7 @@ impl NeuralBackend for MlxNeuralBackend {
         if spec.format.encoding() == oi_kit_inference_checkpoint::LinearFormat::Dense
             && spec.format.arithmetic() == oi_kit_inference_nn::LinearArithmetic::RowMajorAffine
             && module.bias.as_ref().is_none()
-            && context
-                .get_device()
-                .and_then(|d| d.get_type())
-                .map_err(ComputeError::classified)?
-                == safemlx::DeviceType::Cpu
+            && supports_block_rows(context)?
         {
             if let Some(weight) = topology.get_mut("weight") {
                 weight.storage_layout =
@@ -268,11 +271,7 @@ impl NeuralBackend for MlxNeuralBackend {
     fn embedding(mut spec: EmbeddingSpec, context: &Stream) -> Result<MlxEmbedding, ComputeError> {
         if spec.f32_lookup
             && spec.format.encoding() == oi_kit_inference_checkpoint::LinearFormat::Dense
-            && context
-                .get_device()
-                .and_then(|d| d.get_type())
-                .map_err(ComputeError::classified)?
-                == safemlx::DeviceType::Cpu
+            && supports_block_rows(context)?
         {
             spec.weight.storage_layout =
                 oi_kit_inference_nn::ParameterStorageLayout::BlockProjectionRows;
