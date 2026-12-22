@@ -45,17 +45,19 @@ Contiguous operands borrow their checkpoint leases directly. Disjoint groups
 in large matrices can decode concurrently into a single output buffer.
 Budget for the decoded matrices and conversion workspace. The INT4 target
 rounds projection inputs to a symmetric per-token INT8 grid. Global K and V
-use fractional Q4 groups of 32 before cache insertion. MLX and Candle CPU resident full
-attention stores each group as 16 code bytes and two FP16 values for
-scale and offset. A 128-channel head occupies 80 bytes per key or value.
+use fractional Q4 groups of 32 before cache insertion. MLX and Candle CPU
+store each resident full-attention group as 16 code bytes and two FP16
+values for scale and offset. A 128-channel head occupies 80 bytes per key or value.
 Attention and observation reconstruct the visible rows at the activation
 dtype. Allow space for this dense working set as well as the packed
 history. In-memory forks preserve the encoding. Prompt-cache export
-reconstructs the declared floating head geometry. Restored prefixes stay
-dense to avoid quantizing their rounded values a second time. Cold cache
-estimates retain the dense upper bound. Paged caches
-apply their own storage policy to rounded values. Other backends keep
-the rounded activation dtype. Tensor-parallel row projections share
+decodes one page of at most 128 positions per transfer, preserving the
+floating head geometry on disk. On the first fractional append after
+restore, MLX and Candle CPU repack the prefix only if decoding reproduces
+both arrays bit for bit at the original precision. Otherwise the cache
+continues in dense storage. Cold cache estimates retain the dense upper
+bound. Paged caches apply their own storage policy to rounded values.
+Other backends keep the rounded activation dtype. Tensor-parallel row projections share
 per-token maxima. The ModelOpt target uses the stored MLP input scales and
 E2M1 groups of 16 with E4M3 scales. It follows the package's unquantized KV
 default. MLX computes the scales and rounded activations on the selected
@@ -128,8 +130,10 @@ and the next grows it. Both prompts include image and video IDs without
 attached features. Glimmer substitutes embedding row zero for those IDs
 before inserting any projected features. The draft's raw embedding lookup
 continues to read the original table. The INT4 case saves the populated
-prefix to a directory, resets the live session, restores the prefix and
-compares all four continuation rows with uninterrupted decoding.
+127-token prefix to a directory, resets the live session, restores the
+prefix and compares all four continuation rows with uninterrupted decoding.
+It repeats the comparison for the final two steps after restoring 129
+tokens from two pages of global attention history.
 
 | Generated CPU case | Maximum text error | Maximum image error | Maximum video error | Maximum sampled video error |
 | --- | --- | --- | --- | --- |

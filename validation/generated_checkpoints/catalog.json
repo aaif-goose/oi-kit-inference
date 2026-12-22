@@ -15755,6 +15755,7 @@
       "reference_inputs": ["image", "video", "video-sampled", "text"],
       "tags": [
         "prompt-cache-restore",
+        "multi-page-restore",
         "cache-growth",
         "muse-glimmer-15",
         "visual-processor",

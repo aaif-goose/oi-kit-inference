@@ -1453,11 +1453,14 @@ fn causal_probe(fixture: Fixture, audio: Option<&Path>) -> Result<()> {
             }
         }
         if matches!(fixture.encoding, Encoding::GlimmerPacked(false)) {
-            restore_prefix(&mut actual, &prefix)?;
-            for (step, &id) in continuation.iter().enumerate() {
-                let scores = decode_scores(&mut actual, id)?;
-                let resumed = row(&actual, scores, fixture.vocabulary)?;
-                compare_row("restored prefix", step, &observed[step + 1], resumed)?;
+            // Resume on both sides of the 128-token page boundary.
+            for consumed in [0, 2] {
+                restore_prefix(&mut actual, &history[..prefix.len() + consumed])?;
+                for (step, &id) in continuation.iter().enumerate().skip(consumed) {
+                    let scores = decode_scores(&mut actual, id)?;
+                    let resumed = row(&actual, scores, fixture.vocabulary)?;
+                    compare_row("restored prefix", step, &observed[step + 1], resumed)?;
+                }
             }
         }
         Ok(())

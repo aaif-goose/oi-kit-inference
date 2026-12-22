@@ -477,6 +477,23 @@ impl Tensor for MlxTensor {
         tensor(activation_grid::pack(&self.0, context)).map(Some)
     }
 
+    fn try_repack_fractional4(&self, context: &Stream) -> Result<Option<Self>, Error> {
+        let Some(packed) = self.pack_fractional4(context)? else {
+            return Ok(None);
+        };
+        // Reduce on the execution stream. Only the admission bit crosses
+        // to the host on the first append after import.
+        let identical = backend((|| {
+            let decoded = activation_grid::unpack(&packed.0, self.0.dtype(), context)?;
+            let bytes = self.0.view_dtype(Dtype::Uint8, context)?;
+            bytes
+                .eq(decoded.view_dtype(Dtype::Uint8, context)?, context)?
+                .all(false, context)?
+                .try_item::<bool>(context)
+        })())?;
+        Ok(identical.then_some(packed))
+    }
+
     fn unpack_fractional4(
         &self,
         element: oi_kit_inference_nn::TensorElementType,

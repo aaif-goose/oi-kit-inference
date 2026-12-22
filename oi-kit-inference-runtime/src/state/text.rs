@@ -480,9 +480,9 @@ where
                         layer,
                         oi_kit_inference_core::cache::CacheRepresentation::CompressedLatentRotary,
                         1,
-                        0,
-                        frontier,
+                        0..frontier,
                         [&latent, &rotary],
+                        None,
                     )?;
                 }
             }
