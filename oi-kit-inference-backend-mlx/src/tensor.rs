@@ -472,6 +472,21 @@ impl Tensor for MlxTensor {
         tensor(activation_grid::peaks(&self.0, context))
     }
 
+    fn pack_fractional4(&self, context: &Stream) -> Result<Option<Self>, Error> {
+        oi_kit_inference_nn::ActivationGrid::Fractional4.group_width(self)?;
+        tensor(activation_grid::pack(&self.0, context)).map(Some)
+    }
+
+    fn unpack_fractional4(
+        &self,
+        element: oi_kit_inference_nn::TensorElementType,
+        context: &Stream,
+    ) -> Result<Self, Error> {
+        let dtype = floating_dtype(element)
+            .ok_or_else(|| Error::backend("invalid fractional row precision"))?;
+        tensor(activation_grid::unpack(&self.0, dtype, context))
+    }
+
     fn round_activation(
         &self,
         grid: oi_kit_inference_nn::ActivationGrid<'_, Self>,

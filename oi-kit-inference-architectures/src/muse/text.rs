@@ -235,21 +235,25 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> At
                 .rotary
                 .forward(&keys, RotaryPosition::Offset(offset), context)?;
         }
-        let values = if self.package == Some(Package::Fractional) && self.window.is_none() {
-            keys = quantization::global_kv(&keys, context)?;
-            quantization::global_kv(&values, context)?
-        } else {
-            values
-        };
+        let fractional = self.package == Some(Package::Fractional) && self.window.is_none();
         instrumentation.observe("attention.queries", &queries)?;
         let blockwise = cache
             .as_ref()
             .is_some_and(|cache| cache.uses_blockwise_attention());
         let (keys, values, cache) = match cache {
             Some(cache) => {
-                let (keys, values) = cache.update_for_attention(keys, values, context)?;
+                let (keys, values) = if fractional {
+                    cache.update_fractional4(keys, values, context)?
+                } else {
+                    cache.update_for_attention(keys, values, context)?
+                };
                 (keys, values, Some(cache))
             }
+            None if fractional => (
+                quantization::global_kv(&keys, context)?,
+                quantization::global_kv(&values, context)?,
+                None,
+            ),
             None => (keys, values, None),
         };
         // Paged attention slices a complete logical mask per block. Contiguous

@@ -254,6 +254,15 @@ impl<B: NeuralBackend, C: AttentionCache<B::Tensor> + RuntimeLayerState<B>>
     ) -> Result<B::Tensor, Error> {
         self.inner.attention(request, context)
     }
+    fn update_fractional4(
+        &mut self,
+        keys: B::Tensor,
+        values: B::Tensor,
+        context: &<B::Tensor as Tensor>::Context,
+    ) -> Result<(B::Tensor, B::Tensor), oi_kit_inference_nn::Error> {
+        self.inner.update_fractional4(keys, values, context)
+    }
+
     fn uses_blockwise_attention(&self) -> bool {
         self.inner.uses_blockwise_attention()
     }

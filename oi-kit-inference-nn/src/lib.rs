@@ -4842,6 +4842,22 @@ pub trait AttentionCache<T: Tensor> {
         mechanism_memory::MechanismMemoryContract::unknown(invocation)
     }
 
+    /// Append on the fractional four-bit grid and expose logical floating
+    /// history. Resident storage may retain codes between steps. Paged
+    /// storage applies its own policy after activation rounding.
+    fn update_fractional4(
+        &mut self,
+        keys: T,
+        values: T,
+        context: &T::Context,
+    ) -> Result<(T, T), Error> {
+        self.update_for_attention(
+            keys.round_activation(ActivationGrid::Fractional4, context)?,
+            values.round_activation(ActivationGrid::Fractional4, context)?,
+            context,
+        )
+    }
+
     /// Whether attention must scan cache-owned history instead of the returned tensors.
     fn uses_blockwise_attention(&self) -> bool {
         false
@@ -7024,6 +7040,23 @@ pub trait Tensor: Clone + Debug + Sized + 'static {
     /// The portable implementation materializes values on the host.
     fn row_abs_max(&self, context: &Self::Context) -> Result<Self, Error> {
         activation_grid::peaks(self, context)
+    }
+
+    /// Encode the Fractional4 activation grid as independent rows. Each
+    /// group of 32 values occupies 20 U8 lanes (16 paired nibbles, then
+    /// the FP16 scale and offset). Support must be stable across appends.
+    /// Returning None selects ordinary activation rounding.
+    fn pack_fractional4(&self, _context: &Self::Context) -> Result<Option<Self>, Error> {
+        Ok(None)
+    }
+
+    /// Restore 32 floating channels per 20 stored bytes at the original precision.
+    fn unpack_fractional4(
+        &self,
+        _element: TensorElementType,
+        _context: &Self::Context,
+    ) -> Result<Self, Error> {
+        Err(Error::backend("fractional row unpacking is unavailable"))
     }
 
     /// Round on the selected activation grid and restore the input shape and precision.

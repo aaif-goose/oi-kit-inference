@@ -1089,6 +1089,9 @@ impl DecoderPolicy {
                 (
                     "quantization",
                     match self.package {
+                        Some(super::checkpoint::packed::Package::Fractional) => {
+                            format!("Fractional:kv-v2:{:?}", self.quantization)
+                        }
                         Some(package) => format!("{package:?}:{:?}", self.quantization),
                         None => format!("{:?}", self.quantization),
                     },

@@ -4,7 +4,7 @@ use oi_kit_inference_core::{
     cache::mechanisms::{ResidentAppendBacking, ResidentAppendStorage, ResidentKeyValueStorage},
     BackendFailure,
 };
-use oi_kit_inference_nn::NeuralBackend;
+use oi_kit_inference_nn::{NeuralBackend, Tensor, TensorElementType};
 
 type Storage<M> = <M as oi_kit_inference_core::cache::mechanisms::LiveCacheBackend>::Tensor;
 type Queue<M> = <M as oi_kit_inference_core::cache::mechanisms::LiveCacheBackend>::Queue;
@@ -23,6 +23,7 @@ pub(crate) const APPEND_CAPACITY_STEP: i32 = 128;
 pub struct ResidentKeyValueCache<M: ResidentKeyValueStorage> {
     keys: Option<Storage<M>>,
     values: Option<Storage<M>>,
+    fractional: Option<TensorElementType>,
     key_only: bool,
     append_only: bool,
     key_buffer: Option<M::Prefix>,
@@ -43,6 +44,7 @@ impl<M: ResidentKeyValueStorage> Default for ResidentKeyValueCache<M> {
         Self {
             keys: None,
             values: None,
+            fractional: None,
             key_only: false,
             append_only: false,
             key_buffer: None,
@@ -345,6 +347,7 @@ impl<M: ResidentKeyValueStorage> ResidentKeyValueCache<M> {
 
     /// Clears cached arrays while preserving cache configuration.
     pub fn clear(&mut self) {
+        self.fractional = None;
         self.keys = None;
         self.values = None;
         self.key_buffer = None;
@@ -448,10 +451,19 @@ impl<M: ResidentKeyValueStorage> ResidentKeyValueCache<M> {
                 stream,
             )?
         };
+        if let Some(element) = self.fractional {
+            let decode = |row| {
+                M::into_value(row)
+                    .unpack_fractional4(element, stream)
+                    .map(M::into_storage)
+                    .map_err(BackendFailure::from_error)
+            };
+            return Ok((decode(keys)?, decode(values)?));
+        }
         Ok((keys, values))
     }
 
-    /// Borrows logical key and value views for the committed extent.
+    /// Returns logical key and value views for the committed extent.
     pub fn snapshot_arrays(
         &self,
         stream: &Queue<M>,
@@ -491,6 +503,7 @@ impl<M: ResidentKeyValueStorage> ResidentKeyValueCache<M> {
                 ));
             }
         }
+        self.fractional = None;
         self.keys = Some(keys);
         self.values = (!self.key_only).then_some(values);
         self.key_buffer = None;
@@ -779,6 +792,9 @@ impl<M: ResidentKeyValueStorage> ResidentKeyValueCache<M> {
         queue: &Queue<M>,
     ) -> Result<(Storage<M>, Storage<M>), BackendFailure> {
         let mut candidate = self.clone();
+        if self.fractional.is_some() {
+            return Err(invalid("cannot append dense rows to fractional history"));
+        }
         let output = candidate.append_candidate(keys, values, queue)?;
         *self = candidate;
         Ok(output)
@@ -839,6 +855,49 @@ impl<M: ResidentKeyValueStorage> oi_kit_inference_nn::AttentionCache<M::Value>
         )
     }
 
+    fn update_fractional4(
+        &mut self,
+        keys: M::Value,
+        values: M::Value,
+        context: &Queue<M>,
+    ) -> Result<(M::Value, M::Value), oi_kit_inference_nn::Error> {
+        use oi_kit_inference_nn::{ActivationGrid, Error};
+        // Imported prompt pages are logical floats. Keep them dense to
+        // avoid ever re-quantizing an already rounded prefix.
+        let eligible = self.append_only
+            && !self.key_only
+            && self.attention_window.is_none()
+            && (self.keys.is_none() || self.fractional.is_some());
+        if eligible {
+            if let Some(k) = keys.pack_fractional4(context)? {
+                let element = keys
+                    .element_type()
+                    .ok_or_else(|| Error::backend("missing fractional row precision"))?;
+                if values.element_type() != Some(element)
+                    || self.fractional.is_some_and(|e| e != element)
+                {
+                    return Err(Error::backend("fractional cache precision changed"));
+                }
+                let v = values
+                    .pack_fractional4(context)?
+                    .ok_or_else(|| Error::backend("inconsistent fractional cache operands"))?;
+                let mut candidate = self.clone();
+                let (k, v) =
+                    candidate.append_candidate(M::into_storage(k), M::into_storage(v), context)?;
+                let k = M::into_value(k).unpack_fractional4(element, context)?;
+                let v = M::into_value(v).unpack_fractional4(element, context)?;
+                candidate.fractional = Some(element);
+                *self = candidate;
+                return Ok((k, v));
+            }
+        }
+        self.update_for_attention(
+            keys.round_activation(ActivationGrid::Fractional4, context)?,
+            values.round_activation(ActivationGrid::Fractional4, context)?,
+            context,
+        )
+    }
+
     fn memory_retained_positions(&self) -> Option<u64> {
         u64::try_from(self.length).ok()
     }
@@ -856,7 +915,9 @@ impl<M: ResidentKeyValueStorage> oi_kit_inference_nn::AttentionCache<M::Value>
             appended,
             key_width,
             value_width,
-            ..
+            batch,
+            heads,
+            element,
         } = *invocation
         else {
             return Err(Error::backend(
@@ -876,16 +937,54 @@ impl<M: ResidentKeyValueStorage> oi_kit_inference_nn::AttentionCache<M::Value>
         let (positions, backing) = self
             .append_backing(appended)
             .ok_or_else(|| Error::backend("cache append capacity overflowed"))?;
-        M::describe_resident_append(
-            invocation,
-            ResidentAppendStorage {
-                positions,
-                backing,
-                key_only: self.key_only,
-                keys: self.keys.as_ref(),
-                values: self.values.as_ref(),
-            },
-        )
+        let storage = ResidentAppendStorage {
+            positions,
+            backing,
+            key_only: self.key_only,
+            keys: self.keys.as_ref(),
+            values: self.values.as_ref(),
+        };
+        let Some(precision) = self.fractional else {
+            return M::describe_resident_append(invocation, storage);
+        };
+        use oi_kit_inference_nn::mechanism_memory::*;
+        if element != precision || key_width % 32 != 0 || value_width % 32 != 0 {
+            return Err(Error::backend(
+                "fractional history differs from append geometry",
+            ));
+        }
+        let physical = MechanismInvocation::CacheUpdate {
+            batch,
+            heads,
+            previous,
+            appended,
+            key_width: key_width / 32 * 20,
+            value_width: value_width / 32 * 20,
+            element: TensorElementType::U8,
+        };
+        let mut result = M::describe_resident_append(&physical, storage)?;
+        result.values = invocation.logical_values()?;
+        for output in result
+            .values
+            .iter()
+            .filter(|v| v.kind == LogicalValueKind::Output)
+        {
+            let bytes = output.logical_bytes()?;
+            result.storage.push(MechanismStorage {
+                name: output.name.clone(),
+                role: MechanismStorageRole::Output,
+                payload: MechanismBytes::exact(bytes),
+                capacity: MechanismBytes::unknown(bytes),
+                backing: MechanismBacking::Unknown,
+                placement: MechanismPlacement::Execution,
+                retention: StorageRetention::Returned,
+                detail: "Floating history decoded from retained fractional rows".into(),
+            });
+        }
+        result
+            .missing
+            .push("Fractional encode and decode workspace depends on backend fusion".into());
+        Ok(result)
     }
 
     fn offset(&self) -> i32 {

@@ -1020,6 +1020,21 @@ impl<M: ResidentKeyValueStorage + PagedKeyValueStorage> AttentionCache<M::Value>
         }
     }
 
+    fn update_fractional4(
+        &mut self,
+        keys: M::Value,
+        values: M::Value,
+        context: &M::Queue,
+    ) -> Result<(M::Value, M::Value), oi_kit_inference_nn::Error> {
+        match self {
+            Self::Device(cache) => cache.update_fractional4(keys, values, context),
+            Self::Paged(cache) => cache.update_fractional4(keys, values, context),
+            Self::Committed(_) | Self::Stateless => {
+                self.update_for_attention(keys, values, context)
+            }
+        }
+    }
+
     fn uses_blockwise_attention(&self) -> bool {
         matches!(self, Self::Paged(_))
     }
