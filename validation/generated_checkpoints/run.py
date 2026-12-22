@@ -394,7 +394,8 @@ def validate_processor(family, role, processor, tensors):
         validate_tensor(score, width, exact)
 
 
-def measurement(data: dict, row: dict, family: str) -> dict:
+def measurement(data: dict, row: dict, case: dict) -> dict:
+    family = case["family"]
     total, failed, scores = data["rows"], data["failed_rows"], data["scores"]
     role = row["input"]
     execution = data["execution"]
@@ -440,8 +441,11 @@ def measurement(data: dict, row: dict, family: str) -> dict:
         steps = CAUSAL_STEPS[role]
         if not count or len(replay.get("continuation", [])) != steps:
             raise ValueError(f"{role}: missing prefill or cached decode IDs")
+        text_count = 129 if family == "deepseek_v4" else 5
+        if case["recipe"] in {"muse-glimmer-15-text-int4", "muse-glimmer-15-text-nvfp4"}:
+            text_count = 127
         expected = {
-            "text": 129 if family == "deepseek_v4" else 5,
+            "text": text_count,
             "pool-transition": 9,
             "target": 13,
             "target-accept": 13,
@@ -580,7 +584,7 @@ def assess(log: Path, case: dict, error: str | None) -> dict:
                         active, measured = None, None
                         row["measured"] = payload is not None
                         if payload is not None:
-                            row.update(measurement(payload, row, case["family"]))
+                            row.update(measurement(payload, row, case))
                         elif status not in {"native_error", "reference_error", "missing_reference"}:
                             raise ValueError("missing publisher measurement")
                     elif active is not None or status not in {"passed", "conformance_failure"}:

@@ -1084,7 +1084,15 @@ impl DecoderPolicy {
                 ),
                 (
                     "tokens",
-                    format!("{}:{}", self.image_token_id, self.video_token_id),
+                    match self.identity {
+                        MuseIdentity::Glimmer => format!(
+                            "zero-visual:{}:{}",
+                            self.image_token_id, self.video_token_id
+                        ),
+                        MuseIdentity::Spark => {
+                            format!("{}:{}", self.image_token_id, self.video_token_id)
+                        }
+                    },
                 ),
                 (
                     "quantization",

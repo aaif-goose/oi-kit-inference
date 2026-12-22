@@ -122,6 +122,18 @@ comparisons. Its 1.5 media reference pins Transformers revision
 `db29288bb61f29535a855fa8611cf7c6d4b2c74e`. Generated results are separate
 from the released-weight measurements above.
 
+The generated INT4 and NVFP4 text cases compare 127 prefill positions and
+four cached steps. The first step fills the resident 128-position allocation
+and the next grows it. Both prompts include image and video IDs without
+attached features. Glimmer substitutes embedding row zero for those IDs
+before inserting any projected features. The draft's raw embedding lookup
+continues to read the original table.
+
+| Generated MLX CPU case | Maximum text error | Maximum image error | Maximum video error | Maximum sampled video error |
+| --- | --- | --- | --- | --- |
+| INT4 | 8.94e-8 | 2.98e-8 | 5.96e-8 | 5.96e-8 |
+| NVFP4 | 2.24e-7 | 1.49e-7 | 8.94e-8 | 1.34e-7 |
+
 The generated INT4 target with DFlash2 passes MLX CPU Ring loopback with
 two tensor ranks, two pipeline stages and combined 2×2 execution.
 Two drafts share the target and prompt. The first rejects all 17
@@ -137,6 +149,10 @@ and set `OI_REFERENCE_PYTHON` to its Python executable.
 ```sh
 cargo build --locked --profile conformance -p oi-kit-inference --no-default-features \
   --features mlx,distributed,image,audio,tensor-capture --example generated_checkpoint
+for format in int4 nvfp4; do
+  target/conformance/examples/generated_checkpoint "muse-glimmer-15-text-$format" \
+    --backend mlx --device cpu:0 || exit 1
+done
 for topology in 2x1x1 1x2x1 2x2x1; do
   target/conformance/examples/generated_checkpoint muse-glimmer-15-draft-int4 \
     --backend mlx --device cpu:0 --ring "$topology" || exit 1
