@@ -560,6 +560,42 @@ impl<M: ResidentKeyValueStorage> ResidentKeyValueCache<M> {
         Ok(true)
     }
 
+    fn append_fractional(
+        &mut self,
+        keys: &M::Value,
+        values: &M::Value,
+        context: &Queue<M>,
+    ) -> Result<Option<(M::Value, M::Value, TensorElementType)>, oi_kit_inference_nn::Error> {
+        use oi_kit_inference_nn::Error;
+        let eligible = self.append_only && !self.key_only && self.attention_window.is_none();
+        if eligible {
+            let element = keys
+                .element_type()
+                .ok_or_else(|| Error::backend("missing fractional row precision"))?;
+            if values.element_type() != Some(element)
+                || self.fractional.is_some_and(|e| e != element)
+            {
+                return Err(Error::backend("fractional cache precision changed"));
+            }
+
+            let packed = if self.prepare_fractional_prefix(element, context)? {
+                keys.pack_fractional4(context)?
+            } else {
+                None
+            };
+            if let Some(k) = packed {
+                let v = values
+                    .pack_fractional4(context)?
+                    .ok_or_else(|| Error::backend("inconsistent fractional cache operands"))?;
+                let (k, v) =
+                    self.append_candidate(M::into_storage(k), M::into_storage(v), context)?;
+                self.fractional = Some(element);
+                return Ok(Some((M::into_value(k), M::into_value(v), element)));
+            }
+        }
+        Ok(None)
+    }
+
     fn append_candidate(
         &mut self,
         keys: Storage<M>,
@@ -899,41 +935,49 @@ impl<M: ResidentKeyValueStorage> oi_kit_inference_nn::AttentionCache<M::Value>
         )
     }
 
+    fn try_fractional_causal(
+        &mut self,
+        queries: &M::Value,
+        keys: &M::Value,
+        values: &M::Value,
+        scale: f32,
+        context: &Queue<M>,
+    ) -> Result<Option<M::Value>, oi_kit_inference_nn::Error> {
+        if !M::Value::host_fractional_rows(context)?
+            || queries.element_type() != Some(TensorElementType::F32)
+            || keys.element_type() != queries.element_type()
+            || values.element_type() != queries.element_type()
+            || keys.shape() != values.shape()
+            || queries.shape().len() != 4
+            || keys.shape().len() != 4
+            || queries.shape()[2..] != keys.shape()[2..]
+        {
+            return Ok(None);
+        }
+        let mut candidate = self.clone();
+        let Some((k, v, _)) = candidate.append_fractional(keys, values, context)? else {
+            return Ok(None);
+        };
+        let output = oi_kit_inference_nn::activation_grid::fractional_causal(
+            queries, &k, &v, scale, context,
+        )?;
+        *self = candidate;
+        Ok(Some(output))
+    }
+
     fn update_fractional4(
         &mut self,
         keys: M::Value,
         values: M::Value,
         context: &Queue<M>,
     ) -> Result<(M::Value, M::Value), oi_kit_inference_nn::Error> {
-        use oi_kit_inference_nn::{ActivationGrid, Error};
-        let eligible = self.append_only && !self.key_only && self.attention_window.is_none();
-        if eligible {
-            let element = keys
-                .element_type()
-                .ok_or_else(|| Error::backend("missing fractional row precision"))?;
-            if values.element_type() != Some(element)
-                || self.fractional.is_some_and(|e| e != element)
-            {
-                return Err(Error::backend("fractional cache precision changed"));
-            }
-            let mut candidate = self.clone();
-            let packed = if candidate.prepare_fractional_prefix(element, context)? {
-                keys.pack_fractional4(context)?
-            } else {
-                None
-            };
-            if let Some(k) = packed {
-                let v = values
-                    .pack_fractional4(context)?
-                    .ok_or_else(|| Error::backend("inconsistent fractional cache operands"))?;
-                let (k, v) =
-                    candidate.append_candidate(M::into_storage(k), M::into_storage(v), context)?;
-                let k = M::into_value(k).unpack_fractional4(element, context)?;
-                let v = M::into_value(v).unpack_fractional4(element, context)?;
-                candidate.fractional = Some(element);
-                *self = candidate;
-                return Ok((k, v));
-            }
+        use oi_kit_inference_nn::ActivationGrid;
+        let mut candidate = self.clone();
+        if let Some((k, v, element)) = candidate.append_fractional(&keys, &values, context)? {
+            let k = k.unpack_fractional4(element, context)?;
+            let v = v.unpack_fractional4(element, context)?;
+            *self = candidate;
+            return Ok((k, v));
         }
         self.update_for_attention(
             keys.round_activation(ActivationGrid::Fractional4, context)?,

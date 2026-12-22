@@ -4813,6 +4813,19 @@ impl<T: Tensor> AttentionRequest<'_, T> {
 
 /// Backend-native key/value cache operations required by attention.
 pub trait AttentionCache<T: Tensor> {
+    /// Tries a causal FP32 append and attention directly over fractional
+    /// history. Scale applies after QK. None leaves the cache unchanged.
+    fn try_fractional_causal(
+        &mut self,
+        _queries: &T,
+        _keys: &T,
+        _values: &T,
+        _scale: f32,
+        _context: &T::Context,
+    ) -> Result<Option<T>, Error> {
+        Ok(None)
+    }
+
     /// Binds the exact immutable history visible at the last submitted input.
     /// Contiguous publishers supply the completed append's operands, including
     /// the first key still visible to a query at offset minus one.
@@ -7040,6 +7053,21 @@ pub trait Tensor: Clone + Debug + Sized + 'static {
     /// The portable implementation materializes values on the host.
     fn row_abs_max(&self, context: &Self::Context) -> Result<Self, Error> {
         activation_grid::peaks(self, context)
+    }
+
+    /// Whether this execution context exposes packed cache bytes on the host.
+    fn host_fractional_rows(_context: &Self::Context) -> Result<bool, Error> {
+        Ok(false)
+    }
+
+    /// Reads the committed packed bytes in logical order, without widening
+    /// the cache to floating point. Required when host_fractional_rows is true.
+    fn with_fractional_rows<R>(
+        &self,
+        _context: &Self::Context,
+        _read: impl FnOnce(&[u8]) -> Result<R, Error>,
+    ) -> Result<R, Error> {
+        Err(Error::backend("host fractional rows unavailable"))
     }
 
     /// Encode the Fractional4 activation grid as independent rows. Each

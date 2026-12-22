@@ -359,6 +359,22 @@ impl<M: HybridCacheStorage> AttentionCache<M::Value> for HybridLayerState<M> {
             _ => Err(ComputeError::backend("layer lacks attention history")),
         }
     }
+    fn try_fractional_causal(
+        &mut self,
+        queries: &M::Value,
+        keys: &M::Value,
+        values: &M::Value,
+        scale: f32,
+        context: &M::Queue,
+    ) -> Result<Option<M::Value>, oi_kit_inference_nn::Error> {
+        match self.attention.as_mut() {
+            Some(HybridAttentionState::KeyValue(cache)) => {
+                cache.try_fractional_causal(queries, keys, values, scale, context)
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn update_fractional4(
         &mut self,
         keys: M::Value,

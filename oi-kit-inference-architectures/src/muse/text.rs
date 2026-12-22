@@ -237,52 +237,79 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> At
         }
         let fractional = self.package == Some(Package::Fractional) && self.window.is_none();
         instrumentation.observe("attention.queries", &queries)?;
-        let blockwise = cache
-            .as_ref()
-            .is_some_and(|cache| cache.uses_blockwise_attention());
-        let (keys, values, cache) = match cache {
-            Some(cache) => {
-                let (keys, values) = if fractional {
-                    cache.update_fractional4(keys, values, context)?
-                } else {
-                    cache.update_for_attention(keys, values, context)?
-                };
-                (keys, values, Some(cache))
+        let mut cache = cache;
+        // Short causal batches can consume the packed history directly.
+        // Explicit masks and observers require the ordinary logical views.
+        let packed = if fractional
+            && sequence <= 16
+            && explicit_mask.is_none()
+            && !instrumentation.observed()
+            && self.arithmetic == oi_kit_inference_nn::AttentionArithmetic::InputScores
+        {
+            match cache.as_deref_mut() {
+                Some(cache) => {
+                    cache.try_fractional_causal(&queries, &keys, &values, self.scale, context)?
+                }
+                None => None,
             }
-            None if fractional => (
-                quantization::global_kv(&keys, context)?,
-                quantization::global_kv(&values, context)?,
-                None,
-            ),
-            None => (keys, values, None),
-        };
-        // Paged attention slices a complete logical mask per block. Contiguous
-        // sliding caches instead return only retained past plus this invocation.
-        let mask_keys = if blockwise {
-            offset
-                .checked_add(sequence)
-                .ok_or_else(|| Error::backend("Muse attention position overflow"))?
         } else {
-            keys.dim(2)
+            None
         };
-        let mask_window = if blockwise { None } else { self.window };
-        let mask =
-            mask::attention_mask::<B>(explicit_mask, sequence, mask_keys, mask_window, context)?;
-        instrumentation.observe("attention.keys", &keys)?;
-        instrumentation.observe("attention.values", &values)?;
-        let request = AttentionRequest {
-            arithmetic: self.arithmetic,
-            softcap: None,
-            queries,
-            keys,
-            values,
-            scale: self.scale,
-            mask: mask.as_ref(),
-            sinks: None,
-        };
-        let attended = match cache {
-            Some(cache) => cache.attention(request, context)?,
-            None => B::attention_with_sinks(request, context)?,
+        let attended = if let Some(output) = packed {
+            output
+        } else {
+            let blockwise = cache
+                .as_ref()
+                .is_some_and(|cache| cache.uses_blockwise_attention());
+            let (keys, values, cache) = match cache {
+                Some(cache) => {
+                    let (keys, values) = if fractional {
+                        cache.update_fractional4(keys, values, context)?
+                    } else {
+                        cache.update_for_attention(keys, values, context)?
+                    };
+                    (keys, values, Some(cache))
+                }
+                None if fractional => (
+                    quantization::global_kv(&keys, context)?,
+                    quantization::global_kv(&values, context)?,
+                    None,
+                ),
+                None => (keys, values, None),
+            };
+            // Paged attention slices a complete logical mask per block. Contiguous
+            // sliding caches instead return only retained past plus this invocation.
+            let mask_keys = if blockwise {
+                offset
+                    .checked_add(sequence)
+                    .ok_or_else(|| Error::backend("Muse attention position overflow"))?
+            } else {
+                keys.dim(2)
+            };
+            let mask_window = if blockwise { None } else { self.window };
+            let mask = mask::attention_mask::<B>(
+                explicit_mask,
+                sequence,
+                mask_keys,
+                mask_window,
+                context,
+            )?;
+            instrumentation.observe("attention.keys", &keys)?;
+            instrumentation.observe("attention.values", &values)?;
+            let request = AttentionRequest {
+                arithmetic: self.arithmetic,
+                softcap: None,
+                queries,
+                keys,
+                values,
+                scale: self.scale,
+                mask: mask.as_ref(),
+                sinks: None,
+            };
+            match cache {
+                Some(cache) => cache.attention(request, context)?,
+                None => B::attention_with_sinks(request, context)?,
+            }
         };
         instrumentation.observe("attention.attended_heads", &attended)?;
         if self.equation == AttentionEquation::NormalizedHeadsScoreScaled {

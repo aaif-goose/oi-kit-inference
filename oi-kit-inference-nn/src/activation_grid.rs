@@ -174,3 +174,93 @@ pub(crate) fn round<T: Tensor>(
     }
     T::from_f32_slice(&values, x.shape(), ctx)?.cast_float(dtype, ctx)
 }
+
+/// Causal grouped-query attention for FP32 queries and fractional KV.
+/// Each dot and weighted sum decodes a group at a time. Scratch consists
+/// of one score row, independent of the number of heads and channels.
+pub fn fractional_causal<T: Tensor>(
+    queries: &T,
+    keys: &T,
+    values: &T,
+    scale: f32,
+    context: &T::Context,
+) -> Result<T, Error> {
+    let bad = || Error::backend("invalid fractional attention geometry");
+    let [batch, heads, tokens, width] = *queries.shape() else {
+        return Err(bad());
+    };
+    let [b, kv_heads, length, packed] = *keys.shape() else {
+        return Err(bad());
+    };
+    if keys.shape() != values.shape()
+        || b != batch
+        || b <= 0
+        || kv_heads <= 0
+        || heads <= 0
+        || heads % kv_heads != 0
+        || tokens <= 0
+        || tokens > length
+        || width <= 0
+        || width % 32 != 0
+        || packed != width / 32 * 20
+        || !scale.is_finite()
+        || scale <= 0.
+        || queries.element_type() != Some(TensorElementType::F32)
+        || keys.element_type() != Some(TensorElementType::U8)
+        || values.element_type() != Some(TensorElementType::U8)
+    {
+        return Err(bad());
+    }
+    let [batch, heads, tokens, width, kv_heads, length, packed] =
+        [batch, heads, tokens, width, kv_heads, length, packed].map(|n| n as usize);
+    let extent = |dims: [usize; 4]| {
+        dims.into_iter()
+            .try_fold(1usize, usize::checked_mul)
+            .ok_or_else(bad)
+    };
+    let q_len = extent([batch, heads, tokens, width])?;
+    let kv_len = extent([batch, kv_heads, length, packed])?;
+    let mut output = vec![0.; q_len];
+    let mut scores = vec![0.; length];
+    queries.with_f32_values(context, |q| {
+        keys.with_fractional_rows(context, |k| {
+            values.with_fractional_rows(context, |v| {
+                if q.len() != q_len || k.len() != kv_len || v.len() != kv_len {
+                    return Err(bad());
+                }
+                for (i, (query, out)) in q
+                    .chunks_exact(width)
+                    .zip(output.chunks_exact_mut(width))
+                    .enumerate()
+                {
+                    let start = (i / tokens / (heads / kv_heads)) * length * packed;
+                    let visible = length - tokens + i % tokens + 1;
+                    let scores = &mut scores[..visible];
+                    for (score, key) in scores.iter_mut().zip(k[start..].chunks_exact(packed)) {
+                        let mut dot = 0.;
+                        for (channels, bytes) in query.chunks_exact(32).zip(key.as_chunks::<20>().0)
+                        {
+                            for (&x, y) in channels.iter().zip(unpack_fractional4_group(bytes)) {
+                                dot = x.mul_add(y, dot);
+                            }
+                        }
+                        *score = dot * scale;
+                    }
+                    crate::arithmetic::four_lane_f32_softmax_row(scores);
+                    for (&prob, value) in scores.iter().zip(v[start..].chunks_exact(packed)) {
+                        for (channels, bytes) in
+                            out.chunks_exact_mut(32).zip(value.as_chunks::<20>().0)
+                        {
+                            for (dst, y) in channels.iter_mut().zip(unpack_fractional4_group(bytes))
+                            {
+                                *dst = prob.mul_add(y, *dst);
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })
+        })
+    })?;
+    T::from_f32_slice(&output, queries.shape(), context)
+}

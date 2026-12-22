@@ -254,6 +254,18 @@ impl<B: NeuralBackend, C: AttentionCache<B::Tensor> + RuntimeLayerState<B>>
     ) -> Result<B::Tensor, Error> {
         self.inner.attention(request, context)
     }
+    fn try_fractional_causal(
+        &mut self,
+        queries: &B::Tensor,
+        keys: &B::Tensor,
+        values: &B::Tensor,
+        scale: f32,
+        context: &<B::Tensor as Tensor>::Context,
+    ) -> Result<Option<B::Tensor>, oi_kit_inference_nn::Error> {
+        self.inner
+            .try_fractional_causal(queries, keys, values, scale, context)
+    }
+
     fn update_fractional4(
         &mut self,
         keys: B::Tensor,
