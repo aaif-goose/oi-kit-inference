@@ -157,6 +157,32 @@ pub(super) fn arrays_nbytes(
                 u64::try_from(array.nbytes()).map_err(|_| ResidencyError::ArithmeticOverflow {
                     context: "array byte conversion",
                 })?;
+            // Validate logical geometry before publishing the physical extent.
+            if binding.storage_layout()
+                == oi_kit_inference_nn::ParameterStorageLayout::BlockProjectionRows
+                && array.dtype() == safemlx::Dtype::Uint8
+                && array.ndim() == 3
+            {
+                let dimensions = array
+                    .shape()
+                    .iter()
+                    .map(|&n| n as usize)
+                    .collect::<Vec<_>>();
+                let [rows, width] =
+                    oi_kit_inference_checkpoint::recipe::BlockEncoding::projection_shape(
+                        &dimensions,
+                    )
+                    .ok_or(ResidencyError::StatePoisoned)?;
+                let expected = (rows as u64)
+                    .checked_mul(width as u64)
+                    .and_then(|n| n.checked_mul(2))
+                    .ok_or(ResidencyError::StatePoisoned)?;
+                if expected != binding.expected_bytes() || bytes > expected {
+                    return Err(ResidencyError::StatePoisoned);
+                }
+            } else if bytes != binding.expected_bytes() {
+                return Err(ResidencyError::StatePoisoned);
+            }
             total
                 .checked_add(bytes)
                 .ok_or(ResidencyError::ArithmeticOverflow {

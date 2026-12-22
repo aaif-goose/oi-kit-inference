@@ -88,6 +88,16 @@ pub trait CheckpointParameterBackend: NeuralBackend {
         weight: &Self::MaterializedWeight,
     ) -> Result<(), Self::ParameterError>;
 
+    /// Checks the physical encoding against the destination's selected
+    /// immutable layout. Canonical destinations keep the ordinary checks.
+    fn validate_bind_with_layout(
+        parameter: &Self::Parameter,
+        weight: &Self::MaterializedWeight,
+        _layout: oi_kit_inference_nn::ParameterStorageLayout,
+    ) -> Result<(), Self::ParameterError> {
+        Self::validate_bind(parameter, weight)
+    }
+
     /// Binds one materialized weight to its destination parameter.
     ///
     /// This operation is infallible so orchestration can validate an entire
@@ -396,6 +406,17 @@ pub trait ParameterReadScope {
         input: ParameterReadInput<'_>,
     ) -> Result<Self::Pending, Self::Error>;
 
+    /// Optional physical layout for a derived read. Executors that only
+    /// support canonical storage retain the ordinary conversion.
+    fn submit_with_layout(
+        &mut self,
+        name: &str,
+        input: ParameterReadInput<'_>,
+        _layout: oi_kit_inference_nn::ParameterStorageLayout,
+    ) -> Result<Self::Pending, Self::Error> {
+        self.submit_ordinary(name, input)
+    }
+
     /// Takes the values of one submission in the requested order. The native
     /// scope may retain resources for a separately settled aggregate transfer.
     fn take_values(&mut self, pending: Self::Pending) -> Result<Vec<Self::Value>, Self::Error>;
@@ -428,4 +449,27 @@ pub enum ParameterReadInput<'a> {
         &'a oi_kit_inference_checkpoint::recipe::DerivedWeightRecipe,
         &'a dyn oi_kit_inference_checkpoint::store::CheckpointSource,
     ),
+}
+
+impl ParameterReadInput<'_> {
+    /// Acquire a bounded, complete block projection only for an operator
+    /// explicitly constructed to consume its encoded rows.
+    pub fn projection_rows(
+        &self,
+        layout: oi_kit_inference_nn::ParameterStorageLayout,
+    ) -> Result<Option<([usize; 3], Vec<u8>)>, oi_kit_inference_checkpoint::store::StoreError> {
+        if layout == oi_kit_inference_nn::ParameterStorageLayout::BlockProjectionRows {
+            if let Self::Recipe(
+                oi_kit_inference_checkpoint::recipe::DerivedWeightRecipe::DecodeBlocks {
+                    format,
+                    inputs,
+                },
+                source,
+            ) = self
+            {
+                return format.projection_rows(inputs, *source);
+            }
+        }
+        Ok(None)
+    }
 }

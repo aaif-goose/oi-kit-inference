@@ -614,6 +614,29 @@ impl ParameterReadScope for NativeResidencyReadScope<'_> {
             .collect()
     }
 
+    fn submit_with_layout(
+        &mut self,
+        name: &str,
+        input: ParameterReadInput<'_>,
+        layout: oi_kit_inference_nn::ParameterStorageLayout,
+    ) -> Result<Self::Pending, Self::Error> {
+        if let Some((shape, bytes)) = input.projection_rows(layout)? {
+            let shape = shape
+                .into_iter()
+                .map(i32::try_from)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| ResidencyError::ArithmeticOverflow {
+                    context: "packed projection dimensions",
+                })?;
+            let weight = Array::from_slice(&bytes, &shape);
+            self.transfer_resources()
+                .retained_arrays
+                .push(weight.clone());
+            return Ok(vec![weight]);
+        }
+        self.submit_ordinary(name, input)
+    }
+
     fn submit_ordinary(
         &mut self,
         name: &str,
@@ -792,7 +815,7 @@ impl ResidencyCopyScope for NativeResidencyReadScope<'_> {
         direction: TransferDirection,
     ) -> Result<RealizedResidencyCopy<Self::Copy>, ResidencyError> {
         let actual = arrays_nbytes(&arrays, &request.bindings)?;
-        if actual != request.logical_bytes {
+        if actual > request.logical_bytes {
             return Err(ResidencyError::UnitByteMismatch {
                 id: request.id.clone(),
                 planned_bytes: request.logical_bytes,
@@ -816,7 +839,7 @@ impl ResidencyCopyScope for NativeResidencyReadScope<'_> {
                 arrays,
             })),
             capacity: actual,
-            bytes: actual,
+            bytes: request.logical_bytes,
             direction,
         })
     }

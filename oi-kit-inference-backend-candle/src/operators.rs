@@ -85,8 +85,17 @@ pub struct CandleLinear {
 }
 
 impl CandleLinear {
-    pub(crate) fn new(spec: LinearSpec, context: &CandleContext) -> Result<Self, Error> {
+    pub(crate) fn new(mut spec: LinearSpec, context: &CandleContext) -> Result<Self, Error> {
         let arithmetic = spec.format.arithmetic();
+        if context.device.is_cpu()
+            && spec.format.encoding() == oi_kit_inference_checkpoint::LinearFormat::Dense
+            && arithmetic == LinearArithmetic::RowMajorAffine
+            && spec.bias.is_none()
+        {
+            spec.weight.storage_layout =
+                oi_kit_inference_nn::ParameterStorageLayout::BlockProjectionRows;
+        }
+
         let (weight, packed) = matrix_slot(&spec.format, spec.output, spec.input, context)?;
         let words = WordProjection::new(&spec.format, spec.output, spec.input, None, context)?;
         let block = BlockProjection::new(&spec.format, spec.output, spec.input, None, context)?;
@@ -105,6 +114,15 @@ impl CandleLinear {
             block,
             arithmetic,
         })
+    }
+
+    fn block_rows(&self) -> bool {
+        let w = &self.weight.as_ref().value;
+        self.block.is_none()
+            && self.words.is_none()
+            && self.packed.is_none()
+            && w.dtype() == DType::U8
+            && w.rank() == 3
     }
 
     fn project(
@@ -126,6 +144,9 @@ impl CandleLinear {
 
 impl LinearOperator<CandleTensor> for CandleLinear {
     fn parameter_element_type(&self) -> Option<TensorElementType> {
+        if self.block_rows() {
+            return Some(TensorElementType::Bf16);
+        }
         (self.packed.is_some() || self.words.is_some() || self.block.is_some())
             .then_some(TensorElementType::F32)
             .or_else(|| self.weight.as_ref().element_type())
@@ -234,7 +255,12 @@ impl LinearOperator<CandleTensor> for CandleLinear {
         }
         let weight = self.weight.as_ref();
         let bias = self.bias.as_ref().map(|bias| bias.as_ref().value.as_ref());
-        let output = if let Some(block) = &self.block {
+        let output = if self.block_rows() {
+            CandleTensor::wrap(crate::float_cpu::project_block_rows(
+                &source.value,
+                &weight.value,
+            ))?
+        } else if let Some(block) = &self.block {
             block.project(
                 source,
                 activation.as_ref(),
@@ -321,7 +347,22 @@ pub struct CandleEmbedding {
 }
 
 impl CandleEmbedding {
-    pub(crate) fn new(spec: EmbeddingSpec, context: &CandleContext) -> Result<Self, Error> {
+    fn block_table(&self) -> bool {
+        let w = &self.weight.as_ref().value;
+        self.block.is_none()
+            && self.words.is_none()
+            && self.packed.is_none()
+            && w.dtype() == DType::U8
+            && w.rank() == 3
+    }
+    pub(crate) fn new(mut spec: EmbeddingSpec, context: &CandleContext) -> Result<Self, Error> {
+        if context.device.is_cpu()
+            && spec.f32_lookup
+            && spec.format.encoding() == oi_kit_inference_checkpoint::LinearFormat::Dense
+        {
+            spec.weight.storage_layout =
+                oi_kit_inference_nn::ParameterStorageLayout::BlockProjectionRows;
+        }
         if !matches!(
             spec.format.arithmetic(),
             LinearArithmetic::Native | LinearArithmetic::GgmlBlockDot
@@ -373,7 +414,11 @@ impl EmbeddingOperator<CandleTensor> for CandleEmbedding {
                 "weighted embedding requires a complete vocabulary axis",
             ));
         }
-        if self.packed.is_none() && self.words.is_none() && self.block.is_none() {
+        if self.packed.is_none()
+            && self.words.is_none()
+            && self.block.is_none()
+            && !self.block_table()
+        {
             let weight = self.weight.as_ref();
             let dtype = weight
                 .element_type()
@@ -399,6 +444,11 @@ impl EmbeddingOperator<CandleTensor> for CandleEmbedding {
         context: &CandleContext,
     ) -> Result<CandleTensor, Error> {
         let weight = self.weight.as_ref();
+        if self.block_table() {
+            return oi_kit_inference_nn::weighted_embedding::lookup_block_rows(
+                weight, input, context,
+            );
+        }
         if let Some(block) = &self.block {
             return block.embed(input, weight, self.packed.as_ref(), context);
         }
@@ -424,6 +474,12 @@ impl EmbeddingOperator<CandleTensor> for CandleEmbedding {
         context: &CandleContext,
     ) -> Result<CandleTensor, Error> {
         let weight = self.weight.as_ref();
+        if self.block_table() {
+            return CandleTensor::wrap(crate::float_cpu::project_block_rows(
+                &input.value,
+                &weight.value,
+            ));
+        }
         if let Some(block) = &self.block {
             let activation = block.input(input, context)?;
             return block.project(

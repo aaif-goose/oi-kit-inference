@@ -50,3 +50,30 @@ pub fn weighted_embedding_rows<T: Tensor>(
         .cast_float(element.expect("positive vocabulary"), context)?
         .reshape(&shape, context)
 }
+
+/// Gather complete four-bit projection rows before converting the selected
+/// groups to FP32 activations. The backing table remains encoded.
+pub fn lookup_block_rows<T: Tensor>(table: &T, ids: &T, context: &T::Context) -> Result<T, Error> {
+    use oi_kit_inference_checkpoint::recipe::BlockEncoding;
+    let invalid = || Error::backend("invalid packed embedding shape");
+    let dimensions = table
+        .shape()
+        .iter()
+        .map(|&n| n as usize)
+        .collect::<Vec<_>>();
+    let [_, width] = BlockEncoding::projection_shape(&dimensions).ok_or_else(invalid)?;
+    let mut shape = ids.shape().to_vec();
+    shape.push(i32::try_from(width).map_err(Error::from)?);
+    let len = shape
+        .iter()
+        .try_fold(1usize, |n, &d| n.checked_mul(d as usize))
+        .ok_or_else(invalid)?;
+    let mut values = vec![0f32; len];
+    table
+        .take_axis(ids, 0, context)?
+        .with_packed_bytes(context, |bytes| {
+            BlockEncoding::projection_tile(dimensions[2], bytes, &mut values)
+                .map_err(Error::other_source)
+        })?;
+    T::from_f32_slice(&values, &shape, context)
+}

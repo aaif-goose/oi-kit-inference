@@ -164,14 +164,12 @@ pub(crate) fn materialize_classified_reads<S: ParameterReadScope>(
                 let mut released_aggregate = false;
                 loop {
                     let result = match ordinary_input(source, binding) {
-                        Ok(input) => {
-                            scope
-                                .submit_ordinary(binding.name(), input)
-                                .map_err(|error| {
-                                    let capacity = S::checkpoint_capacity_exhausted(&error);
-                                    (error, capacity)
-                                })
-                        }
+                        Ok(input) => scope
+                            .submit_with_layout(binding.name(), input, binding.storage_layout())
+                            .map_err(|error| {
+                                let capacity = S::checkpoint_capacity_exhausted(&error);
+                                (error, capacity)
+                            }),
                         Err(error) => {
                             let capacity = matches!(error, StoreError::CapacityExhausted { .. });
                             Err((error.into(), capacity))

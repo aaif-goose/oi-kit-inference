@@ -223,8 +223,8 @@ pub fn fractional_causal<T: Tensor>(
     let mut output = vec![0.; q_len];
     let mut scores = vec![0.; length];
     queries.with_f32_values(context, |q| {
-        keys.with_fractional_rows(context, |k| {
-            values.with_fractional_rows(context, |v| {
+        keys.with_packed_bytes(context, |k| {
+            values.with_packed_bytes(context, |v| {
                 if q.len() != q_len || k.len() != kv_len || v.len() != kv_len {
                     return Err(bad());
                 }

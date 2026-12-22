@@ -522,6 +522,30 @@ impl CheckpointParameterBackend for CandleNeuralBackend {
         Ok(weight.clone())
     }
 
+    fn validate_bind_with_layout(
+        parameter: &Self::Parameter,
+        weight: &Self::MaterializedWeight,
+        layout: oi_kit_inference_nn::ParameterStorageLayout,
+    ) -> Result<(), Self::ParameterError> {
+        if layout == oi_kit_inference_nn::ParameterStorageLayout::BlockProjectionRows
+            && weight.value.dtype() == candle_core::DType::U8
+            && weight.value.rank() == 3
+            && parameter.value.device().is_cpu()
+            && weight.value.device().is_cpu()
+            && matches!(
+                parameter.value.dtype(),
+                candle_core::DType::F32 | candle_core::DType::BF16
+            )
+            && oi_kit_inference_checkpoint::recipe::BlockEncoding::projection_shape(
+                weight.value.dims(),
+            )
+            .is_some_and(|shape| parameter.value.dims() == shape)
+        {
+            return Ok(());
+        }
+        Self::validate_bind(parameter, weight)
+    }
+
     fn validate_bind(parameter: &CandleTensor, weight: &CandleTensor) -> Result<(), Error> {
         let target = Self::parameter_target(parameter)
             .ok_or_else(|| Error::backend("unsupported destination parameter representation"))?;

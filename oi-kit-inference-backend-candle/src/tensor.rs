@@ -498,7 +498,7 @@ impl Tensor for CandleTensor {
     fn host_fractional_rows(context: &CandleContext) -> Result<bool, Error> {
         Ok(context.device.is_cpu())
     }
-    fn with_fractional_rows<R>(
+    fn with_packed_bytes<R>(
         &self,
         _: &CandleContext,
         read: impl FnOnce(&[u8]) -> Result<R, Error>,

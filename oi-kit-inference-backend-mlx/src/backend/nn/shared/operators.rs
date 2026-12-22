@@ -14,6 +14,9 @@ pub struct MlxLinear {
 
 impl LinearOperator<MlxTensor> for MlxLinear {
     fn parameter_element_type(&self) -> Option<oi_kit_inference_nn::TensorElementType> {
+        if self.has_block_rows() {
+            return Some(oi_kit_inference_nn::TensorElementType::Bf16);
+        }
         floating_element(self.module.weight.dtype()).or_else(|| {
             // Block-scale bytes are not an activation dtype. Ordinary affine
             // parameters carry floating scales; native block formats use F32
@@ -166,6 +169,14 @@ impl common::linear::NativeProjectionInputObserver for NativeInputObserver<'_> {
     }
 }
 impl MlxLinear {
+    fn has_block_rows(&self) -> bool {
+        self.module.weight.dtype() == Dtype::Uint8
+            && self.module.weight.ndim() == 3
+            && self.topology.get("weight").is_some_and(|p| {
+                p.storage_layout == oi_kit_inference_nn::ParameterStorageLayout::BlockProjectionRows
+            })
+    }
+
     fn forward_row_affine(
         &mut self,
         input: &MlxTensor,
@@ -178,6 +189,14 @@ impl MlxLinear {
         let wide = input.cast_float(oi_kit_inference_nn::TensorElementType::F32, context)?;
         if let Some(observer) = observer {
             observer.observe(&wide)?;
+        }
+        if self.has_block_rows() {
+            return compute_tensor(super::super::matrix::block_row_projection(
+                wide.as_array(),
+                self.module.weight.as_ref(),
+                context,
+            ))?
+            .cast_float(original, context);
         }
         if let Some(output) = compute(super::super::matrix::bf16_affine_projection(
             input.as_array(),
@@ -310,6 +329,13 @@ impl MlxLinear {
         context: &Stream,
         observer: Option<&mut dyn oi_kit_inference_nn::ProjectionInputObserver<MlxTensor>>,
     ) -> Result<oi_kit_inference_nn::RowParallelProjection<MlxTensor>, ComputeError> {
+        if self.has_block_rows() {
+            return Ok(oi_kit_inference_nn::RowParallelProjection {
+                partial: self.forward_row_affine(input, context, observer)?,
+                bias: None,
+                output_cast: input.element_type(),
+            });
+        }
         let compute_element = match self.arithmetic {
             oi_kit_inference_nn::LinearArithmetic::ChannelMajorAffine => {
                 return Err(ComputeError::backend(
@@ -390,6 +416,19 @@ pub struct MlxEmbedding {
     pub(super) vocabulary_range: Option<VocabularyParallelRange>,
 }
 
+impl MlxEmbedding {
+    fn block_table(&self) -> Option<&MlxTensor> {
+        match &self.module {
+            common::linear::PhysicalEmbedding::Dense(value)
+                if value.weight.dtype() == Dtype::Uint8 && value.weight.ndim() == 3 =>
+            {
+                Some(MlxTensor::ref_cast(value.weight.as_ref()))
+            }
+            _ => None,
+        }
+    }
+}
+
 impl EmbeddingOperator<MlxTensor> for MlxEmbedding {
     fn output_element_type(&self) -> Option<oi_kit_inference_nn::TensorElementType> {
         if self.f32_lookup {
@@ -434,6 +473,17 @@ impl EmbeddingOperator<MlxTensor> for MlxEmbedding {
             }
             None => (coefficients.as_array().clone(), self.vocabulary),
         };
+        if let Some(table) = self.block_table() {
+            return oi_kit_inference_nn::weighted_embedding::weighted_embedding_rows(
+                MlxTensor::ref_cast(&coefficients),
+                rows,
+                context,
+                |ids| {
+                    oi_kit_inference_nn::weighted_embedding::lookup_block_rows(table, ids, context)
+                },
+                |value| compute(value.as_array().evaluated()).map(|_| ()),
+            );
+        }
         compute_tensor(self.module.weighted_sum(&coefficients, rows, context))
     }
     fn forward(&mut self, input: &MlxTensor, context: &Stream) -> Result<MlxTensor, ComputeError> {
@@ -457,7 +507,16 @@ impl EmbeddingOperator<MlxTensor> for MlxEmbedding {
             sentinel,
             context,
         ))?;
+        let packed = self.block_table().cloned();
         let mut gather = |ids: &Array| {
+            if let Some(table) = &packed {
+                return oi_kit_inference_nn::weighted_embedding::lookup_block_rows(
+                    table,
+                    MlxTensor::ref_cast(ids),
+                    context,
+                )
+                .map(|v| v.as_array().clone());
+            }
             let rows = compute(self.module.forward(ids, context))?;
             if self.f32_lookup {
                 compute(rows.as_dtype(safemlx::Dtype::Float32, context))
@@ -515,6 +574,14 @@ impl EmbeddingOperator<MlxTensor> for MlxEmbedding {
         input: &MlxTensor,
         context: &Stream,
     ) -> Result<MlxTensor, ComputeError> {
+        if let Some(table) = self.block_table() {
+            let wide = input.cast_float(oi_kit_inference_nn::TensorElementType::F32, context)?;
+            return compute_tensor(super::super::matrix::block_row_projection(
+                wide.as_array(),
+                table.as_array(),
+                context,
+            ));
+        }
         compute_tensor(self.module.as_linear(input.as_array(), context))
     }
 }

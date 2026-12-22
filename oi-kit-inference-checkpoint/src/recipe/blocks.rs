@@ -87,7 +87,7 @@ impl BlockEncoding {
             StoreError::InvalidPreparation("decoded matrix exceeds address space".into())
         })?;
         let mut bytes = vec![0; size];
-        self.write(inputs, source, &meta, &mut bytes)?;
+        self.write(inputs, source, &meta, &mut bytes, false)?;
         let key = "decoded.weight".to_owned();
         MemoryWeightStore::from_safetensors([(
             key.clone(),
@@ -116,7 +116,88 @@ impl BlockEncoding {
                 "incorrect decoded matrix extent".into(),
             ));
         }
-        self.write(inputs, source, &meta, bytes)
+        self.write(inputs, source, &meta, bytes, false)
+    }
+
+    /// Reorders complete four-bit projection groups into self-contained
+    /// rows. Each group stores its original low-nibble-first codes and
+    /// either the two binary16 companions or the combined FP32 scale.
+    /// No decoded matrix is allocated. Other formats retain dense lowering.
+    pub fn projection_rows(
+        self,
+        inputs: &[Recipe],
+        source: &dyn CheckpointSource,
+    ) -> Result<Option<([usize; 3], Vec<u8>)>, StoreError> {
+        if !matches!(self, Self::Fractional4 | Self::NvFp4) {
+            return Ok(None);
+        }
+        let (meta, output) = self.metadata(inputs, source)?;
+        let shape = [
+            output.shape[0],
+            output.shape[1] / self.group(),
+            self.group() / 2 + 4,
+        ];
+        let size = shape
+            .into_iter()
+            .try_fold(1usize, usize::checked_mul)
+            .ok_or_else(|| {
+                StoreError::InvalidPreparation("packed projection size overflow".into())
+            })?;
+        let mut bytes = vec![0; size];
+        self.write(inputs, source, &meta, &mut bytes, true)?;
+        Ok(Some((shape, bytes)))
+    }
+
+    /// Logical BF16 matrix geometry for validated packed projection rows.
+    pub fn projection_shape(shape: &[usize]) -> Option<[usize; 2]> {
+        let &[rows, groups, size] = shape else {
+            return None;
+        };
+        if rows == 0 || groups == 0 || !matches!(size, 132 | 12) {
+            return None;
+        }
+        Some([rows, groups.checked_mul((size - 4) * 2)?])
+    }
+
+    /// Decode a bounded projection tile in stored row order. Values round
+    /// once to BF16 before widening into FP32 multiplication operands.
+    pub fn projection_tile(
+        group_bytes: usize,
+        bytes: &[u8],
+        output: &mut [f32],
+    ) -> Result<(), StoreError> {
+        let invalid = || StoreError::InvalidPreparation("invalid projection tile".into());
+        if !matches!(group_bytes, 132 | 12) || !bytes.len().is_multiple_of(group_bytes) {
+            return Err(invalid());
+        }
+        let width = (group_bytes - 4) * 2;
+        if (bytes.len() / group_bytes).checked_mul(width) != Some(output.len()) {
+            return Err(invalid());
+        }
+        for (src, dst) in bytes
+            .chunks_exact(group_bytes)
+            .zip(output.chunks_exact_mut(width))
+        {
+            let (codes, meta) = src.split_at(group_bytes - 4);
+            let (format, scale, offset) = if group_bytes == 132 {
+                (
+                    Self::Fractional4,
+                    f16::from_le_bytes([meta[0], meta[1]]).to_f32(),
+                    f16::from_le_bytes([meta[2], meta[3]]).to_f32(),
+                )
+            } else {
+                (
+                    Self::NvFp4,
+                    f32::from_le_bytes(meta.try_into().map_err(|_| invalid())?),
+                    0.,
+                )
+            };
+            for (&b, pair) in codes.iter().zip(dst.chunks_exact_mut(2)) {
+                pair[0] = format.value(b, 0, scale, offset).to_f32();
+                pair[1] = format.value(b, 1, scale, offset).to_f32();
+            }
+        }
+        Ok(())
     }
 
     fn metadata(
@@ -134,12 +215,29 @@ impl BlockEncoding {
         Ok((meta, output))
     }
 
+    #[inline]
+    fn value(self, b: u8, lane: usize, scale: f32, offset: f32) -> bf16 {
+        let q = (b >> (4 * lane)) & 15;
+        let value = match self {
+            Self::Fractional4 => (f32::from(q) + offset) * scale,
+            Self::Affine4 => f32::from(q) * scale + offset,
+            Self::Symmetric8 => f32::from(b as i8) * scale,
+            Self::MxFp8 => crate::fp8::decode_e4m3(b) * scale,
+            Self::NvFp4 => {
+                let magnitude = [0., 0.5, 1., 1.5, 2., 3., 4., 6.][usize::from(q & 7)];
+                (if q & 8 == 0 { magnitude } else { -magnitude }) * scale
+            }
+        };
+        bf16::from_f32(value)
+    }
+
     fn write(
         self,
         inputs: &[Recipe],
         source: &dyn CheckpointSource,
         meta: &[RecipeMetadata],
         bytes: &mut [u8],
+        retain_codes: bool,
     ) -> Result<(), StoreError> {
         let invalid =
             || StoreError::InvalidPreparation("invalid packed matrix or companion".into());
@@ -170,7 +268,11 @@ impl BlockEncoding {
             return Err(invalid());
         }
         let packed = self.group() / self.per_byte();
-        let decoded = self.group() * 2;
+        let decoded = if retain_codes {
+            packed + 4
+        } else {
+            self.group() * 2
+        };
         let decode = |(i, output): (usize, &mut [u8])| -> Result<(), StoreError> {
             let group = &data[0][i * packed..(i + 1) * packed];
             let scale = match self {
@@ -186,23 +288,29 @@ impl BlockEncoding {
             if !scale.is_finite() || !offset.is_finite() {
                 return Err(invalid());
             }
+            if retain_codes {
+                // Preserve admission of finite BF16 values even though
+                // the projection performs the actual conversion later.
+                for &b in group {
+                    if !(0..2).all(|lane| self.value(b, lane, scale, offset).is_finite()) {
+                        return Err(invalid());
+                    }
+                }
+                output[..packed].copy_from_slice(group);
+                if self == Self::Fractional4 {
+                    output[packed..packed + 2].copy_from_slice(&data[1][2 * i..2 * i + 2]);
+                    output[packed + 2..].copy_from_slice(&data[2][2 * i..2 * i + 2]);
+                } else {
+                    output[packed..].copy_from_slice(&scale.to_le_bytes());
+                }
+                return Ok(());
+            }
             for (&b, pair) in group
                 .iter()
                 .zip(output.chunks_exact_mut(2 * self.per_byte()))
             {
                 for lane in 0..self.per_byte() {
-                    let q = (b >> (4 * lane)) & 15;
-                    let value = match self {
-                        Self::Fractional4 => (f32::from(q) + offset) * scale,
-                        Self::Affine4 => f32::from(q) * scale + offset,
-                        Self::Symmetric8 => f32::from(b as i8) * scale,
-                        Self::MxFp8 => crate::fp8::decode_e4m3(b) * scale,
-                        Self::NvFp4 => {
-                            let magnitude = [0., 0.5, 1., 1.5, 2., 3., 4., 6.][usize::from(q & 7)];
-                            (if q & 8 == 0 { magnitude } else { -magnitude }) * scale
-                        }
-                    };
-                    let rounded = bf16::from_f32(value);
+                    let rounded = self.value(b, lane, scale, offset);
                     if !rounded.is_finite() {
                         return Err(invalid());
                     }
