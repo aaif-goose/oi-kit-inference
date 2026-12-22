@@ -127,12 +127,16 @@ four cached steps. The first step fills the resident 128-position allocation
 and the next grows it. Both prompts include image and video IDs without
 attached features. Glimmer substitutes embedding row zero for those IDs
 before inserting any projected features. The draft's raw embedding lookup
-continues to read the original table.
+continues to read the original table. The INT4 case saves the populated
+prefix to a directory, resets the live session, restores the prefix and
+compares all four continuation rows with uninterrupted decoding.
 
-| Generated MLX CPU case | Maximum text error | Maximum image error | Maximum video error | Maximum sampled video error |
+| Generated CPU case | Maximum text error | Maximum image error | Maximum video error | Maximum sampled video error |
 | --- | --- | --- | --- | --- |
-| INT4 | 8.94e-8 | 2.98e-8 | 5.96e-8 | 5.96e-8 |
-| NVFP4 | 2.24e-7 | 1.49e-7 | 8.94e-8 | 1.34e-7 |
+| MLX INT4 | 8.94e-8 | 2.98e-8 | 5.96e-8 | 5.96e-8 |
+| MLX NVFP4 | 2.24e-7 | 1.49e-7 | 8.94e-8 | 1.34e-7 |
+| Candle INT4 | 1.49e-7 | 1.19e-7 | 2.38e-7 | 1.49e-7 |
+| Candle NVFP4 | 2.16e-7 | 2.98e-7 | 2.09e-7 | 3.09e-7 |
 
 The generated INT4 target with DFlash2 passes MLX CPU Ring loopback with
 two tensor ranks, two pipeline stages and combined 2×2 execution.
@@ -158,6 +162,9 @@ for topology in 2x1x1 1x2x1 2x2x1; do
     --backend mlx --device cpu:0 --ring "$topology" || exit 1
 done
 ```
+
+For Candle CPU, use `--features candle,image,audio,tensor-capture` and
+`--backend candle` for the text cases. The Ring loop uses MLX.
 
 For the same GGUF target and prompt, teacher-forced continuation
 `100,200,300,400` gives greedy IDs `946,2325,200,858,198` and maximum absolute
