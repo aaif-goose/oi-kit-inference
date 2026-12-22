@@ -71,9 +71,11 @@ values for scale and offset. A 128-channel head occupies 80 bytes per key or val
 For causal FP32 prefill and decode, MLX CPU and Candle CPU read K and V
 in 32-channel groups. Each group serves up to eight query rows at once.
 Scratch holds one score row per query in that batch, including a single
-row for ordinary decode. Explicit masks, activation observers and other devices
-use floating history views. Allow space for those views when sizing the
-cache. In-memory forks preserve the encoding. Prompt-cache export
+row for ordinary decode. The same path handles implicit causal attention
+across partition boundaries and observers that select only logits or other
+non-KV values. Explicit masks, observers requesting keys or values, and
+other devices use floating history views. Allow space for those views when
+sizing the cache. In-memory forks preserve the encoding. Prompt-cache export
 decodes one page of at most 128 positions per transfer, preserving the
 floating head geometry on disk. On the first fractional append after
 restore, MLX and Candle CPU repack the prefix only if decoding reproduces
@@ -153,11 +155,11 @@ and the next grows it. Both prompts include image and video IDs without
 attached features. Glimmer substitutes embedding row zero for those IDs
 before inserting any projected features. The draft's raw embedding lookup
 continues to read the original table. For both four-bit text cases, CPU runs
-compare the final prefill row and four
-cached rows under a one-layer device window with fully resident scores.
-The INT4 case saves the populated
-127-token prefix to a directory, resets the live session, restores the
-prefix and compares all four continuation rows with uninterrupted decoding.
+compare a one-layer device window with fully resident execution on the
+final prefill row and four cached rows. The prefill observer selects only
+logits. The INT4 case saves the populated 127-token prefix to a directory,
+resets the live session, restores the prefix and compares all four
+continuation rows with uninterrupted decoding.
 It repeats the comparison for the final two steps after restoring 129
 tokens from two pages of global attention history.
 

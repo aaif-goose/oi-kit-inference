@@ -239,10 +239,11 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> At
         instrumentation.observe("attention.queries", &queries)?;
         let mut cache = cache;
         // Causal batches can consume the packed history directly.
-        // Explicit masks and observers require the ordinary logical views.
+        // Only observers requesting K or V need the floating history views.
         let packed = if fractional
             && explicit_mask.is_none()
-            && !instrumentation.observed()
+            && !instrumentation.wants_tensor("attention.keys")
+            && !instrumentation.wants_tensor("attention.values")
             && self.arithmetic == oi_kit_inference_nn::AttentionArithmetic::InputScores
         {
             match cache.as_deref_mut() {
