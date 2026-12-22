@@ -176,8 +176,8 @@ pub(crate) fn round<T: Tensor>(
 }
 
 /// Causal grouped-query attention for FP32 queries and fractional KV.
-/// Each dot and weighted sum decodes a group at a time. Scratch consists
-/// of one score row, independent of the number of heads and channels.
+/// Reuse each decoded group across a small panel of queries. Scratch
+/// contains at most eight score rows, independent of heads and channels.
 pub fn fractional_causal<T: Tensor>(
     queries: &T,
     keys: &T,
@@ -221,39 +221,64 @@ pub fn fractional_causal<T: Tensor>(
     let q_len = extent([batch, heads, tokens, width])?;
     let kv_len = extent([batch, kv_heads, length, packed])?;
     let mut output = vec![0.; q_len];
-    let mut scores = vec![0.; length];
+    const PANEL: usize = 8;
+    let mut scores = vec![0.; length.checked_mul(tokens.min(PANEL)).ok_or_else(bad)?];
+    let past = length - tokens;
     queries.with_f32_values(context, |q| {
         keys.with_packed_bytes(context, |k| {
             values.with_packed_bytes(context, |v| {
                 if q.len() != q_len || k.len() != kv_len || v.len() != kv_len {
                     return Err(bad());
                 }
-                for (i, (query, out)) in q
-                    .chunks_exact(width)
-                    .zip(output.chunks_exact_mut(width))
+                for (head, (queries, dest)) in q
+                    .chunks_exact(tokens * width)
+                    .zip(output.chunks_exact_mut(tokens * width))
                     .enumerate()
                 {
-                    let start = (i / tokens / (heads / kv_heads)) * length * packed;
-                    let visible = length - tokens + i % tokens + 1;
-                    let scores = &mut scores[..visible];
-                    for (score, key) in scores.iter_mut().zip(k[start..].chunks_exact(packed)) {
-                        let mut dot = 0.;
-                        for (channels, bytes) in query.chunks_exact(32).zip(key.as_chunks::<20>().0)
-                        {
-                            for (&x, y) in channels.iter().zip(unpack_fractional4_group(bytes)) {
-                                dot = x.mul_add(y, dot);
+                    let start = (head / (heads / kv_heads)) * length * packed;
+                    for first in (0..tokens).step_by(PANEL) {
+                        let count = PANEL.min(tokens - first);
+                        let prefix = past + first;
+                        let end = start + (prefix + count) * packed;
+                        let queries = &queries[first * width..];
+                        let dest = &mut dest[first * width..];
+                        for (pos, key) in k[start..end].chunks_exact(packed).enumerate() {
+                            let mut dots = [0f32; PANEL];
+                            let begin = pos.saturating_sub(prefix);
+                            for (group, bytes) in key.as_chunks::<20>().0.iter().enumerate() {
+                                let key = unpack_fractional4_group(bytes);
+                                for row in begin..count {
+                                    let offset = row * width + group * 32;
+                                    let mut dot = dots[row];
+                                    for (&x, &y) in queries[offset..offset + 32].iter().zip(&key) {
+                                        dot = x.mul_add(y, dot);
+                                    }
+                                    dots[row] = dot;
+                                }
+                            }
+                            for row in begin..count {
+                                scores[row * length + pos] = dots[row] * scale;
                             }
                         }
-                        *score = dot * scale;
-                    }
-                    crate::arithmetic::four_lane_f32_softmax_row(scores);
-                    for (&prob, value) in scores.iter().zip(v[start..].chunks_exact(packed)) {
-                        for (channels, bytes) in
-                            out.chunks_exact_mut(32).zip(value.as_chunks::<20>().0)
+                        for (row, score) in scores.chunks_exact_mut(length).take(count).enumerate()
                         {
-                            for (dst, y) in channels.iter_mut().zip(unpack_fractional4_group(bytes))
-                            {
-                                *dst = prob.mul_add(y, *dst);
+                            crate::arithmetic::four_lane_f32_softmax_row(
+                                &mut score[..prefix + row + 1],
+                            );
+                        }
+                        for (pos, value) in v[start..end].chunks_exact(packed).enumerate() {
+                            let begin = pos.saturating_sub(prefix);
+                            for (group, bytes) in value.as_chunks::<20>().0.iter().enumerate() {
+                                let value = unpack_fractional4_group(bytes);
+                                for row in begin..count {
+                                    let prob = scores[row * length + pos];
+                                    let offset = row * width + group * 32;
+                                    for (dst, &y) in
+                                        dest[offset..offset + 32].iter_mut().zip(&value)
+                                    {
+                                        *dst = prob.mul_add(y, *dst);
+                                    }
+                                }
                             }
                         }
                     }
