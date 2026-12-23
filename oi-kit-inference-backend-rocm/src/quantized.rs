@@ -195,7 +195,7 @@ pub(crate) fn packed_host_layout(value: &IQuantTensor) -> Result<Vec<i32>, Error
     Ok(vec![extent(rows)?, extent(row_bytes)?])
 }
 
-fn packed_format(weight: &RocmTensor) -> Result<BlockFormat, Error> {
+pub(crate) fn packed_format(weight: &RocmTensor) -> Result<BlockFormat, Error> {
     weight
         .blocks()
         .filter(|_| weight.is_packed())
