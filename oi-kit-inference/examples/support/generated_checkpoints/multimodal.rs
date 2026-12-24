@@ -1681,11 +1681,19 @@ fn media_outputs(
             .and_then(serde_json::Value::as_u64)
             == Some(4);
     let (device, factory) = backend::selection()?;
-    let plan = ExecutionPlan::fully_resident(device).with_media_companions(companions.clone());
+    let mut plan = ExecutionPlan::fully_resident(device).with_media_companions(companions.clone());
+    let rank = crate::selected_ring_rank();
+    if let Some(rank) = rank {
+        plan = plan.with_topology(rank.topology());
+    }
     let mut session = PreparedTextModel::from_artifact(artifact, Default::default())?
-        .select_execution_plan(&factory, &plan, Default::default())?
+        .select_execution_plan(&factory, &plan, super::parallel_request(rank)?)?
         .load()?;
-    let side: u32 = if family == "gemma4" { 84 } else { 8 };
+    let side: u32 = match family {
+        "gemma4" => 84,
+        "mistral3" => 7,
+        _ => 8,
+    };
     let mut media = vision_inputs(side, include_video)?;
     // Keep modality, token IDs, geometry and position count identical.
     // Replacing only the pixel content must invalidate the first draft.
@@ -1858,6 +1866,7 @@ fn media_outputs(
                 ChatPart::Video(_) if family == "gemma4" => Some(128),
                 _ if matches!(family, "muse_spark" | "muse_glimmer") && path.is_file() => Some(1),
                 _ if family == "gemma4" => Some(if path.is_file() { 49 } else { 64 }),
+                _ if family == "mistral3" => Some(6),
                 _ if family == "inkling" => Some(1),
                 _ => Some(4),
             };
@@ -1899,7 +1908,10 @@ fn media_outputs(
                         control_handle: None,
                         on_event: |_| {},
                     };
-                    let split = session.model().prefill_chunking_support().is_ok();
+                    // Distributed sessions can prefill a draft prefix as one complete
+                    // invocation even when they cannot chunk a generation request.
+                    let chunkable = session.model().prefill_chunking_support().is_ok();
+                    let split = chunkable || rank.is_some();
                     for length in [3, 5, 7] {
                         let step = session.advance_draft(
                             &mut text,
@@ -1930,8 +1942,10 @@ fn media_outputs(
                             .fork_draft(&text, limits.retained_bytes)?
                             .context("plain text draft fork")?;
                         let mut bounded = request(ids.clone());
-                        bounded.settings.prefill =
-                            oi_kit_inference::api::PrefillChunkPolicy::Bounded(limits.chunk);
+                        if chunkable {
+                            bounded.settings.prefill =
+                                oi_kit_inference::api::PrefillChunkPolicy::Bounded(limits.chunk);
+                        }
                         let controlled = session.with_controlled_with_draft(
                             bounded,
                             branch,
@@ -2071,40 +2085,52 @@ fn media_outputs(
                 }
                 drop(projections);
 
-                for _ in 0..count.model_positions + 8 {
-                    let (chat, payload) = session
-                        .model_mut()
-                        .prepare_chat_input(input())?
-                        .into_parts();
-                    let input = payload.into_input(session.model(), &chat)?;
-                    let progress = if matches!(
-                        family,
-                        "lfm3_vl" | "muse_spark" | "muse_glimmer" | "qwen4_exp"
-                    ) {
-                        session.advance_draft(
-                            &mut draft,
-                            input,
-                            settings,
-                            limits,
-                            &Default::default(),
-                        )?
-                    } else {
-                        session.model_mut().prefill_exact_draft(
-                            &mut draft,
-                            input,
-                            settings,
-                            usize::try_from(count.model_positions)?.try_into()?,
-                            limits.retained_bytes,
-                            &Default::default(),
-                        )?
-                    };
-                    if progress.status == DraftStatus::Ready {
-                        break;
+                if rank.is_some() {
+                    // Collective drafts extend a settled media prefix with literal
+                    // text. Seed it through a complete image pass on all ranks.
+                    let initial = session.model().prepare_multimodal_input(&prompt(1)?)?;
+                    let (_, retained) = session.generate_retaining_draft(
+                        request(initial, first),
+                        draft,
+                        limits.retained_bytes,
+                    )?;
+                    draft = retained.into_draft();
+                } else {
+                    for _ in 0..count.model_positions + 8 {
+                        let (chat, payload) = session
+                            .model_mut()
+                            .prepare_chat_input(input())?
+                            .into_parts();
+                        let input = payload.into_input(session.model(), &chat)?;
+                        let progress = if matches!(
+                            family,
+                            "lfm3_vl" | "muse_spark" | "muse_glimmer" | "qwen4_exp"
+                        ) {
+                            session.advance_draft(
+                                &mut draft,
+                                input,
+                                settings,
+                                limits,
+                                &Default::default(),
+                            )?
+                        } else {
+                            session.model_mut().prefill_exact_draft(
+                                &mut draft,
+                                input,
+                                settings,
+                                usize::try_from(count.model_positions)?.try_into()?,
+                                limits.retained_bytes,
+                                &Default::default(),
+                            )?
+                        };
+                        if progress.status == DraftStatus::Ready {
+                            break;
+                        }
+                        ensure!(
+                            progress.status == DraftStatus::Pending,
+                            "media draft did not advance: {progress:?}"
+                        );
                     }
-                    ensure!(
-                        progress.status == DraftStatus::Pending,
-                        "media draft did not advance: {progress:?}"
-                    );
                 }
                 let positions = draft.positions();
                 ensure!(positions > 0, "media draft did not retain any positions");
@@ -2122,12 +2148,20 @@ fn media_outputs(
                     .into_iter()
                     .chain(stale.map(|old| (old, false, 0)));
                 for (branch, controlled, expected_reuse) in cases {
-                    let (chat, payload) = session
-                        .model_mut()
-                        .prepare_chat_input(input())?
-                        .into_parts();
+                    let prepared;
+                    let (input, baseline) = if rank.is_some() {
+                        let full = session.model().prepare_multimodal_input(&prompt(7)?)?;
+                        (PreparedChatInput::prepared_input(&chat, full), &expected)
+                    } else {
+                        let (rendered, payload) = session
+                            .model_mut()
+                            .prepare_chat_input(input())?
+                            .into_parts();
+                        prepared = rendered;
+                        (payload.into_input(session.model(), &prepared)?, &ordinary)
+                    };
                     let request = GenerationRequest {
-                        input: payload.into_input(session.model(), &chat)?,
+                        input,
                         settings,
                         output_mode: OutputMode::Text,
                         control_handle: None,
@@ -2147,8 +2181,8 @@ fn media_outputs(
                     };
                     ensure!(
                         output.stats().draft_prefix_tokens == expected_reuse
-                            && output.token_ids == ordinary.token_ids
-                            && output.finish_reason == ordinary.finish_reason,
+                            && output.token_ids == baseline.token_ids
+                            && output.finish_reason == baseline.finish_reason,
                         "media draft handoff differs from ordinary generation"
                     );
                 }

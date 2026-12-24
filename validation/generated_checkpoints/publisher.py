@@ -347,6 +347,39 @@ def convert_weights(weights, config, quant, *, prediction=False):
     return mapped
 
 
+def mistral3_model(config, weights):
+    import transformers
+
+    cfg = transformers.Mistral3Config(**config)
+    cfg._attn_implementation = "eager"
+    if "vision_config" not in config:
+        from transformers import MistralForCausalLM
+
+        cfg.text_config._attn_implementation = "eager"
+        model = MistralForCausalLM(cfg.text_config)
+        unpack_mlx(weights, config["quantization"], "mistral3")
+        bindings.load(model, {k.removeprefix("language_model."): v for k, v in weights.items()})
+        return model.float().eval()
+    model = transformers.Mistral3ForConditionalGeneration(cfg)
+    mapped = {}
+    for key, tensor in weights.items():
+        if key.startswith("language_model.model."):
+            key = "model.language_model." + key.removeprefix("language_model.model.")
+        elif key.startswith("language_model.lm_head."):
+            key = key.removeprefix("language_model.")
+        elif key.startswith(("vision_tower.", "multi_modal_projector.")):
+            key = "model." + key
+        mapped[key] = tensor
+    if config.get("quantization_config", {}).get("quant_method") == "fp8":
+        from mistral3_weights import apply_static_fp8
+
+        apply_static_fp8(model, mapped, dequantize=config["quantization_config"].get("dequantize", False))
+    if cfg.text_config.tie_word_embeddings:
+        mapped["lm_head.weight"] = mapped["model.language_model.embed_tokens.weight"]
+    bindings.load(model, mapped)
+    return model.float().eval()
+
+
 def construct(config):
     config = dict(config)
     kind = config.pop("model_type")
@@ -932,6 +965,8 @@ def load_model(path, family):
             config, weights = voicechat_backbone(path)
         else:
             config, weights = safetensors(path)
+        if family == "mistral3":
+            return mistral3_model(config, weights)
         if family == "gemma4":
             weights = {
                 k: v

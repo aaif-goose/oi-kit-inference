@@ -230,7 +230,10 @@ def verify_calls(family: str, role: str, modules: dict[str, int]) -> None:
         raise ValueError(f"{role}: expected a standalone {single[role]} call")
     if role in CAUSAL:
         # Nemotron-Labs exposes its causal pass through the encoder directly.
-        if count("ForCausalLM", "ForConditionalGeneration", "Ministral3Model") != 1 + CAUSAL_STEPS[role]:
+        calls = count("ForCausalLM", "ForConditionalGeneration")
+        if family != "mistral3":
+            calls += count("Ministral3Model")
+        if calls != 1 + CAUSAL_STEPS[role]:
             raise ValueError(f"{role}: incomplete publisher prefill and decode")
     if "image" in role or "video" in role:
         require("VisionModel", "VisionEmbedder")
@@ -360,6 +363,8 @@ def validate_processor(family, role, processor, tensors):
         if family in {"gemma4", "diffusion_gemma"}:
             names = ["Gemma4", "Gemma4Unified"] if family == "gemma4" else ["Gemma4"]
             expected = {name + kind + "Processor": {"pixels", "grid", "extent", "positions"} for name in names}
+        elif family == "mistral3":
+            expected = {"PixtralImageProcessor": {"pixels", "grid", "extent"}}
         elif family == "inkling":
             expected = {"InklingImageProcessor": {"pixels"}}
         elif family == "inkling2_loop":

@@ -14,6 +14,7 @@ use std::{
 
 use anyhow::{bail, ensure, Context, Result};
 use clap::{Parser, ValueEnum};
+use oi_kit_inference::api::load_tokenizer;
 use oi_kit_inference_backend_mlx::backend::MlxBackend;
 use oi_kit_inference_backend_mlx::native::ExecutionContext;
 use oi_kit_inference_core::{
@@ -26,7 +27,6 @@ use oi_kit_inference_core::{
     TensorObservationData,
 };
 use oi_kit_inference_runtime::text_session_driver::TextDecodeInput;
-use oi_kit_inference_text::tokenizer::Tokenizer;
 use safemlx::{
     memory,
     ops::indexing::{NewAxis, TryIndexOp},
@@ -108,6 +108,10 @@ struct Args {
     /// Exact comma-delimited prompt token IDs; bypasses tokenization.
     #[arg(long, value_delimiter = ',', num_args = 1.., conflicts_with = "prompt")]
     input_ids: Option<Vec<u32>>,
+
+    /// JSON array of prompt IDs for sequences larger than the OS argument limit.
+    #[arg(long, conflicts_with_all = ["prompt", "input_ids", "image_reference", "prepared_reference"])]
+    input_ids_file: Option<PathBuf>,
 
     /// Ask the tokenizer to add its configured special tokens.
     #[arg(long, default_value_t = false)]
@@ -624,6 +628,8 @@ fn main() -> Result<()> {
     inputs.extend(sidecars.iter().map(|name| root.join(name)));
     for name in [
         "config.json",
+        "params.json",
+        "tekken.json",
         "generation_config.json",
         "tokenizer.json",
         "tokenizer_config.json",
@@ -664,12 +670,13 @@ fn main() -> Result<()> {
             .map(|path| replay_image_prompt(path, stream, weights_stream))
             .transpose()?
     };
-    let (prompt_text, input_ids) = match (&replay, args.input_ids) {
-        (Some(replay), _) => (None, replay.tokens.clone()),
-        (_, Some(ids)) => (None, ids),
-        (_, None) => {
-            let tokenizer = Tokenizer::from_file(args.model.join("tokenizer.json"))
-                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    let (prompt_text, input_ids) = match (&replay, args.input_ids, args.input_ids_file) {
+        (Some(replay), _, _) => (None, replay.tokens.clone()),
+        (_, Some(ids), _) => (None, ids),
+        (_, None, Some(path)) => (None, serde_json::from_slice(&fs::read(path)?)?),
+        (_, None, None) => {
+            let tokenizer =
+                load_tokenizer(&args.model).map_err(|error| anyhow::anyhow!(error.to_string()))?;
             let ids = tokenizer
                 .encode(prompt, args.add_special_tokens)
                 .map_err(|error| anyhow::anyhow!(error.to_string()))?
@@ -737,7 +744,7 @@ fn main() -> Result<()> {
     // Under teacher forcing these are independent predictions conditioned on
     // the supplied path, not one contiguous generated sequence.
     let decoded_greedy_tokens = if forced_ids.is_none() {
-        Tokenizer::from_file(args.model.join("tokenizer.json"))
+        load_tokenizer(&args.model)
             .ok()
             .and_then(|tokenizer| tokenizer.decode(&run.greedy_token_ids, false).ok())
     } else {
@@ -1112,9 +1119,13 @@ fn f32_bytes(values: &[f32]) -> Vec<u8> {
 
 fn ensure_distinct_outputs(args: &Args, json: &Path, tensors: &Path) -> Result<()> {
     let mut protected = Vec::new();
-    for path in [&args.residency_plan, &args.expert_cache_plan]
-        .into_iter()
-        .flatten()
+    for path in [
+        &args.residency_plan,
+        &args.expert_cache_plan,
+        &args.input_ids_file,
+    ]
+    .into_iter()
+    .flatten()
     {
         protected.push(path.clone());
     }

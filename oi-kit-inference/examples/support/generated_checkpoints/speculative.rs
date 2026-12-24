@@ -192,24 +192,7 @@ fn compare_execution(
     }
     let load = |plan: &ExecutionPlan| -> Result<_> {
         let artifact = inspect_artifact(&ArtifactSource::new(path))?;
-        let parallel = rank
-            .map(|rank| -> Result<_> {
-                use oi_kit_inference_core::communication::{
-                    CommunicationCompletionPolicy, PipelineActivationDtype,
-                };
-                use oi_kit_inference_runtime::{ParallelLoadRequest, PipelineWireContract};
-                Ok(ParallelLoadRequest::new(
-                    rank,
-                    PipelineWireContract::new(PipelineActivationDtype::Float32),
-                    1,
-                    32,
-                    CommunicationCompletionPolicy::new(
-                        std::time::Duration::from_secs(30),
-                        oi_kit_inference_core::CompletionCancellationMode::QuarantineUntilComplete,
-                    )?,
-                )?)
-            })
-            .transpose()?;
+        let parallel = super::parallel_request(rank)?;
         Ok(
             PreparedTextModel::from_artifact(artifact, Default::default())?
                 .select_execution_plan(&factory, plan, parallel)?

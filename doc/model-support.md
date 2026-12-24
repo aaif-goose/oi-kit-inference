@@ -68,6 +68,7 @@ inputs for a run.
 | Family | Inputs | SafeTensors | GGUF | Notable support |
 | --- | --- | :---: | :---: | --- |
 | Llama / Mistral | text | yes | yes | full or sliding attention, tied or untied head |
+| Ministral 3 (3B, 8B, 14B) / Mistral Small 3.2 (24B) | text, images | `mistral3` or consolidated | Tekken `mistral3` or Small 3.2 `llama`, plus Pixtral projector for images | causal decoder, interleaved images and Tekken chat. [Validation and FP8 arithmetic](mistral3-validation.md) |
 | Phi-4 (original 14B) | text | `phi3` | `phi3` | fused QKV and gate/up projections, full-head RoPE; [validation](phi4-validation.md) |
 | Nanbeige 4.2 | text | yes | `nanbeige` | shared-weight repeated GQA/SwiGLU stack; independent KV caches for each pass; [validation](nanbeige-validation.md) |
 | Qwen2 / Qwen2.5 | text | yes | `qwen2` | dense text models; exact full/sliding schedules |

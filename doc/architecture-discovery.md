@@ -557,6 +557,12 @@ Selectable counts, normalization, score transforms and correction-bias identitie
 come from those declarations. Routing observation phases and allowed interventions
 remain explicit contracts.
 
+Ministral 3 and Mistral Small 3.2 expose a causal dense decoder under
+`mistral3`. An admitted Pixtral tower adds image processing, patch embedding,
+vision attention, spatial merge and projection nodes. Decoder attention
+remains causal across the complete sequence of image and text positions.
+Each image has separate bidirectional visibility within the vision tower.
+
 Nemotron-Labs-Diffusion text discovery borrows the complete decoder declaration
 retained by family configuration. Static vocabulary ownership, head geometry,
 gated connectivity and normalization slots come from the same scopes as source

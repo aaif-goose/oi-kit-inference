@@ -7,7 +7,7 @@
 # hardware profile is a reviewed baseline change, not routine test churn.
 
 schema_version: 1
-manifest_revision: 2
+manifest_revision: 3
 observed_at: "2026-08-14"
 
 policy:
@@ -310,6 +310,50 @@ cases:
     benchmark_profile: decoder_standard
     hardware_profile: l4x1
     timeout_minutes: 45
+
+  - id: ministral3_3b_bf16
+    family: mistral3
+    branch: ministral3_3b_pixtral
+    status: enabled
+    schedule: manual
+    model:
+      repo: mistralai/Ministral-3-3B-Instruct-2512-BF16
+      revision: ef287ce8b4b5f858eaf679e9d6402265beb8624f
+      model_type: mistral3
+      gated: false
+      expected_weight_bytes: 7698241056
+      expected_weight_bytes_source: hub_api_root_model_safetensors_sum
+    coverage: [text, image, dense, pixtral, yarn, tied_head]
+    inputs: [text_correctness, text_performance, image_correctness]
+    reference:
+      implementation: transformers
+      trust_remote_code: false
+    correctness_profile: bf16_reference
+    benchmark_profile: multimodal_standard
+    hardware_profile: l4x1
+    timeout_minutes: 45
+
+  - id: mistral_small_32_bf16
+    family: mistral3
+    branch: mistral_small_32_pixtral
+    status: enabled
+    schedule: manual
+    model:
+      repo: mistralai/Mistral-Small-3.2-24B-Instruct-2506
+      revision: 95a6d26c4bfb886c58daf9d3f7332c857cb27b43
+      model_type: mistral3
+      gated: false
+      expected_weight_bytes: 48022800560
+      expected_weight_bytes_source: hub_api_root_model_safetensors_sum
+    coverage: [text, image, dense, pixtral, rope, untied_head]
+    inputs: [text_correctness, text_performance, image_correctness]
+    reference:
+      implementation: transformers
+      trust_remote_code: false
+    correctness_profile: bf16_reference
+    benchmark_profile: multimodal_standard
+    hardware_profile: a100_large
+    timeout_minutes: 90
 
   - id: qwen2_dense
     family: qwen2_qwen2_5

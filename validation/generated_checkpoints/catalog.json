@@ -15647,6 +15647,146 @@
       "family": "llama"
     },
     {
+      "id": "ministral3-safetensors-bf16",
+      "family": "mistral3",
+      "profile": "ministral3-pixtral",
+      "format": "safetensors",
+      "quantization": "BF16",
+      "recipe": "ministral3-bf16",
+      "reference_inputs": [
+        "text",
+        "image"
+      ],
+      "tags": [
+        "ring-loopback",
+        "storage-text",
+        "image",
+        "visual-processor",
+        "mistral3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "official",
+          "repository": "mistralai/Ministral-3-3B-Instruct-2512-BF16",
+          "revision": "ef287ce8b4b5f858eaf679e9d6402265beb8624f",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ministral3-safetensors-fp8",
+      "family": "mistral3",
+      "profile": "ministral3-pixtral",
+      "format": "safetensors",
+      "quantization": "FP8-E4M3-STATIC",
+      "recipe": "ministral3-fp8",
+      "reference_inputs": [
+        "text",
+        "image"
+      ],
+      "tags": [
+        "static-e4m3",
+        "ring-loopback",
+        "storage-text",
+        "image",
+        "visual-processor",
+        "mistral3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "official",
+          "repository": "mistralai/Ministral-3-3B-Instruct-2512",
+          "revision": "d07744a1b69c36ce86636d90ac03c7ca710d40d4",
+          "files": [
+            "config.json",
+            "model.safetensors"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ministral3-safetensors-fp8-dequantized",
+      "family": "mistral3",
+      "profile": "ministral3-pixtral",
+      "format": "safetensors",
+      "quantization": "FP8-E4M3-DEQUANTIZED",
+      "recipe": "ministral3-fp8-dequantized",
+      "reference_inputs": [
+        "text",
+        "image"
+      ],
+      "tags": [
+        "ring-loopback",
+        "storage-text",
+        "image",
+        "visual-processor",
+        "mistral3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "official",
+          "repository": "mistralai/Ministral-3-3B-Instruct-2512",
+          "revision": "d07744a1b69c36ce86636d90ac03c7ca710d40d4",
+          "files": [
+            "config.json",
+            "model.safetensors"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "mistral-small32-mlx-affine4",
+      "family": "mistral3",
+      "profile": "mistral-small32-text",
+      "format": "safetensors",
+      "quantization": "MLX-AFFINE4-G64",
+      "recipe": "mistral-small32-mlx-affine4",
+      "reference_inputs": ["text"],
+      "tags": ["storage-text", "mistral3-checkpoint"],
+      "sources": [
+        {
+          "publisher": "mlx-community",
+          "repository": "mlx-community/Mistral-Small-3.2-24B-Instruct-2506-4bit",
+          "revision": "2a1d5eabfc504747bdc24178394821a1efc0edde",
+          "files": ["config.json", "model.safetensors.index.json"]
+        }
+      ]
+    },
+    {
+      "id": "mistral-small32-safetensors-bf16",
+      "family": "mistral3",
+      "profile": "mistral-small32-pixtral",
+      "format": "safetensors",
+      "quantization": "BF16",
+      "recipe": "mistral-small32-bf16",
+      "reference_inputs": [
+        "text",
+        "image"
+      ],
+      "tags": [
+        "ring-loopback",
+        "ring-pipeline",
+        "storage-text",
+        "image",
+        "visual-processor",
+        "mistral3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "official",
+          "repository": "mistralai/Mistral-Small-3.2-24B-Instruct-2506",
+          "revision": "95a6d26c4bfb886c58daf9d3f7332c857cb27b43",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json"
+          ]
+        }
+      ]
+    },
+    {
       "id": "mistral-safetensors-bf16",
       "family": "llama",
       "profile": "mistral-sliding",

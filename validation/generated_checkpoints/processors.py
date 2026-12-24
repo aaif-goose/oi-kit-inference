@@ -238,6 +238,24 @@ class Media:
         video = self.is_video
         height, width = self.source["height"], self.source["width"]
         frames = np.asarray(self.source["frames"], dtype=np.uint8).reshape(-1, height, width, 3)
+        if family == "mistral3":
+            from transformers import PixtralImageProcessor
+
+            patch = config.vision_config.patch_size
+            edge = config.vision_config.image_size
+            processor = PixtralImageProcessor(
+                size={"longest_edge": edge}, patch_size={"height": patch * config.spatial_merge_size, "width": patch * config.spatial_merge_size}
+            )
+            data = processor(frames[0], return_tensors="pt")
+            pixels = data["pixel_values"]
+            h, w = (int(x) // patch for x in data["image_sizes"][0])
+            patches = pixels[0].unfold(1, patch, patch).unfold(2, patch, patch)
+            grid = [[1, h, w]]
+            self.observe(processor, pixels=patches.permute(1, 2, 0, 3, 4).reshape(h*w, -1),
+                         grid=grid, extent=grid)
+            merge = config.spatial_merge_size
+            self.expansion = [w // merge] * (h // merge)
+            return dict(data)
         processor = self._processor(family, config, path, projector)
         if video:
             sampling = self.source["sampling"]
