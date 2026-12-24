@@ -65,6 +65,7 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("--probe", type=Path, help="directory with perf and optional long probe files")
     parser.add_argument("--generate", action="store_true", help="also generate 64 cached predictions")
+    parser.add_argument("--stream-fp8", action="store_true", help="widen one static FP8 projection at a time")
     args = parser.parse_args()
     torch.set_num_threads(8)
     prompt, continuation = inputs(args.checkpoint)
@@ -73,7 +74,7 @@ def main():
         args.directory.mkdir(parents=True, exist_ok=True)
         for name, ids in [("prompt", prompt), ("continuation", continuation)]:
             (args.directory / name).write_text(",".join(map(str, ids)))
-        model = encoded_model(args.checkpoint).eval()
+        model = encoded_model(args.checkpoint, stream=args.stream_fp8).eval()
         run = run_sequence(torch, model, torch.device("cpu"), prompt, continuation,
                            True, require_cache_length=True)
         tensors = {"prefill.logits": run.prefill_logits, "decode.logits": run.decode_logits,
@@ -102,6 +103,10 @@ def main():
     metrics = dict(perplexity=perplexity(a, continuation), reference_perplexity=perplexity(b, continuation),
                    matched=int((a.argmax(-1) == b.argmax(-1)).sum()), rows=len(a),
                    worst_relative_l2=float(((a-b).norm(dim=-1) / b.norm(dim=-1)).max()))
+    metrics["min_cosine"] = float(torch.nn.functional.cosine_similarity(a, b).min())
+    metrics["min_top5_overlap"] = min(
+        len(set(x) & set(y)) for x, y in zip(a.topk(5).indices.tolist(), b.topk(5).indices.tolist(), strict=True)
+    )
     if args.generate:
         free = load_file(args.probe / "long.safetensors")
         actual = probe_scores(free, 65).argmax(-1).tolist()

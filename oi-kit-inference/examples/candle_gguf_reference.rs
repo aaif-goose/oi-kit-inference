@@ -1,4 +1,4 @@
-//! Compare public Candle prefill and cached decode to validation/gguf_reference.cpp.
+//! Compare Candle prefill and cached decode to checkpoint reference rows.
 use anyhow::{ensure, Context, Result};
 use clap::Parser;
 use oi_kit_inference_backend_candle::{CandleBackendFactory, CandleContext, CandleTensor};
@@ -19,6 +19,11 @@ use std::path::PathBuf;
 #[derive(Parser)]
 struct Args {
     checkpoint: PathBuf,
+    #[arg(long, default_value = "cpu:0")]
+    device: String,
+    /// Limit each prefill invocation when only the last prompt row is scored.
+    #[arg(long, conflicts_with = "all_prefill")]
+    prefill_chunk_tokens: Option<std::num::NonZeroUsize>,
     /// Reference scores with the runner's adjacent JSON token manifest.
     reference: PathBuf,
     /// Compare every prompt position to a reference exported with --all-prefill.
@@ -71,7 +76,7 @@ fn main() -> Result<()> {
             && report.output.greedy_token_ids.len() == decode.len() + 1,
         "incomplete reference"
     );
-    let device = DevicePlan::new("candle", "cpu:0")?;
+    let device = DevicePlan::new("candle", &args.device)?;
     let factory = CandleBackendFactory::for_device(&device)?;
     let plan = ExecutionPlan::fully_resident(device);
     let inspection =
@@ -89,7 +94,20 @@ fn main() -> Result<()> {
         [],
         [],
     )?];
-    let input = PreparedTextPrompt::from(TextPromptView::new(&parts));
+    let mut input = PreparedTextPrompt::from(TextPromptView::new(&parts));
+    if let Some(limit) = args.prefill_chunk_tokens {
+        use oi_kit_inference_core::backend::TextOperationDriver;
+        type Driver = PreparedTextDriver<CandleContext, CandleContext>;
+        let (backend, session) = runtime.parts_mut();
+        <Driver as TextOperationDriver<CandleContext>>::text_prefill_chunking_support(session)
+            .map_err(anyhow::Error::msg)?;
+        let config = oi_kit_inference_core::TextGenerationConfig::new(
+            oi_kit_inference_core::resolve_generation_config(None, Default::default())?,
+        )
+        .with_prefill_chunk_policy(oi_kit_inference_core::PrefillChunkPolicy::Bounded(limit));
+        let mut state = session.start_text_generation(backend, config)?;
+        while Driver::prefill_text_prefix(&mut runtime, &mut input, limit, &mut state)? {}
+    }
     let mut output = if args.all_prefill {
         let (backend, session) = runtime.parts_mut();
         let mut logits = PrefillLogits::default();

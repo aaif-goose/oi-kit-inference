@@ -68,7 +68,9 @@ inputs for a run.
 | Family | Inputs | SafeTensors | GGUF | Notable support |
 | --- | --- | :---: | :---: | --- |
 | Llama / Mistral | text | yes | yes | full or sliding attention, tied or untied head |
-| Ministral 3 (3B, 8B, 14B) / Mistral Small 3.2 (24B) | text, images | `mistral3` or consolidated | Tekken `mistral3` or Small 3.2 `llama`, plus Pixtral projector for images | causal decoder, interleaved images and Tekken chat. [Validation and FP8 arithmetic](mistral3-validation.md) |
+| Ministral 3 (3B, 8B, 14B), Devstral Small 2 (24B), Mistral Medium 3.5 (128B) | text, images | `mistral3` or consolidated | `mistral3` with matching Pixtral projector for images | causal YaRN decoder, static FP8 and interleaved images. [Validation by release](mistral3-validation.md) |
+| Mistral Small 3.1 Base and Instruct, Small 3.2, Magistral Small 2509 (24B) | text, images | `mistral3` or consolidated | Tekken `llama` with matching Pixtral projector for images | ordinary RoPE, raw completion on Base and release-specific chat. [Validation by release](mistral3-validation.md) |
+| Devstral 2 (123B) | text | standalone `ministral3` or consolidated | Tekken `llama` | causal YaRN decoder with no image encoder or projector. [Validation by release](mistral3-validation.md) |
 | Phi-4 (original 14B) | text | `phi3` | `phi3` | fused QKV and gate/up projections, full-head RoPE; [validation](phi4-validation.md) |
 | Nanbeige 4.2 | text | yes | `nanbeige` | shared-weight repeated GQA/SwiGLU stack; independent KV caches for each pass; [validation](nanbeige-validation.md) |
 | Qwen2 / Qwen2.5 | text | yes | `qwen2` | dense text models; exact full/sliding schedules |
