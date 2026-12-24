@@ -195,6 +195,13 @@ pub fn decode_e4m3(value: u8) -> f32 {
     sign * significand as f32 * 2f32.powi(exponent)
 }
 
+/// Expands E4M3FN bytes using one FP32 multiplier per tensor. Use a unit
+/// multiplier when the contraction applies the scale to its accumulator.
+pub fn expand_e4m3(bytes: &[u8], multiplier: f32) -> Vec<f32> {
+    let table: [f32; 256] = std::array::from_fn(|i| decode_e4m3(i as u8) * multiplier);
+    bytes.iter().map(|&code| table[code as usize]).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

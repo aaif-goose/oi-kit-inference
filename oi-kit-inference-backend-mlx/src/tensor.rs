@@ -459,6 +459,24 @@ impl Tensor for MlxTensor {
         }
     }
 
+    /// Keep the activation on the selected stream through both E4M3 conversions.
+    fn quantize_static_fp8(&self, scale: f32, context: &Self::Context) -> Result<Self, Error> {
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(Error::backend("invalid FP8 activation scale"));
+        }
+        let scale = Array::from_f32(scale);
+        let input = backend(self.as_array().as_dtype(Dtype::Float32, context))?;
+        #[cfg(not(feature = "cuda"))]
+        if backend(context.get_device().and_then(|d| d.get_type()))? == safemlx::DeviceType::Gpu {
+            return tensor(crate::backend::nn::fp8::static_e4m3::round(
+                &input, &scale, context,
+            ));
+        }
+        let normalized = backend(input.divide(&scale, context))?;
+        let codes = backend(normalized.to_fp8(context))?;
+        tensor(codes.from_fp8(Dtype::Float32, context))
+    }
+
     fn divide(&self, rhs: &Self, context: &Self::Context) -> Result<Self, Error> {
         tensor(Array::divide(self.as_array(), rhs.as_array(), context))
     }

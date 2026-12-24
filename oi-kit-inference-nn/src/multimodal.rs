@@ -208,6 +208,35 @@ pub struct FlattenedPatchSpec {
 }
 
 impl FlattenedPatchSpec {
+    /// Validates packed rows and returns the flattened projection kernel
+    /// for backends with an explicit accumulation policy.
+    pub fn projection_weight<T: Tensor>(
+        self,
+        input: &T,
+        weight: &T,
+        context: &T::Context,
+    ) -> Result<T, Error> {
+        let input_width = self.input_width()?;
+        if input.shape().len() != 2 || input.shape()[1] != input_width {
+            return Err(Error::backend(format!(
+                "flattened patch input must have shape [patches, {input_width}], got {:?}",
+                input.shape()
+            )));
+        }
+        let expected_elements = self
+            .output
+            .checked_mul(input_width)
+            .ok_or_else(|| Error::backend("flattened patch weight dimensions overflowed i32"))?;
+        let actual_elements = checked_elements(weight.shape())?;
+        if weight.shape()[0] != self.output || actual_elements != expected_elements {
+            return Err(Error::backend(format!(
+                "flattened patch weight must contain {expected_elements} values, got shape {:?}",
+                weight.shape()
+            )));
+        }
+        weight.reshape(&[self.output, input_width], context)
+    }
+
     /// Describes the dense affine geometry of [`project_flattened_patches`].
     ///
     /// This is an unbound `Tensor::linear` invocation after reshaping the patch
@@ -276,24 +305,7 @@ pub fn project_flattened_patches<T: Tensor>(
     spec: FlattenedPatchSpec,
     context: &T::Context,
 ) -> Result<T, Error> {
-    let input_width = spec.input_width()?;
-    if input.shape().len() != 2 || input.shape()[1] != input_width {
-        return Err(Error::backend(format!(
-            "flattened patch input must have shape [patches, {input_width}], got {:?}",
-            input.shape()
-        )));
-    }
-    let expected_elements = spec
-        .output
-        .checked_mul(input_width)
-        .ok_or_else(|| Error::backend("flattened patch weight dimensions overflowed i32"))?;
-    let actual_elements = checked_elements(weight.shape())?;
-    if weight.shape()[0] != spec.output || actual_elements != expected_elements {
-        return Err(Error::backend(format!(
-            "flattened patch weight must contain {expected_elements} values, got shape {:?}",
-            weight.shape()
-        )));
-    }
+    let weight = spec.projection_weight(input, weight, context)?;
     if let Some(bias) = bias {
         if bias.shape() != [spec.output] {
             return Err(Error::backend(format!(
@@ -303,7 +315,6 @@ pub fn project_flattened_patches<T: Tensor>(
             )));
         }
     }
-    let weight = weight.reshape(&[spec.output, input_width], context)?;
     T::linear(input, &weight, bias, context)
 }
 

@@ -1,4 +1,4 @@
-//! Hyperbolic tangent with two-component binary32 intermediate arithmetic.
+//! Hyperbolic tangent and rotary tables with two-component binary32 intermediate arithmetic.
 // Adapted from SLEEF xtanhf, expk2f and df.h at revision
 // 5a1d179df9cf652951b59010a2d2075372d67f68. See THIRD-PARTY-NOTICES.
 
@@ -76,4 +76,36 @@ pub fn tanh(value: f32) -> f32 {
     difference
         .divide(exponential.ordered_sum(inverse))
         .copysign(value)
+}
+
+// Adapted from SLEEF xsinf_u1 and xcosf_u1 at the revision above.
+fn reduced_sine(angle: f32, quadrant: f32) -> f32 {
+    // Split pi/2 keeps cancellation near multiples of pi/2 in the low word.
+    let t = Pair(angle, 0.0)
+        .sum(Pair(quadrant * -1.570_739_7, 0.0))
+        .sum(Pair(quadrant * -5.657_971e-5, 0.0))
+        .sum(Pair(quadrant * -9.920_936e-10, 0.0));
+    let square = t.square();
+    let poly = 2.608_316e-6_f32
+        .mul_add(square.0, -0.000_198_106_91)
+        .mul_add(square.0, 0.008_333_079);
+    let tail = Pair(-0.166_666_6, 0.0).ordered_sum(Pair(poly * square.0, 0.0));
+    let factor = Pair(1.0, 0.0).ordered_sum(tail.mul(square));
+    t.0.mul_add(factor.0, t.1.mul_add(factor.0, t.0 * factor.1))
+}
+
+/// Evaluates FP32 rotary tables with paired range reduction for small angles.
+pub fn sin_cos(angle: f32) -> (f32, f32) {
+    if angle.abs() >= 256.0 || !angle.is_finite() {
+        return angle.sin_cos();
+    }
+    let half_turn = angle * std::f32::consts::FRAC_1_PI;
+    let even = 2.0 * half_turn.round_ties_even();
+    let odd = 2.0 * (half_turn - 0.5).round_ties_even() + 1.0;
+    let sin = reduced_sine(angle, even);
+    let cos = reduced_sine(angle, odd);
+    (
+        if even as i32 & 2 == 0 { sin } else { -sin },
+        if odd as i32 & 2 == 0 { -cos } else { cos },
+    )
 }

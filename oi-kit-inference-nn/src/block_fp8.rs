@@ -1,4 +1,4 @@
-//! Scalar realization of the block-FP8 activation arithmetic.
+//! Static tensor-scale projections and dynamic block-FP8 activation rounding.
 
 use oi_kit_inference_checkpoint::fp8::decode_e4m3;
 
@@ -22,6 +22,74 @@ pub(crate) fn encode_e4m3_saturating(value: f32) -> u8 {
         }
     };
     (code as u8) | if value.is_sign_negative() { 128 } else { 0 }
+}
+
+/// Computes a dense FP32 projection in contiguous groups of 128 features.
+/// Each group contributes one FP32 product matrix to the ordered sum.
+/// Inputs have already been quantized. Apply tensor scales after reduction.
+pub fn project_blocks<T: crate::Tensor>(
+    input: &T,
+    weight: &T,
+    context: &T::Context,
+) -> Result<T, crate::Error> {
+    use crate::{Error, Index, TensorElementType};
+    let &[columns, width] = weight.shape() else {
+        return Err(Error::backend("expected matrix for blocked projection"));
+    };
+    if width <= 0
+        || columns <= 0
+        || input.shape().last() != Some(&width)
+        || input.element_type() != Some(TensorElementType::F32)
+        || weight.element_type() != Some(TensorElementType::F32)
+    {
+        return Err(Error::backend("invalid FP32 blocked projection operands"));
+    }
+    let mut result = None::<T>;
+    let mut slice = vec![Index::Full; input.shape().len()];
+    for start in (0..width).step_by(128) {
+        let span = Index::Range(start, start.saturating_add(128).min(width));
+        *slice.last_mut().expect("checked feature axis") = span;
+        let x = input.index(&slice, context)?;
+        let w = weight.index(&[Index::Full, span], context)?;
+        let partial = T::matmul(&x, &w.swap_axes(0, 1, context)?, context)?;
+        result = Some(match result {
+            Some(acc) => acc.add(&partial, context)?,
+            None => partial,
+        });
+    }
+    Ok(result.expect("positive projection width"))
+}
+
+/// Quantizes to unscaled E4M3 codes with saturation, represented as FP32.
+/// Only the calibration value needs to be read when rounding on device.
+pub fn static_activation<T: crate::Tensor>(
+    input: &T,
+    scale: &T,
+    context: &T::Context,
+) -> Result<T, crate::Error> {
+    let scale = scale.to_f32_vec(context)?;
+    let [scale] = scale.as_slice() else {
+        return Err(crate::Error::backend("expected scalar activation scale"));
+    };
+    input.quantize_static_fp8(*scale, context)
+}
+
+pub(crate) fn round_static_on_host<T: crate::Tensor>(
+    input: &T,
+    scale: f32,
+    context: &T::Context,
+) -> Result<T, crate::Error> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(crate::Error::backend("invalid FP8 activation scale"));
+    }
+    let mut values = input.to_f32_vec(context)?;
+    for v in &mut values {
+        if !v.is_finite() {
+            return Err(crate::Error::backend("nonfinite FP8 input"));
+        }
+        *v = decode_e4m3(encode_e4m3_saturating(*v / scale));
+    }
+    T::from_f32_slice(&values, input.shape(), context)
 }
 
 /// Simulates dynamic E4M3 activation quantization followed by FP32 dequantization.

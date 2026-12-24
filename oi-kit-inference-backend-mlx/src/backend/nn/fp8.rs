@@ -6,6 +6,34 @@
 //! paths decode weights as they accumulate, including routed group banks.
 //! The CPU fallback expands the selected matrices.
 
+#[cfg(not(feature = "cuda"))]
+pub(crate) mod static_e4m3;
+
+/// Fused tensor-scale path on Metal. Other devices expand one matrix
+/// per invocation and reuse the portable ordered FP32 contraction.
+pub(crate) fn static_projection(
+    input: &Array,
+    weight: &Array,
+    scales: Option<(&Array, &Array)>,
+    stream: &Stream,
+) -> Result<Array, Exception> {
+    #[cfg(not(feature = "cuda"))]
+    if !is_cpu_stream(stream)? {
+        return static_e4m3::project(input, weight, scales, stream);
+    }
+    let dense = weight.from_fp8(Dtype::Float32, stream)?;
+    let result = oi_kit_inference_nn::block_fp8::project_blocks(
+        &crate::MlxTensor::from_array(input.clone()),
+        &crate::MlxTensor::from_array(dense),
+        stream,
+    )
+    .map_err(Exception::from_source)?;
+    match scales {
+        Some((a, b)) => result.as_array().multiply(a, stream)?.multiply(b, stream),
+        None => Ok(result.as_array().clone()),
+    }
+}
+
 use std::cell::RefCell;
 
 use super::grouping::grouped_matmul;

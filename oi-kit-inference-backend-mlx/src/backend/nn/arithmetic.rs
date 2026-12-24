@@ -17,6 +17,8 @@ pub(super) use oi_kit_inference_nn::arithmetic::ordered_metal::sigmoid_header as
 pub(crate) enum Pointwise<'a> {
     Sigmoid,
     Silu,
+    EagerSilu,
+    Gelu,
     PairedTanh,
     SigmoidProduct(&'a Array),
     OrderedSigmoid,
@@ -30,6 +32,8 @@ pub(crate) fn f32_pointwise(
     let (opcode, factor) = match operation {
         Pointwise::Sigmoid => (1, None),
         Pointwise::Silu => (2, None),
+        Pointwise::EagerSilu => (8, None),
+        Pointwise::Gelu => (7, None),
         Pointwise::PairedTanh => (3, None),
         Pointwise::SigmoidProduct(values) => (4, Some(values)),
         Pointwise::OrderedSigmoid => (5, None),
@@ -84,6 +88,32 @@ pub(crate) fn f32_pointwise(
                         output[i] = metal::precise::divide(1.0f, 1.0f + stable_exp_f32(-x));
                     } else if (OP == 2) {
                         output[i] = x / (1.0f + stable_exp_f32(-x));
+                    } else if (OP == 8) {
+                        // Eager CPU SiLU uses eight-wide vectors within each
+                        // parallel range and scalar expf for its remainder.
+                        // Preserve the pinned eight-worker partition without
+                        // splitting the GPU launch or reading activations back.
+                        uint count = threads_per_grid.x;
+                        uint ranges = min(8u, (count + 32767u) / 32768u);
+                        uint span = (count + ranges - 1) / ranges;
+                        bool scalar = false;
+                        if ((span | count) & 7u) {
+                            uint start = (i / span) * span;
+                            uint length = min(span, count - start);
+                            scalar = i - start >= (length & ~7u);
+                        }
+                        float e = scalar ? ordered_exp_f32(-x) : stable_exp_f32(-x);
+                        output[i] = metal::precise::divide(x, 1.0f + e);
+                    } else if (OP == 7) {
+                        // Abramowitz & Stegun 7.1.26 with a vector exponential.
+                        float z = x * 0.7071067811865475f;
+                        float t = metal::precise::divide(1.0f, fma(0.3275911f, abs(z), 1.0f));
+                        float r = fma(1.061405429f, t, -1.453152027f);
+                        r = fma(r, t, 1.421413741f);
+                        r = fma(r, t, -0.284496736f);
+                        r = fma(r, t, 0.254829592f);
+                        float erf = fma(r, -t * vector_exp_f32(-z * z), 1.0f);
+                        output[i] = (x * 0.5f) * (1.0f + (z < 0 ? -erf : erf));
                     } else if (OP == 3) {
                         output[i] = paired_tanh_f32(x);
                     } else if (OP == 4) {
@@ -96,6 +126,7 @@ pub(crate) fn f32_pointwise(
                     "#,
                     [
                         metal_arithmetic_header(),
+                        oi_kit_inference_nn::arithmetic::ordered_metal::VECTOR_EXP,
                         ordered_sigmoid_header(),
                         oi_kit_inference_nn::arithmetic::ordered_metal::TANH,
                         oi_kit_inference_nn::arithmetic::ordered_metal::PAIRED_TANH,

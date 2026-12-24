@@ -2,7 +2,8 @@
 
 pub mod ordered_f32;
 pub mod ordered_metal;
-mod paired_f32_tanh;
+mod paired_f32;
+pub use paired_f32::sin_cos;
 mod residual_depthwise;
 mod window;
 pub use residual_depthwise::{ResidualDepthwiseFilter, ResidualScale, TapModulation};
@@ -211,7 +212,7 @@ impl ScalarF32Activation {
         let operation = match self {
             Self::Sigmoid => ordered_f32::scalar_sigmoid,
             Self::Tanh => f32::tanh,
-            Self::PairedTanh => paired_f32_tanh::tanh,
+            Self::PairedTanh => paired_f32::tanh,
         };
         ordered_f32::map_scalar(input, context, operation)
     }

@@ -1024,6 +1024,10 @@ pub enum LinearArithmetic {
     /// a complete FP32 affine result before returning activation precision.
     /// Other physical encodings retain their native projection reduction.
     ChannelMajorAffine,
+    /// A dense matrix of one E4M3FN byte per weight, with no embedded scales.
+    /// The input contains unscaled E4M3FN values represented as FP32.
+    /// Sum 128-feature FP32 products in order, then apply any tensor scales.
+    StaticE4M3,
     /// Prefer the encoding's packed Q8 activation dot for native FP32 GGML projections.
     GgmlBlockDot,
     /// Quantize FP32 activations to Q8 and apply bias after the packed dot.
@@ -1282,6 +1286,9 @@ impl LinearFormatSpec {
     /// Validates that companion cardinality matches the physical encoding.
     pub fn validate(&self) -> Result<(), Error> {
         self.format.validate().map_err(Error::backend)?;
+        if self.arithmetic == LinearArithmetic::StaticE4M3 && self.format != LinearFormat::Dense {
+            return Err(Error::backend("static E4M3 requires a dense byte matrix"));
+        }
         if self.arithmetic == LinearArithmetic::GgmlBlockDot && !self.supports_ggml_block_dot() {
             return Err(Error::backend(
                 "GGML activation blocks require a supported little-endian weight encoding",
@@ -2300,6 +2307,21 @@ pub trait LinearOperator<T: Tensor>: Clone + Debug + Parameterized<T> {
 
     /// Applies the projection without host materialization.
     fn forward(&mut self, input: &T, context: &T::Context) -> Result<T, Error>;
+    /// Projects an already rounded input through a bias-free static E4M3
+    /// matrix. Apply the two FP32 scales in order after the complete dot.
+    /// A row-sharded caller uses the unscaled projection until reduction.
+    fn forward_static_e4m3(
+        &mut self,
+        codes: &T,
+        activation_scale: &T,
+        weight_scale: &T,
+        context: &T::Context,
+    ) -> Result<T, Error> {
+        self.forward(codes, context)?
+            .multiply(activation_scale, context)?
+            .multiply(weight_scale, context)
+    }
+
     /// Projects one input with two independent weights, allowing shared activation preparation.
     fn forward_pair(
         &mut self,
@@ -5623,6 +5645,21 @@ pub trait NeuralBackend: Sized + 'static {
         input: Self::Tensor,
         context: &<Self::Tensor as Tensor>::Context,
     ) -> Result<Self::Tensor, Error>;
+    /// Applies SiLU as FP32 division by one plus the exponential. Backends
+    /// can select a more accurate exponential before quantized projections.
+    fn eager_f32_silu(
+        input: Self::Tensor,
+        context: &<Self::Tensor as Tensor>::Context,
+    ) -> Result<Self::Tensor, Error> {
+        Self::silu(input, context)
+    }
+    /// Applies FP32 GELU using a vector error function where available.
+    fn eager_f32_gelu(
+        input: &Self::Tensor,
+        context: &<Self::Tensor as Tensor>::Context,
+    ) -> Result<Self::Tensor, Error> {
+        Self::Tensor::gelu(input, context)
+    }
     /// Applies scalar FP32 erf GELU with explicit argument and affine rounding.
     fn ordered_f32_gelu(
         input: &Self::Tensor,
@@ -5983,6 +6020,15 @@ pub trait NeuralBackend: Sized + 'static {
         arithmetic::ordered_f32::unmasked_self_attention(query, key, value, scale, context)
     }
 
+    /// Dense FP32 product with one accumulator per output across the feature
+    /// axis where supported. The input may include leading batch dimensions.
+    fn eager_f32_projection(
+        input: &Self::Tensor,
+        weights: &Self::Tensor,
+        context: &<Self::Tensor as Tensor>::Context,
+    ) -> Result<Self::Tensor, Error> {
+        Self::Tensor::linear(input, weights, None, context)
+    }
     /// Projects FP32 rows against `[outputs, features]` weights using an
     /// ordered FP32 matrix product. Full matrices accumulate in feature order.
     /// Short and independently batched matrices use a sixteen-lane fused dot.
@@ -7051,6 +7097,13 @@ pub trait Tensor: Clone + Debug + Sized + 'static {
     fn multiply_scalar(&self, rhs: f32, context: &Self::Context) -> Result<Self, Error>;
     /// Elementwise division.
     fn divide(&self, rhs: &Self, context: &Self::Context) -> Result<Self, Error>;
+    /// Simulates static FP8 activation quantization. For each finite input,
+    /// divide by the positive finite scale in F32, saturate to ±448, round to
+    /// E4M3FN (nearest, ties to even), and return the unscaled code value as F32. The portable
+    /// implementation reads the activation on the host.
+    fn quantize_static_fp8(&self, scale: f32, context: &Self::Context) -> Result<Self, Error> {
+        block_fp8::round_static_on_host(self, scale, context)
+    }
     /// Elementwise square.
     fn square(&self, context: &Self::Context) -> Result<Self, Error>;
     /// Compute one F32 absolute maximum per row, retaining a singleton final axis.
@@ -8161,6 +8214,26 @@ impl<T: 'static, M: Parameterized<T>> Parameterized<T> for Vec<M> {
         for module in self {
             module.set_trainable(trainable);
         }
+    }
+}
+
+impl<T: 'static, M: Parameterized<T>> Parameterized<T> for Box<M> {
+    fn visit_parameters<'a, V>(&'a self, visitor: &mut V)
+    where
+        V: ParameterVisitor<'a, T>,
+    {
+        self.as_ref().visit_parameters(visitor);
+    }
+
+    fn visit_parameters_mut<'a, V>(&'a mut self, visitor: &mut V)
+    where
+        V: ParameterVisitorMut<'a, T>,
+    {
+        self.as_mut().visit_parameters_mut(visitor);
+    }
+
+    fn set_trainable(&mut self, trainable: bool) {
+        self.as_mut().set_trainable(trainable);
     }
 }
 

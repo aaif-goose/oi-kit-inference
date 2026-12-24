@@ -19,7 +19,7 @@ pub(super) fn apply(
     let [_, _, _, keys] = scores.shape() else {
         return Ok(None);
     };
-    if scores.dtype() != Dtype::Bfloat16
+    if !matches!(scores.dtype(), Dtype::Bfloat16 | Dtype::Float32)
         || !(MIN_KEYS..=MAX_KEYS).contains(keys)
         || scores.size() == 0
         || stream.get_device()?.get_type()? != DeviceType::Gpu
@@ -53,11 +53,12 @@ pub(super) fn apply(
     };
 
     let config = CustomKernelConfig::new()
+        .with_template_arg_dtype("Score", scores.dtype())
         .with_template_arg_int("MASK_MODE", mask_mode)
         .with_template_arg_int("CAPACITY", (*keys as u32).next_power_of_two() as i32)
         .with_grid([32, rows, 1])
         .with_thread_group([32, 1, 1])
-        .with_output_arg(scores.shape(), Dtype::Bfloat16);
+        .with_output_arg(scores.shape(), scores.dtype());
     let shape = Array::from_slice(scores.shape(), &[4]);
     let scale = Array::from_slice(&[scale], &[1]);
     thread_local! {
@@ -66,7 +67,7 @@ pub(super) fn apply(
     KERNEL.with(|cell| {
         if cell.borrow().is_none() {
             *cell.borrow_mut() = Some(MetalKernel::new(
-                "ordered_bf16_attention_softmax",
+                "ordered_attention_softmax",
                 ["scores", "mask", "dimensions", "scale"],
                 ["probabilities"],
                 include_str!("score_softmax.metal"),

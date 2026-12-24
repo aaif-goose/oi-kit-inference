@@ -1,4 +1,5 @@
 #pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
 uint row = threadgroup_position_in_grid.y;
 uint lane = thread_position_in_threadgroup.x;
 uint width = uint(dimensions[3]);
@@ -23,12 +24,12 @@ if (MASK_MODE != 0) {
 float maximum = -INFINITY;
 bool has_nan = false;
 for (uint i = lane; i < width; i += 32) {
-    float value = float(bfloat16_t(float(scores[score_base + i * scores_strides[3]]) * scale[0]));
+    float value = float(Score(float(scores[score_base + i * scores_strides[3]]) * scale[0]));
     if (MASK_MODE == 1) {
         if (!bool(mask[mask_base + i * mask_step])) value = -INFINITY;
     } else if (MASK_MODE == 2) {
-        float addend = float(bfloat16_t(float(mask[mask_base + i * mask_step])));
-        value = float(bfloat16_t(value + addend));
+        float addend = float(Score(float(mask[mask_base + i * mask_step])));
+        value = float(Score(value + addend));
     }
     values[i] = value;
     maximum = max(maximum, value);
@@ -53,5 +54,5 @@ float s2 = simd_shuffle(sum, 2);
 float s3 = simd_shuffle(sum, 3);
 float inverse = metal::precise::divide(1.0f, (s0 + s2) + (s1 + s3));
 for (uint i = lane; i < width; i += 32) {
-    probabilities[base + i] = bfloat16_t(values[i] * inverse);
+    probabilities[base + i] = Score(values[i] * inverse);
 }

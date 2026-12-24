@@ -17,6 +17,9 @@ impl LinearOperator<MlxTensor> for MlxLinear {
         if self.has_block_rows() {
             return Some(oi_kit_inference_nn::TensorElementType::Bf16);
         }
+        if self.arithmetic == oi_kit_inference_nn::LinearArithmetic::StaticE4M3 {
+            return Some(oi_kit_inference_nn::TensorElementType::F32);
+        }
         floating_element(self.module.weight.dtype()).or_else(|| {
             // Block-scale bytes are not an activation dtype. Ordinary affine
             // parameters carry floating scales; native block formats use F32
@@ -38,6 +41,17 @@ impl LinearOperator<MlxTensor> for MlxLinear {
         &mut self,
         element: Option<oi_kit_inference_nn::TensorElementType>,
     ) -> Result<(), ComputeError> {
+        if self.arithmetic == oi_kit_inference_nn::LinearArithmetic::StaticE4M3 {
+            return if element.is_none()
+                || element == Some(oi_kit_inference_nn::TensorElementType::F32)
+            {
+                Ok(())
+            } else {
+                Err(ComputeError::backend(
+                    "static E4M3 requires FP32 accumulation",
+                ))
+            };
+        }
         self.arithmetic = oi_kit_inference_nn::LinearFormatSpec::unscaled(
             oi_kit_inference_checkpoint::LinearFormat::Dense,
         )?
@@ -74,6 +88,27 @@ impl LinearOperator<MlxTensor> for MlxLinear {
     }
     fn forward(&mut self, input: &MlxTensor, context: &Stream) -> Result<MlxTensor, ComputeError> {
         self.forward_observed_input(input, context, None)
+    }
+    fn forward_static_e4m3(
+        &mut self,
+        codes: &MlxTensor,
+        activation_scale: &MlxTensor,
+        weight_scale: &MlxTensor,
+        context: &Stream,
+    ) -> Result<MlxTensor, ComputeError> {
+        if self.arithmetic != oi_kit_inference_nn::LinearArithmetic::StaticE4M3
+            || self.module.bias.as_ref().is_some()
+        {
+            return Err(ComputeError::backend(
+                "expected bias-free static E4M3 projection",
+            ));
+        }
+        compute_tensor(super::super::fp8::static_projection(
+            codes.as_array(),
+            self.module.weight.as_ref(),
+            Some((activation_scale.as_array(), weight_scale.as_array())),
+            context,
+        ))
     }
     fn forward_pair(
         &mut self,
