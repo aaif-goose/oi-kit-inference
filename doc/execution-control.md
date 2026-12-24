@@ -284,6 +284,11 @@ selects sampling settings, constraints and output policy.
   exactly. Sampling still starts on Send. Neither whole-input mode exposes
   token-only rewind points. Both accept single and managed values and support
   explicit forks.
+- For [Ministral 3 and Mistral Small 3.2](mistral3-validation.md#parallel-and-controlled-execution)
+  on partitioned sessions, retain the prepared image prefix through
+  `generate_retaining_draft` or `with_controlled_retaining_draft`. After
+  the prefix settles, `advance_draft` can extend its trailing text. A text
+  span alone cannot construct the initial image state.
 - For a partitioned text decoder admitting independent prefix spans, every
   rank calls the same draft operations in order. Even a rank with no retained
   state supplies an empty value to Send. Each participant owns its local state.

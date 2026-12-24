@@ -1,0 +1,262 @@
+"""Generate text and two-image Mistral 3 acceptance inputs and eager score rows."""
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import torch
+import transformers
+from safetensors.torch import save_file
+
+from reference_runner import run_sequence
+
+
+def inputs(directory, images):
+    # A portrait and landscape pair exercises grid resets and marker placement.
+    ids, parts, tensors = [], [], {}
+    pixels, sizes = [], []
+    for i, span in enumerate([[1, 3], [1212], [4242, 4]]):
+        ids.extend(span)
+        name = f"text{i}"
+        tensors[name] = torch.tensor([span], dtype=torch.int32)
+        parts.append(dict(modality="text", kind="token_ids", tensor=name))
+        if not images or i == 2:
+            continue
+        h, w = [(4, 2), (2, 4)][i]
+        grid, patches = f"grid{i}", f"patches{i}"
+        sizes.append([14 * h, 14 * w])
+        image = torch.arange(3 * h * w * 196).reshape(3, h * 14, w * 14)
+        image = ((image + 17 * i) % 256).float() / 127.5 - 1
+        pixels.append(torch.nn.functional.pad(image, (0, 56-w*14, 0, 56-h*14)))
+        tensors[grid] = torch.tensor([[1, h, w]], dtype=torch.int32)
+        tensors[patches] = image.unfold(1, 14, 14).unfold(2, 14, 14).permute(
+            1, 2, 0, 3, 4
+        ).reshape(h*w, -1).contiguous()
+        parts.append(dict(modality="image", kind="tensor", tensor=patches,
+                          metadata={"patch_grid": grid},
+                          extents=[{"patch_grid": dict(time=1, height=h, width=w)}]))
+        for row in range(h//2):
+            ids.extend([10] * (w//2) + [13 if row == h//2-1 else 12])
+    forced = [1024, 4321, 1234]
+    kwargs = {}
+    if images:
+        kwargs = dict(pixel_values=torch.stack(pixels), image_sizes=torch.tensor(sizes))
+        save_file(tensors, directory / "images.safetensors")
+        manifest = dict(parts=parts, token_ids=ids, fed_token_ids=forced,
+                        tensor_file="images.safetensors")
+        (directory / "images.json").write_text(json.dumps(manifest))
+    return ids, forced, kwargs
+
+
+def encoded_model(checkpoint, *, language_only=False):
+    from safetensors.torch import load_file
+    from transformers.initialization import no_init_weights
+    from transformers import MistralForCausalLM
+
+    config = transformers.Mistral3Config.from_pretrained(checkpoint)
+    config._attn_implementation = "eager"
+    with no_init_weights():
+        if language_only:
+            config.text_config._attn_implementation = "eager"
+            model = MistralForCausalLM(config.text_config)
+        else:
+            model = transformers.Mistral3ForConditionalGeneration(config)
+    index = checkpoint / "model.safetensors.index.json"
+    files = set(json.loads(index.read_text())["weight_map"].values()) if index.exists() else {"model.safetensors"}
+    state = {}
+    for filename in files:
+        for key, value in load_file(checkpoint / filename).items():
+            if key.startswith(("vision_tower.", "multi_modal_projector.")):
+                key = "model." + key
+            key = key.replace("language_model.model.", "model.language_model.").replace("language_model.lm_head.", "lm_head.")
+            key = key.replace("vision_tower.vision_model.", "vision_tower.")
+            if language_only:
+                key = key.replace("model.language_model.", "model.")
+            if key in state:
+                raise ValueError(f"duplicate parameter {key}")
+            state[key] = value
+    if hasattr(config, "quantization"):
+        sys.path.insert(0, str(Path(__file__).parent / "generated_checkpoints"))
+        from publisher import unpack_mlx
+
+        unpack_mlx(state, config.quantization, "mistral3")
+        if not language_only:
+            patch = "model.vision_tower.patch_conv.weight"
+            state[patch] = state[patch].permute(0, 3, 1, 2).contiguous()
+    elif config.quantization_config.get("quant_method") == "fp8":
+        from generated_checkpoints.mistral3_weights import apply_static_fp8
+
+        apply_static_fp8(model, state, dequantize=config.quantization_config.get("dequantize", False))
+    else:
+        raise ValueError("unrecognized encoded Mistral checkpoint")
+    state = {key: value.float() for key, value in state.items()}
+    if config.text_config.tie_word_embeddings:
+        state["lm_head.weight"] = state["model.language_model.embed_tokens.weight"]
+    model.load_state_dict(state, strict=True, assign=True)
+    return model
+
+
+def converted_model(checkpoint, directory):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "oi-kit-inference-evaluation/scripts"))
+    from gguf_fp32_reference import decode_fp32, open_pinned_gguf
+    from nemotron_vlm_gguf_ancestry import source_name
+
+    config = transformers.Mistral3Config.from_pretrained(checkpoint)
+    config._attn_implementation = "eager"
+    from transformers.initialization import no_init_weights
+    with no_init_weights():
+        model = transformers.Mistral3ForConditionalGeneration(config)
+    pins = json.loads(Path(__file__).with_name("mistral3_gguf.json").read_text())
+    weights = {}
+    release = next(pin for pin in pins.values() if all((directory / f).is_file() for f in pin["files"]))
+    for filename, digest in release["files"].items():
+        vision = filename.startswith("mmproj")
+        for tensor in open_pinned_gguf(directory / filename, digest).tensors:
+            if tensor.name == "v.token_embd.img_break":
+                continue  # redundant marker vector, looked up in token_embd
+            source = source_name(tensor.name, vision)
+            root = "model." if vision else "model.language_model."
+            key = source.replace("encoder.", root).replace("diffusion_head.", "lm_head.")
+            value = torch.from_numpy(decode_fp32(tensor))
+            if key.endswith(("q_proj.weight", "k_proj.weight")):
+                width = config.vision_config.head_dim if vision else config.text_config.head_dim
+                value = value.reshape(-1, width//2, 2, value.shape[-1]).transpose(1, 2).reshape_as(value)
+            if key in weights:
+                raise ValueError(f"duplicate parameter {key}")
+            weights[key] = value
+    if config.text_config.tie_word_embeddings:
+        weights["lm_head.weight"] = weights["model.language_model.embed_tokens.weight"]
+    model.load_state_dict(weights, assign=True, strict=True)
+    # Nonpersistent rotary buffers must be initialized on CPU.
+    for module in model.modules():
+        if hasattr(module, "inv_freq") and module.inv_freq.is_meta:
+            raise ValueError("uninitialized rotary tables")
+    return model
+
+
+def verify_native(checkpoint, directory):
+    """Prove the two 3B FP8 publications use the same executed values."""
+    from safetensors.torch import load_file
+
+    native = load_file(directory / "consolidated.safetensors")
+    hf = load_file(checkpoint / "model.safetensors")
+    names = {
+        "language_model.model.embed_tokens.weight": "tok_embeddings.weight",
+        "language_model.model.norm.weight": "norm.weight",
+        "multi_modal_projector.norm.weight": "pre_mm_projector_norm.weight",
+        "multi_modal_projector.linear_1.weight": "vision_language_adapter.w_in.weight",
+        "multi_modal_projector.linear_2.weight": "vision_language_adapter.w_out.weight",
+        "multi_modal_projector.patch_merger.merging_layer.weight": "patch_merger.merging_layer.weight",
+    }
+    fields = {
+        "q_proj": "wq", "k_proj": "wk", "v_proj": "wv", "o_proj": "wo",
+        "gate_proj": "w1", "down_proj": "w2", "up_proj": "w3",
+        "self_attn": "attention", "mlp": "feed_forward",
+        "input_layernorm": "attention_norm", "post_attention_layernorm": "ffn_norm",
+        "activation_scale": "qscale_act", "weight_scale_inv": "qscale_weight",
+        "vision_tower": "vision_encoder",
+    }
+    for key, target in hf.items():
+        path = key.removeprefix("language_model.model.")
+        source = names.get(key, ".".join(fields.get(part, part) for part in path.split(".")))
+        value = native.pop(source)
+        if key.endswith(("q_proj.weight", "k_proj.weight")):
+            head = 64 if key.startswith("vision_tower.") else 128
+            value = value.reshape(-1, head // 2, 2, value.shape[-1]).transpose(1, 2).reshape_as(target)
+        if value.shape != target.shape or value.dtype != target.dtype or not torch.equal(
+            value.contiguous().flatten().view(torch.uint8), target.flatten().view(torch.uint8)
+        ):
+            raise ValueError(f"{source} differs from {key}")
+    calibration = {
+        f"layers.{i}.attention.{field}_fake_quantizer.qscale_act"
+        for i in range(26) for field in "qkv"
+    }
+    if native.keys() != calibration:
+        raise ValueError("unexpected native calibration set")
+    print("Matched", len(hf), "parameters and scales")
+
+
+def compare_rows(name, actual, ref, vocab_size):
+    def rows(trace):
+        return torch.cat([trace["prefill.logits"], trace["decode.logits"]]).double()
+    a, b = rows(actual), rows(ref)
+    if a.shape != b.shape or a.shape != (4, vocab_size) or not torch.isfinite(torch.stack([a, b])).all():
+        raise ValueError("invalid logit rows")
+    diff = a - b
+    rel = diff.norm(dim=-1) / b.norm(dim=-1)
+    cosine = torch.nn.functional.cosine_similarity(a, b)
+    overlap = [len(set(i) & set(j)) for i, j in zip(a.topk(5).indices.tolist(), b.topk(5).indices.tolist())]
+    greedy = actual["output.greedy_token_ids"].long()
+    expected = ref["output.greedy_token_ids"]
+    if not torch.equal(greedy, a.argmax(-1)) or not torch.equal(expected, b.argmax(-1)):
+        raise ValueError("inconsistent greedy token IDs")
+    ok = (rel.max() <= 0.02 and cosine.min() >= 0.999 and min(overlap) >= 4
+          and torch.equal(greedy, expected))
+    print(name, "PASS" if ok else "FAIL", "max absolute", diff.abs().max().item(),
+          "max relative L2", rel.max().item(), "min cosine", cosine.min().item(),
+          "overlap", overlap, "IDs", greedy.tolist(), "reference", expected.tolist())
+    return bool(ok)
+
+
+def compare(directory, probe, cases):
+    """Report each full-vocabulary row using the shared default logit criteria."""
+    from safetensors.torch import load_file
+
+    passed = True
+    for name in cases:
+        ref = load_file(directory / f"{name}-reference.safetensors")
+        actual = load_file(probe / ("textgpu.safetensors" if name == "text" else "image-actual.safetensors"))
+        ids = [1, 3, 1212, 4242, 4]
+        if name == "images":
+            ids = json.loads((directory / "images.json").read_text())["token_ids"]
+        if actual["input.token_ids"].tolist() != ids or actual["output.fed_token_ids"].tolist() != [1024, 4321, 1234]:
+            raise ValueError(f"{name} probe and reference token paths disagree")
+        passed &= compare_rows(name, actual, ref, 131072)
+    return passed
+
+
+@torch.inference_mode()
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("checkpoint", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--gguf", type=Path)
+    parser.add_argument("--compare", type=Path, help="directory containing both checkpoint_probe runs")
+    parser.add_argument("--native", type=Path, help="verify the equivalent native 3B FP8 export")
+    args = parser.parse_args()
+    metadata = json.loads((args.checkpoint / "config.json").read_text())
+    # Only the published text-only Small MLX conversion omits the image tower.
+    language_only = (metadata.get("vision_config") is None
+                     and metadata["text_config"]["model_type"] == "mistral"
+                     and "quantization" in metadata and args.gguf is None)
+    cases = ("text",) if language_only else ("text", "images")
+    if args.native:
+        verify_native(args.checkpoint, args.native)
+    if args.compare:
+        raise SystemExit(0 if compare(args.output, args.compare, cases) else 1)
+    args.output.mkdir(parents=True, exist_ok=True)
+    torch.set_num_threads(8)
+    if args.gguf:
+        model = converted_model(args.checkpoint, args.gguf)
+    elif "quantization_config" in metadata:
+        model = encoded_model(args.checkpoint, language_only=language_only)
+    else:
+        model, report = transformers.Mistral3ForConditionalGeneration.from_pretrained(
+            args.checkpoint, local_files_only=True, attn_implementation="eager",
+            dtype=torch.float32, output_loading_info=True,
+        )
+        if any(report.get(key) for key in ("missing_keys", "unexpected_keys", "mismatched_keys", "error_msgs")):
+            raise ValueError(report)
+    model.eval()
+    for name in cases:
+        ids, forced, kwargs = inputs(args.output, name == "images")
+        rows = run_sequence(torch, model, torch.device("cpu"), ids, forced, True,
+                            prefill_kwargs=kwargs, require_cache_length=True)
+        save_file({"prefill.logits": rows.prefill_logits, "decode.logits": rows.decode_logits,
+                   "output.greedy_token_ids": torch.tensor(rows.greedy_token_ids)},
+                  args.output / f"{name}-reference.safetensors")
+        print(name, rows.greedy_token_ids)
+
+
+if __name__ == "__main__":
+    main()

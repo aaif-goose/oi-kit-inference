@@ -54,6 +54,28 @@ use oi_kit_inference_gguf::GgmlType;
 use oi_kit_inference_runtime::text_session_driver::{PreparedTextPrompt, TextPromptView};
 use std::path::{Path, PathBuf};
 
+fn parallel_request(
+    rank: Option<oi_kit_inference_core::ParallelRankTopology>,
+) -> Result<Option<oi_kit_inference_runtime::ParallelLoadRequest>> {
+    rank.map(|rank| -> Result<_> {
+        use oi_kit_inference_core::communication::{
+            CommunicationCompletionPolicy, PipelineActivationDtype,
+        };
+        use oi_kit_inference_runtime::{ParallelLoadRequest, PipelineWireContract};
+        Ok(ParallelLoadRequest::new(
+            rank,
+            PipelineWireContract::new(PipelineActivationDtype::Float32),
+            1,
+            32,
+            CommunicationCompletionPolicy::new(
+                std::time::Duration::from_secs(30),
+                oi_kit_inference_core::CompletionCancellationMode::QuarantineUntilComplete,
+            )?,
+        )?)
+    })
+    .transpose()
+}
+
 // Keep the sample phase in FP32 and use the same sine implementation
 // everywhere. Even one ULP of PCM can change discrete log-mel inputs.
 fn audio_sample(index: usize) -> f32 {
@@ -113,6 +135,7 @@ enum Encoding {
     MxFp8,
     NvFp4Block,
     BlockFp8,
+    StaticFp8 { dequantize: bool },
     V4Mixed,
     V4Mlx(&'static str),
     V4Fp8,
@@ -254,6 +277,8 @@ impl Encoding {
             Self::MxFp8 => "MXFP8",
             Self::NvFp4Block => "NVFP4",
             Self::BlockFp8 => "FP8-E4M3-BLOCK128",
+            Self::StaticFp8 { dequantize: false } => "FP8-E4M3-STATIC",
+            Self::StaticFp8 { dequantize: true } => "FP8-E4M3-DEQUANTIZED",
             Self::V4Mixed => "MXFP4-FP8-UE8M0",
             Self::V4Mlx(profile) => match profile {
                 "legacy-3bit" => "MLX-AFFINE3-G64",
@@ -607,6 +632,14 @@ impl Encoding {
                 }
                 return Ok(());
             }
+            Self::StaticFp8 { .. } => {
+                use oi_kit_inference_core::checkpoint::TensorDtype;
+                let prefix = "language_model.model.layers.0.self_attn.q_proj";
+                let get=|field:&str|inspection.tensors().get(&format!("{prefix}.{field}")).map(|t|&t.dtype);
+                ensure!(matches!(get("weight"),Some(TensorDtype::Encoded(name)) if name=="F8_E4M3")
+                    && ["activation_scale","weight_scale_inv"].iter().all(|field| get(field)==Some(&TensorDtype::Bf16)), "expected static FP8 weights and both scalar scales");
+                return Ok(());
+            }
             Self::BlockFp8 => {
                 use oi_kit_inference_core::checkpoint::TensorDtype;
                 let prefix = "model.layers.0.self_attn.q_a_proj";
@@ -926,7 +959,7 @@ impl Encoding {
                     8
                 };
                 let prefix = match inspection.configuration().family() {
-                    "nemotron_labs_diffusion" => "language_model.model.embed_tokens",
+                    "nemotron_labs_diffusion" | "mistral3" => "language_model.model.embed_tokens",
                     "nemotron_h" => "backbone.embeddings",
                     _ => "model.embed_tokens",
                 };
@@ -2423,9 +2456,14 @@ fn exercise(args: &crate::Args) -> Result<()> {
     }
     #[cfg(feature = "image")]
     if fixture.family == "inkling2_loop"
+        || (fixture.family == "mistral3" && recipe != "mistral-small32-mlx-affine4")
         || (fixture.family == "inkling" && recipe != "inkling-small-text-bf16")
     {
         multimodal::compare_media(&fixture.checkpoint, fixture.family, false)?;
+        if crate::selected_ring_rank().is_some() {
+            // The shared media run also exercises plain causal generation.
+            return Ok(());
+        }
     }
     #[cfg(feature = "image")]
     if fixture.family == "qwen4_exp" && fixture.format == ArtifactFormat::SafeTensors {

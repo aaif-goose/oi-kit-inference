@@ -73,6 +73,7 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
             | "qwen2"
             | "qwen3"
             | "qwen3-next"
+            | "mistral-small32"
             | "nemotron-labs-diffusion"
             | "kimi-linear"),
             bits,
@@ -80,6 +81,7 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
         _ => (recipe, None),
     };
     let recipe = match (recipe, affine) {
+        ("mistral-small32", Some(_)) => "mistral-small32-bf16",
         ("lfm2", Some(_)) => "lfm2-bf16",
         ("qwen2", Some(_)) => "qwen2-mlx-base",
         ("qwen3", Some(_)) => "qwen3-bf16",
@@ -106,6 +108,39 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
             ][..],
             None,
         ),
+        "ministral3-bf16" | "ministral3-fp8" | "ministral3-fp8-dequantized" | "mistral-small32-bf16" => {
+            let ministral = recipe.starts_with("ministral3-");
+            let mut text = json!({
+                "model_type":"mistral","hidden_size":64,"intermediate_size":128,"num_hidden_layers":2,
+                "num_attention_heads":4,"num_key_value_heads":2,"head_dim":8,"rms_norm_eps":1e-5,
+                "hidden_act":"silu","vocab_size":64,"tie_word_embeddings":ministral,
+                "max_position_embeddings":128,"rope_theta":1000000000.0,"sliding_window":null
+            });
+            if ministral {
+                text["model_type"] = json!("ministral3");
+                text["rope_theta"] = json!(1000000.0);
+                text["rope_parameters"] = json!({"rope_type":"yarn","rope_theta":1000000.0,
+                    "factor":16.0,"original_max_position_embeddings":8,"llama_4_scaling_beta":0.1,
+                    "beta_fast":32.0,"beta_slow":1.0,"mscale":1.0,"mscale_all_dim":1.0});
+            }
+            (
+                "mistral3",
+                ModelKind::Mistral3,
+                2,
+                json!({
+                    "text_config":text,"vision_config":{"model_type":"pixtral","hidden_size":32,
+                        "intermediate_size":64,"num_hidden_layers":2,"num_attention_heads":4,"head_dim":8,
+                        "hidden_act":"silu","num_channels":3,"image_size":32,"patch_size":2,"rope_theta":10000.0},
+                    "tie_word_embeddings":ministral,"image_token_index":10,"spatial_merge_size":2,
+                    "projector_hidden_act":"gelu","vision_feature_layer":-1,"multimodal_projector_bias":false
+                }),
+                &[
+                    "model.vision_tower.patch_conv.weight",
+                    "model.layers.0.self_attn.q_proj.weight",
+                ][..],
+                None,
+            )
+        }
         "mistral-bf16" => (
             "mistral",
             ModelKind::Llama,
@@ -523,6 +558,17 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
     };
     config_fields.extend(options.as_object().context("fixture options")?.clone());
 
+    let fp8_dequantize = match recipe {
+        "ministral3-fp8" => Some(false),
+        "ministral3-fp8-dequantized" => Some(true),
+        _ => None,
+    };
+    if let Some(dequantize) = fp8_dequantize {
+        // Exercise two accumulation blocks and a partial final block.
+        config["text_config"]["intermediate_size"] = json!(320);
+        config["quantization_config"] =
+            json!({"quant_method":"fp8","activation_scheme":"static","weight_block_size":null,"dequantize":dequantize});
+    }
     if let Some(profile) = glimmer_mlx {
         return muse_glimmer_mlx(root, config, profile);
     }
@@ -624,6 +670,12 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
     }
     if let Some(bits) = affine {
         config["quantization"] = json!({"group_size": 64, "bits": bits});
+        let small_text = family == ModelKind::Mistral3;
+        if small_text {
+            config.as_object_mut().unwrap().remove("vision_config");
+            config["text_config"]["head_dim"] = 16.into();
+            config["quantization_config"] = config["quantization"].clone();
+        }
         let kimi = family == ModelKind::KimiLinear;
         if kimi {
             config["linear_attn_config"]["head_dim"] = 64.into();
@@ -685,7 +737,7 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
         let storage = oi_kit_inference_checkpoint::AffineQuantization::new(64, bits)?.into();
         let physical_name =
             |tensor: &oi_kit_inference_checkpoint::schema::SafetensorsTensorConstraint| {
-                if mlxdiffusion {
+                if mlxdiffusion || small_text {
                     tensor
                         .aliases
                         .iter()
@@ -766,7 +818,9 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
                 }
             })
             .collect::<Vec<_>>();
-        let signatures = if next {
+        let signatures = if small_text {
+            &["model.layers.0.self_attn.q_proj.weight", "lm_head.weight"][..]
+        } else if next {
             &[
                 "model.layers.0.linear_attn.in_proj_qkvz.weight",
                 "model.layers.0.linear_attn.in_proj_ba.weight",
@@ -795,9 +849,14 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
         }
         let path = root.join(format!("{model_type}-mlx-affine{bits}"));
         fixtures::write_safetensors(&path, &config, shards, true, &weights)?;
+        let reference_checkpoint = if small_text {
+            expanded_storage(root, &config, shards, weights)?
+        } else {
+            path.clone()
+        };
         return Ok(Fixture {
-            checkpoint: path.clone(),
-            reference_checkpoint: path,
+            checkpoint: path,
+            reference_checkpoint,
             format: super::ArtifactFormat::SafeTensors,
             encoding: Encoding::MlxAffine(bits),
             family: family.canonical_name(),
@@ -854,6 +913,68 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
         }
     }
 
+    let mistral_name =
+        |entry: &oi_kit_inference_checkpoint::schema::SafetensorsTensorConstraint| {
+            entry.aliases.iter().position(|k| {
+                k.starts_with("language_model.")
+                    || k.starts_with("multi_modal_projector.")
+                    || k.starts_with("vision_tower.")
+            })
+        };
+    if let Some(dequantize) = fp8_dequantize {
+        use safetensors::Dtype;
+        let weights = tensors
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                let name =
+                    entry.aliases[mistral_name(entry).context("missing publisher alias")?].clone();
+                let shape = entry.shape.clone();
+                let (dtype, bytes) = if entry.dtype.accepts(&StoredDtype::F8E4M3) {
+                    let count = shape.iter().product::<usize>();
+                    let codes = (0..count)
+                        .map(|i| {
+                            ((i * 13 + i / 7 + index) % 23 + 0x38 + ((i + i / 11) % 2) * 128) as u8
+                        })
+                        .collect();
+                    (Dtype::F8_E4M3, codes)
+                } else {
+                    let values = if name.ends_with(".activation_scale") {
+                        vec![0.013]
+                    } else if name.ends_with(".weight_scale_inv") {
+                        vec![0.0065]
+                    } else {
+                        fixtures::dense_values(&entry.key, &shape, 64, index)
+                    };
+                    (
+                        Dtype::BF16,
+                        values
+                            .into_iter()
+                            .flat_map(|x| half::bf16::from_f32(x).to_le_bytes())
+                            .collect(),
+                    )
+                };
+                Ok(fixtures::SafeTensor {
+                    name,
+                    shape,
+                    dtype,
+                    bytes,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let path = root.join("encoded");
+        fixtures::write_safetensors(&path, &config, 1, false, &weights)?;
+        let alternate = expanded_storage(root, &config, 1, weights)?;
+        return Ok(Fixture {
+            checkpoint: path,
+            reference_checkpoint: alternate,
+            format: super::ArtifactFormat::SafeTensors,
+            encoding: Encoding::StaticFp8 { dequantize },
+            family: family.canonical_name(),
+            vocabulary: 64,
+            shards: 1,
+        });
+    }
     let mut total_values = 0usize;
     let weights = tensors
         .iter()
@@ -907,6 +1028,9 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
                                 && (name.ends_with(".experts.gate_up_proj")
                                     || name.ends_with(".experts.down_proj"))
                         })
+                    }
+                    "ministral3-bf16" | "mistral-small32-bf16" => {
+                        mistral_name(entry).map(|i| &entry.aliases[i])
                     }
                     "nemotron-labs-diffusion-text-bf16" => entry.aliases.first(),
                     "diffusion-gemma-text-bf16" => entry.aliases.iter().find(|name| {
@@ -1698,4 +1822,26 @@ pub(super) fn glimmer_draft(root: &Path, recipe: &str, format: &str) -> Result<(
         super::speculative::compare_selector_request(&target, &path, None, "draft-accept")?;
     }
     Ok(())
+}
+
+/// Keep the encoded projections and round-tripped values while varying the
+/// floating storage of calibration, normalization and image parameters.
+fn expanded_storage(
+    root: &Path,
+    config: &Value,
+    shards: usize,
+    mut weights: Vec<fixtures::SafeTensor>,
+) -> Result<std::path::PathBuf> {
+    use safetensors::Dtype;
+    for tensor in &mut weights {
+        if tensor.dtype == Dtype::BF16 {
+            tensor.bytes = tensor.bytes.chunks_exact(2)
+                .flat_map(|b| half::bf16::from_le_bytes([b[0], b[1]]).to_f32().to_le_bytes())
+                .collect();
+            tensor.dtype = Dtype::F32;
+        }
+    }
+    let alternate = root.join("expanded");
+    fixtures::write_safetensors(&alternate, config, shards, shards > 1, &weights)?;
+    Ok(alternate)
 }

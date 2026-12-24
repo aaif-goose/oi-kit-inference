@@ -159,6 +159,13 @@ fn run() -> Result<()> {
         || voicechat
         || matches!(
             recipe,
+            "ministral3-bf16"
+                | "mistral-small32-bf16"
+                | "ministral3-fp8"
+                | "ministral3-fp8-dequantized"
+        )
+        || matches!(
+            recipe,
             "qwen35-ggml-org-dense-bf16" | "qwen35-ggml-org-dense-q8-0"
         );
     if let Some(planned) = args.ring_eligible {

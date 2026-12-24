@@ -21,6 +21,50 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-backend-rocm/src/checkpoint.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/memory/projection.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/capability.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/composite_partitioned.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/discovery/nemotron_labs_diffusion.rs",
+      "tags": ["mistral3-checkpoint", "nemotron-labs-diffusion-checkpoint"]
+    },
+    {
+      "path": "oi-kit-inference-text/src/gguf.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-text/src/tiktoken.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference/src/api/tokenizer.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference/src/api/mistral_small.jinja",
+      "tags": ["mistral3-checkpoint"]
+    },
+    {
+      "prefix": "oi-kit-inference-architectures/src/nemotron_labs_diffusion/",
+      "tags": ["mistral3-checkpoint", "nemotron-labs-diffusion-checkpoint"]
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/processor_execution/nemotron_request.rs",
+      "tags": ["mistral3-checkpoint", "nemotron-labs-diffusion-checkpoint"]
+    },
+    {
       "path": "oi-kit-inference-backend-candle/src/lib.rs",
       "all": true
     },
@@ -305,6 +349,14 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference/src/api/request/reasoning.rs",
+      "all": true
+    },
+    {
+      "prefix": "oi-kit-inference/src/runtime/chat/",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference/src/api/controlled_speculative.rs",
       "all": true
     },
@@ -354,6 +406,10 @@
     },
     {
       "path": "oi-kit-inference-architectures/src/decoder.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-rocm/src/operators.rs",
       "all": true
     },
     {
@@ -448,6 +504,30 @@
     },
     {
       "path": "oi-kit-inference-nn/src/activation_grid.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-nn/src/block_fp8.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-nn/src/arithmetic/paired_f32.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-nn/src/multimodal.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/arithmetic.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/linear.rs",
+      "all": true
+    },
+    {
+      "prefix": "oi-kit-inference-backend-mlx/src/backend/nn/rope/",
       "all": true
     },
     {
@@ -569,6 +649,14 @@
     {
       "path": "oi-kit-inference-backend-mlx/src/backend/nn/fp8.rs",
       "all": true
+    },
+    {
+      "prefix": "oi-kit-inference-backend-mlx/src/backend/nn/fp8/",
+      "tags": ["static-e4m3"]
+    },
+    {
+      "path": "validation/mistral3_fp8.py",
+      "tags": ["static-e4m3"]
     },
     {
       "path": "oi-kit-inference-backend-mlx/src/backend/nn/grouping.rs",
@@ -1104,14 +1192,16 @@
       "path": "oi-kit-inference-architectures/src/llama/config.rs",
       "tags": [
         "llama-checkpoint",
-        "nemotron-labs-diffusion-checkpoint"
+        "nemotron-labs-diffusion-checkpoint",
+        "mistral3-checkpoint"
       ]
     },
     {
       "path": "oi-kit-inference-architectures/src/llama/checkpoint.rs",
       "tags": [
         "llama-checkpoint",
-        "nemotron-labs-diffusion-checkpoint"
+        "nemotron-labs-diffusion-checkpoint",
+        "mistral3-checkpoint"
       ]
     },
     {
@@ -1410,7 +1500,8 @@
     {
       "path": "oi-kit-inference-architectures/src/nemotron_labs_diffusion/checkpoint.rs",
       "tags": [
-        "nemotron-labs-diffusion-checkpoint"
+        "nemotron-labs-diffusion-checkpoint",
+        "mistral3-checkpoint"
       ]
     },
     {
@@ -1585,7 +1676,8 @@
       "path": "oi-kit-inference/examples/support/generated_checkpoints/diffusion.rs",
       "tags": [
         "diffusion-gemma-checkpoint",
-        "nemotron-labs-diffusion-checkpoint"
+        "nemotron-labs-diffusion-checkpoint",
+        "mistral3-checkpoint"
       ]
     },
     {

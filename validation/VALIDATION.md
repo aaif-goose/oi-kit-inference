@@ -979,7 +979,9 @@ python validation/reference_runner.py --probe "$SCORES/native.json" \
 [Compare the score exports](#compare-checkpoint-scores) using the case's tolerance profile in the manifest.
 The pilot checks the inspected outer model type and reference configuration
 against the manifest. The reference runner uses the outer configuration to select
-`AutoModelForImageTextToText` for Qwen3-VL and Muse Glimmer. The causal
+`AutoModelForImageTextToText` for Qwen3-VL, Muse Glimmer and Mistral 3.
+[Ministral 3 and Small 3.2 acceptance](../doc/mistral3-validation.md) covers
+the separate two-image reference and exact GGUF inputs. The causal
 loader extracts the corresponding dense or MoE text configuration for Qwen3.5.
 The report records the declared and loaded types separately. These runs
 validate only the text decoder. Image and video inputs still need a

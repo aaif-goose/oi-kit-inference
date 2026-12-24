@@ -1,0 +1,18 @@
+{
+  "Mistral-Small-3.2-24B-Instruct-2506": {
+    "repo": "unsloth/Mistral-Small-3.2-24B-Instruct-2506-GGUF",
+    "revision": "b750ec2299225e492f1bd27cab88a0a595fa848f",
+    "files": {
+      "Mistral-Small-3.2-24B-Instruct-2506-Q4_K_M.gguf": "a3cc56310807ed0d145eaf9f018ccda9ae7ad8edb41ec870aa2454b0d4700b3c",
+      "mmproj-F16.gguf": "d6af684ae9136398eaa0b59ea9e0b0b850bb6ac5084f1e8c5cb8f85251825eaf"
+    }
+  },
+  "Ministral-3-3B-Instruct-2512": {
+    "repo": "unsloth/Ministral-3-3B-Instruct-2512-GGUF",
+    "revision": "7564922f37fa5bbb62b87f09a55c12f1f91d7a6a",
+    "files": {
+      "Ministral-3-3B-Instruct-2512-Q4_K_M.gguf": "fd46fc371ff0509bfa8657ac956b7de8534d7d9baaa4947975c0648c3aa397f4",
+      "mmproj-F16.gguf": "5ddb0f568242657aa527c6dadafd5d0fd55438d68d7b40830dc502b8d7231b88"
+    }
+  }
+}

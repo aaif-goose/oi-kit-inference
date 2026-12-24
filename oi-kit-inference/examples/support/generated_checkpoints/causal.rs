@@ -384,7 +384,19 @@ pub(super) fn write_safetensors_groups(
 ) -> Result<()> {
     fs::create_dir(directory)?;
     fs::write(directory.join("config.json"), serde_json::to_vec(config)?)?;
-    write_fixture_tokenizer(directory, vocabulary())?;
+    let mut tokens = vocabulary();
+    if config["model_type"] == "mistral3" {
+        for (i, s) in [
+            (1, "<s>"),
+            (2, "</s>"),
+            (10, "[IMG]"),
+            (12, "[IMG_BREAK]"),
+            (13, "[IMG_END]"),
+        ] {
+            tokens[i] = s.into();
+        }
+    }
+    write_fixture_tokenizer(directory, tokens)?;
 
     let mut weight_map = BTreeMap::new();
     for (member, weights) in groups {

@@ -17,6 +17,9 @@ def build(publisher, path, family, prompt, modality, media, companion):
         (config, raw), projector = gguf_image.translate(path, family, publisher.read_gguf)
     else:
         config, raw = publisher.safetensors(path)
+        if family == "mistral3":
+            model = publisher.mistral3_model(config, raw)
+            return model, inputs(model, family, prompt, modality, media, path)
         if "optiq_vision" in config:
             # The sidecar is included in the shard index with unprefixed keys.
             raw = {
