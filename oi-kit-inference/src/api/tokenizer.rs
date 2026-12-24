@@ -271,7 +271,7 @@ pub(crate) fn load_chat_template(
         )?)));
     }
 
-    // Small 3.2 ships the v11 Tekken vocabulary without a Jinja sidecar.
+    // Small 3.2 and Magistral ship distinct Tekken protocols without Jinja.
     // Preserve raw completion for base models without an instruction template.
     if model_dir.join("tekken.json").is_file() {
         let path = oi_kit_inference_checkpoint::safetensors::configuration_path(model_dir);
@@ -282,9 +282,21 @@ pub(crate) fn load_chat_template(
                 || (config["vision_encoder"]["mm_projector_id"] == "patch_merge"
                     && config["hidden_dim"] == 32768);
             if small {
-                return Ok(Some(ModelChatTemplate::Single(
-                    include_str!("mistral_small.jinja").to_owned(),
-                )));
+                #[derive(serde::Deserialize)]
+                struct Tekken {
+                    config: Value,
+                }
+                let tekken: Tekken =
+                    serde_json::from_slice(&std::fs::read(model_dir.join("tekken.json"))?)?;
+                let version = match tekken.config["version"].as_str() {
+                    Some("v11") => 11,
+                    Some("v13") => 13,
+                    _ => return Ok(None),
+                };
+                let template = include_str!("mistral_small.jinja");
+                return Ok(Some(ModelChatTemplate::Single(format!(
+                    "{{%- set tekken = {version} -%}}{template}"
+                ))));
             }
         }
     }

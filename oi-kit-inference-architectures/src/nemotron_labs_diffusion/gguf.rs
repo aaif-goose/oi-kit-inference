@@ -232,7 +232,18 @@ impl TextGgufPlan {
                 names,
                 oi_kit_inference_gguf::QuantizedTensorRepresentation::DecodedF32,
             )
-            .and_then(|source| source.into_allocation_limit(3 << 30))
+            // The largest supported vocabulary matrix has 131072 rows
+            // of 12288 floats. Keep the smaller bound for other layouts.
+            .and_then(|source| {
+                let wide = ["llama", "mistral3"].iter().any(|ns| {
+                    source
+                        .metadata()
+                        .get(&format!("{ns}.embedding_length"))
+                        .and_then(MetadataValue::as_i64)
+                        == Some(12288)
+                });
+                source.into_allocation_limit(if wide { 6 << 30 } else { 3 << 30 })
+            })
             .map_err(|error| ConfigError::Invalid(error.to_string()))?;
         let fingerprints = oi_kit_inference_checkpoint::artifact::ArtifactFingerprintSource::new(
             checkpoint
@@ -268,7 +279,7 @@ impl TextGgufPlan {
                 intermediate: config.intermediate_size(),
                 theta: config.dense().rope_theta.into(),
                 adjacent_pairs: true,
-                vlm: true,
+                vlm: config.vision.is_some(),
             };
             return Self::resolve(
                 &checkpoint,
@@ -562,21 +573,37 @@ pub(crate) fn is_causal_pixtral(checkpoint: &Checkpoint) -> bool {
     let arch = m
         .get("general.architecture")
         .and_then(MetadataValue::as_str);
-    m.get("tokenizer.ggml.pre").and_then(MetadataValue::as_str) == Some("tekken")
-        && !m
-            .keys()
-            .any(|k| k.starts_with("nemotron_labs.") || k == "tokenizer.ggml.mask_token_id")
-        && (arch == Some("mistral3")
-            || (arch == Some("llama")
-                && m.get("llama.embedding_length")
-                    .and_then(MetadataValue::as_i64)
-                    == Some(5120)
-                && m.get("llama.feed_forward_length")
-                    .and_then(MetadataValue::as_i64)
-                    == Some(32768)
-                && m.get("general.name")
-                    .and_then(MetadataValue::as_str)
-                    .is_some_and(|s| s.to_ascii_lowercase().contains("mistral-small-3.2"))))
+    if m.keys()
+        .any(|k| k.starts_with("nemotron_labs.") || k == "tokenizer.ggml.mask_token_id")
+    {
+        return false;
+    }
+    let pre = m.get("tokenizer.ggml.pre").and_then(MetadataValue::as_str);
+    if arch == Some("mistral3") {
+        return matches!(pre, Some("tekken" | "pixtral"));
+    }
+    let name = m
+        .get("general.name")
+        .and_then(MetadataValue::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let number = |key| m.get(key).and_then(MetadataValue::as_i64);
+    arch == Some("llama")
+        && pre == Some("tekken")
+        && match (
+            number("llama.embedding_length"),
+            number("llama.feed_forward_length"),
+        ) {
+            (Some(5120), Some(32768)) => [
+                "mistral-small-3.1",
+                "mistral-small-3.2",
+                "magistral-small-2509",
+            ]
+            .iter()
+            .any(|label| name.contains(label)),
+            (Some(12288), Some(28672)) => name.contains("devstral-2-123b"),
+            _ => false,
+        }
 }
 
 fn causal_config(checkpoint: &Checkpoint) -> Result<FamilyConfig, ConfigError> {
@@ -593,20 +620,34 @@ fn causal_config(checkpoint: &Checkpoint) -> Result<FamilyConfig, ConfigError> {
     };
     let invalid =
         |field: &str| ConfigError::Invalid(format!("invalid causal Pixtral GGUF {field}"));
-    let (hidden, layers, ffn, theta, tied) = match (ns, integer("embedding_length")) {
-        ("mistral3", Some(3072)) => (3072, 26, 9216, 1e6_f32, true),
-        ("mistral3", Some(4096)) => (4096, 34, 14336, 1e6, false),
-        ("mistral3", Some(5120)) => (5120, 40, 16384, 1e9, false),
-        ("llama", Some(5120)) => (5120, 40, 32768, 1e9, false),
+    let (hidden, layers, ffn, theta, tied) = match (
+        ns,
+        integer("embedding_length"),
+        integer("feed_forward_length"),
+    ) {
+        ("mistral3", Some(3072), _) => (3072, 26, 9216, 1e6_f32, true),
+        ("mistral3", Some(4096), _) => (4096, 34, 14336, 1e6, false),
+        ("mistral3", Some(5120), Some(16384)) => (5120, 40, 16384, 1e9, false),
+        ("mistral3", Some(5120), Some(32768)) => (5120, 40, 32768, 1e8, false),
+        ("llama", Some(5120), _) => (5120, 40, 32768, 1e9, false),
+        ("mistral3" | "llama", Some(12288), _) => (12288, 88, 28672, 1e6, false),
         _ => return Err(invalid("decoder geometry")),
     };
-    let ministral = ns == "mistral3";
-    let context = if ministral { 262144 } else { 131072 };
+    let wide = hidden == 12288;
+    let standalone = wide && ns == "llama";
+    let heads = if wide { 96 } else { 32 };
+    let yarn = match (wide, ns, ffn) {
+        (true, _, _) => Some((4096, 64.0, 4.0, 0.0, 0.0)),
+        (_, "mistral3", 32768) => Some((8192, 48.0, 32.0, 1.0, 0.1)),
+        (_, "mistral3", _) => Some((16384, 16.0, 32.0, 1.0, 0.1)),
+        _ => None,
+    };
+    let context = yarn.map_or(131072, |(original, factor, ..)| original * factor as i64);
     for (field, expected) in [
         ("block_count", layers),
         ("feed_forward_length", ffn),
         ("context_length", context),
-        ("attention.head_count", 32),
+        ("attention.head_count", heads),
         ("attention.head_count_kv", 8),
         ("attention.key_length", 128),
         ("attention.value_length", 128),
@@ -641,35 +682,48 @@ fn causal_config(checkpoint: &Checkpoint) -> Result<FamilyConfig, ConfigError> {
         return Err(invalid("reserved tokens"));
     }
     let mut text = json!({"model_type":"mistral","hidden_size":hidden,"num_hidden_layers":layers,"intermediate_size":ffn,
-        "max_position_embeddings":context,"head_dim":128,"num_attention_heads":32,"num_key_value_heads":8,
+        "max_position_embeddings":context,"head_dim":128,"num_attention_heads":heads,"num_key_value_heads":8,
         "rope_theta":theta,"rope_traditional":true,"vocab_size":131072,"tie_word_embeddings":tied,
         "rms_norm_eps":1e-5,"hidden_act":"silu"});
-    if ministral {
-        if m.get("mistral3.rope.scaling.type")
+    if let Some((original, factor, fast, mscale_all, gain)) = yarn {
+        if m.get(&format!("{ns}.rope.scaling.type"))
             .and_then(MetadataValue::as_str)
             != Some("yarn")
-            || integer("rope.scaling.original_context_length") != Some(16384)
+            || integer("rope.scaling.original_context_length") != Some(original)
         {
             return Err(invalid("YaRN"));
         }
+        // The standalone llama conversion uses the ordinary YaRN log
+        // multiplier. Mistral3 conversions encode the all-dim coefficient.
+        let multiplier = if standalone { 1.0 } else { mscale_all };
         for (field, expected) in [
-            ("rope.scaling.factor", 16.),
-            ("rope.scaling.yarn_beta_fast", 32.),
-            ("rope.scaling.yarn_beta_slow", 1.),
-            ("rope.scaling.yarn_log_multiplier", 1.),
-            ("attention.temperature_scale", 0.1),
+            ("rope.scaling.factor", factor),
+            ("rope.scaling.yarn_beta_fast", fast),
+            ("rope.scaling.yarn_beta_slow", 1.0),
+            ("rope.scaling.yarn_log_multiplier", multiplier),
         ] {
             if float(field) != Some(expected) {
                 return Err(invalid(field));
             }
         }
+        if float("attention.temperature_scale").or(standalone.then_some(0.0)) != Some(gain) {
+            return Err(invalid("attention.temperature_scale"));
+        }
         text["model_type"] = json!("ministral3");
-        text["rope_parameters"] = json!({"rope_type":"yarn","factor":16.0,"original_max_position_embeddings":16384,
-            "beta_fast":32.0,"beta_slow":1.0,"mscale":1.0,"mscale_all_dim":1.0,"llama_4_scaling_beta":0.1});
+        text["rope_parameters"] = json!({"rope_type":"yarn","factor":factor,"original_max_position_embeddings":original,
+            "beta_fast":fast,"beta_slow":1.0,"mscale":1.0,"mscale_all_dim":mscale_all,"llama_4_scaling_beta":gain});
     }
+    if standalone {
+        return FamilyConfig::from_hf_value(&text);
+    }
+    let (width, intermediate, depth, head) = if wide {
+        (1664, 8192, 48, 104)
+    } else {
+        (1024, 4096, 24, 64)
+    };
     FamilyConfig::from_hf_value(&json!({"model_type":"mistral3","text_config":text,
-        "vision_config":{"model_type":"pixtral","hidden_size":1024,"intermediate_size":4096,
-            "num_hidden_layers":24,"num_attention_heads":16,"head_dim":64,"num_channels":3,"patch_size":14,
+        "vision_config":{"model_type":"pixtral","hidden_size":width,"intermediate_size":intermediate,
+            "num_hidden_layers":depth,"num_attention_heads":16,"head_dim":head,"num_channels":3,"patch_size":14,
             "image_size":1540,"hidden_act":"silu","rope_theta":10000.0},
         "image_token_index":10,"spatial_merge_size":2,"projector_hidden_act":"gelu",
         "vision_feature_layer":-1,"multimodal_projector_bias":false}))

@@ -318,6 +318,8 @@ pub fn load_tekken(model_dir: &Path) -> Result<Tokenizer, Error> {
         pattern: String,
         default_vocab_size: usize,
         default_num_special_tokens: usize,
+        #[serde(default)]
+        version: String,
     }
     #[derive(Deserialize)]
     struct Special {
@@ -332,7 +334,8 @@ pub fn load_tekken(model_dir: &Path) -> Result<Tokenizer, Error> {
     #[derive(Deserialize)]
     struct File {
         config: Config,
-        special_tokens: Vec<Special>,
+        #[serde(default)]
+        special_tokens: Option<Vec<Special>>,
         vocab: Vec<Entry>,
     }
     let file: File = serde_json::from_slice(&fs::read(model_dir.join("tekken.json"))?)?;
@@ -342,11 +345,49 @@ pub fn load_tekken(model_dir: &Path) -> Result<Tokenizer, Error> {
         .checked_sub(file.config.default_num_special_tokens)
         .filter(|&n| n <= file.vocab.len() && file.config.default_vocab_size <= u32::MAX as usize)
         .ok_or_else(|| tokenizer_error("invalid Tekken vocabulary extent"))?;
-    if file.special_tokens.len() != file.config.default_num_special_tokens {
+    // Tekken v7 predates the explicit reserved-token table. Its first
+    // twenty entries are fixed and the rest of the prefix is numbered.
+    let specials = match file.special_tokens {
+        Some(table) => table,
+        None if file.config.version == "v7" && file.config.default_num_special_tokens == 1000 => {
+            let names = [
+                "<unk>",
+                "<s>",
+                "</s>",
+                "[INST]",
+                "[/INST]",
+                "[AVAILABLE_TOOLS]",
+                "[/AVAILABLE_TOOLS]",
+                "[TOOL_RESULTS]",
+                "[/TOOL_RESULTS]",
+                "[TOOL_CALLS]",
+                "[IMG]",
+                "<pad>",
+                "[IMG_BREAK]",
+                "[IMG_END]",
+                "[PREFIX]",
+                "[MIDDLE]",
+                "[SUFFIX]",
+                "[SYSTEM_PROMPT]",
+                "[/SYSTEM_PROMPT]",
+                "[TOOL_CONTENT]",
+            ];
+            (0..1000)
+                .map(|rank| Special {
+                    rank,
+                    token_str: names
+                        .get(rank)
+                        .map_or_else(|| format!("<SPECIAL_{rank}>"), |s| (*s).into()),
+                })
+                .collect()
+        }
+        None => return Err(tokenizer_error("missing Tekken reserved prefix")),
+    };
+    if specials.len() != file.config.default_num_special_tokens {
         return Err(tokenizer_error("incomplete Tekken reserved prefix"));
     }
     let mut prefix = Vec::new();
-    for token in file.special_tokens {
+    for token in specials {
         if token.rank != prefix.len() {
             return Err(tokenizer_error("unordered Tekken reserved tokens"));
         }

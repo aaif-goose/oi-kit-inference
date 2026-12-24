@@ -170,6 +170,8 @@ pub struct FamilyPolicy {
     query_scaling: Option<PositionQueryScaling>,
     causal: Option<CausalDecoder>,
     pub(super) consolidated: bool,
+    // Some affine exports keep the untied readout and spatial projector dense.
+    pub(super) dense_mlx_outputs: bool,
     pub(super) mlx_affine: Option<oi_kit_inference_checkpoint::AffineQuantization>,
     draft_adapter: Option<std::sync::Arc<super::adapter::DraftAdapterDeclaration>>,
     text_projection: bool,
@@ -286,12 +288,13 @@ impl FamilyConfig {
     /// Parses the same family contract from an inspected configuration value.
     pub fn from_hf_value(source: &Value) -> Result<Self, ConfigError> {
         let invalid = |message: &str| ConfigError::Invalid(message.into());
-        if source.get("model_type").is_none()
-            && source["vision_encoder"]["mm_projector_id"] == "patch_merge"
-        {
+        if Self::is_consolidated(source) {
             return Self::from_consolidated(source);
         }
-        if source["model_type"] == "mistral3" {
+        if matches!(
+            source["model_type"].as_str(),
+            Some("mistral3" | "ministral3")
+        ) {
             return Self::from_mistral3(source);
         }
         let identity = source
@@ -478,6 +481,7 @@ impl FamilyConfig {
             query_scaling: Some(query_scaling),
             causal: None,
             consolidated: false,
+            dense_mlx_outputs: false,
             mlx_affine: None,
             draft_adapter: None,
             text_projection: false,
@@ -726,6 +730,9 @@ macro_rules! impl_family_config {
                 &self.text.attention_schedule
             }
             fn weight_quantization(&self, name: &str) -> Option<WeightQuantization> {
+                if name == "lm_head.weight" && self.dense_mlx_outputs {
+                    return None;
+                }
                 self.text.weight_quantization_for(name)
             }
             fn rotary_spec(&self, dimensions: i32) -> RotarySpec {

@@ -138,6 +138,29 @@ pub(super) fn recognize(
                     });
                 }
             }
+            if format.opening == "[THINK]" {
+                let settings = ["none", "high"].map(|effort| {
+                    let mut kwargs = request.extra_template_kwargs.clone();
+                    kwargs.insert("reasoning_effort".into(), json!(effort));
+                    render(tokenizer, user.clone(), true, &kwargs)
+                });
+                if let [Some(off), Some(high)] = settings {
+                    let disabled =
+                        r#"[MODEL_SETTINGS]{"reasoning_effort": "none"}[/MODEL_SETTINGS]"#;
+                    let enabled =
+                        r#"[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS]"#;
+                    if off.contains(disabled)
+                        && high.contains(enabled)
+                        && !high.contains(disabled)
+                        && !off.contains(enabled)
+                    {
+                        profile.reasoning_effort_control = Some(ReasoningEffortControl {
+                            kwarg: "reasoning_effort",
+                            supported: &["none", "high"],
+                        });
+                    }
+                }
+            }
             return Some((profile, channel));
         }
     }

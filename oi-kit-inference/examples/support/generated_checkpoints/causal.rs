@@ -385,7 +385,7 @@ pub(super) fn write_safetensors_groups(
     fs::create_dir(directory)?;
     fs::write(directory.join("config.json"), serde_json::to_vec(config)?)?;
     let mut tokens = vocabulary();
-    if config["model_type"] == "mistral3" {
+    if matches!(config["model_type"].as_str(), Some("mistral3" | "ministral3")) {
         for (i, s) in [
             (1, "<s>"),
             (2, "</s>"),

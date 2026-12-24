@@ -634,7 +634,10 @@ impl Encoding {
             }
             Self::StaticFp8 { .. } => {
                 use oi_kit_inference_core::checkpoint::TensorDtype;
-                let prefix = "language_model.model.layers.0.self_attn.q_proj";
+                let prefix = ["language_model.model", "model.language_model", "model"].into_iter()
+                    .map(|root| format!("{root}.layers.0.self_attn.q_proj"))
+                    .find(|prefix| inspection.tensors().get(&format!("{prefix}.weight")).is_some())
+                    .context("missing static FP8 projection")?;
                 let get=|field:&str|inspection.tensors().get(&format!("{prefix}.{field}")).map(|t|&t.dtype);
                 ensure!(matches!(get("weight"),Some(TensorDtype::Encoded(name)) if name=="F8_E4M3")
                     && ["activation_scale","weight_scale_inv"].iter().all(|field| get(field)==Some(&TensorDtype::Bf16)), "expected static FP8 weights and both scalar scales");
@@ -2456,7 +2459,8 @@ fn exercise(args: &crate::Args) -> Result<()> {
     }
     #[cfg(feature = "image")]
     if fixture.family == "inkling2_loop"
-        || (fixture.family == "mistral3" && recipe != "mistral-small32-mlx-affine4")
+        || (fixture.family == "mistral3"
+            && !matches!(recipe, "mistral-small32-mlx-affine4" | "devstral2-fp8"))
         || (fixture.family == "inkling" && recipe != "inkling-small-text-bf16")
     {
         multimodal::compare_media(&fixture.checkpoint, fixture.family, false)?;

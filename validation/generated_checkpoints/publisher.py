@@ -350,6 +350,15 @@ def convert_weights(weights, config, quant, *, prediction=False):
 def mistral3_model(config, weights):
     import transformers
 
+    if config["model_type"] == "ministral3":
+        from mistral3_weights import apply_static_fp8
+
+        cfg = transformers.Ministral3Config(**config)
+        cfg._attn_implementation = "eager"
+        model = transformers.Ministral3ForCausalLM(cfg)
+        apply_static_fp8(model, weights, dequantize=config["quantization_config"].get("dequantize", False))
+        bindings.load(model, weights)
+        return model.float().eval()
     cfg = transformers.Mistral3Config(**config)
     cfg._attn_implementation = "eager"
     if "vision_config" not in config:
