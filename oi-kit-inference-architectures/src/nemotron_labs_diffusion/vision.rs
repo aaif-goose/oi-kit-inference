@@ -70,6 +70,19 @@ impl<T: Tensor> ImageState<T> {
             .get("rope_theta")
             .and_then(serde_json::Value::as_f64)
             .ok_or_else(|| Error::backend("missing Pixtral rotary base"))?;
+        let inverse: Vec<_> = (0..head / 2)
+            .map(|index| {
+                let exponent = (2 * index) as f32 / head as f32;
+                if eager_f32 {
+                    oi_kit_inference_nn::arithmetic::rotary_inverse_frequency(
+                        theta as f32,
+                        exponent,
+                    )
+                } else {
+                    theta.powf(-f64::from(exponent)) as f32
+                }
+            })
+            .collect();
         let mut cosine = Vec::new();
         let mut sine = Vec::new();
         for &(height, width) in grids {
@@ -82,13 +95,7 @@ impl<T: Tensor> ImageState<T> {
                             } else {
                                 (column, 2 * (i - head / 4) + 1)
                             };
-                            let exponent = (2 * frequency_index) as f32 / head as f32;
-                            let inverse = if eager_f32 {
-                                (theta as f32).powf(exponent).recip()
-                            } else {
-                                theta.powf(-f64::from(exponent)) as f32
-                            };
-                            position as f32 * inverse
+                            position as f32 * inverse[frequency_index as usize]
                         })
                         .collect();
                     for _ in 0..2 {

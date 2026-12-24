@@ -94,6 +94,28 @@ fn reduced_sine(angle: f32, quadrant: f32) -> f32 {
     t.0.mul_add(factor.0, t.1.mul_add(factor.0, t.0 * factor.1))
 }
 
+/// Reciprocal rotary power for eager FP32 tables. The power rounds to
+/// binary32 before division. Preserve the low word during range reduction
+/// and reconstruction, with the vector expkf polynomial evaluated in FP32.
+pub fn rotary_inverse_frequency(base: f32, exponent: f32) -> f32 {
+    let value = f64::from(base).ln() * f64::from(exponent);
+    let power = (value * std::f64::consts::LOG2_E).round_ties_even();
+    if !(-126.0..=127.0).contains(&power) {
+        return base.powf(exponent).recip();
+    }
+    let reduced = value - power * std::f64::consts::LN_2;
+    let x = reduced as f32;
+    // Adapted from SLEEF expkf at the revision above.
+    let polynomial = 0.001_363_246_5_f32
+        .mul_add(x, 0.008_365_969)
+        .mul_add(x, 0.041_671_082)
+        .mul_add(x, 0.166_665_52)
+        .mul_add(x, 0.499_999_85);
+    let fraction = (1.0 + (reduced + reduced * reduced * f64::from(polynomial))) as f32;
+    let scale = f32::from_bits(((127 + power as i32) as u32) << 23);
+    (fraction * scale).recip()
+}
+
 /// Evaluates FP32 rotary tables with paired range reduction for small angles.
 pub fn sin_cos(angle: f32) -> (f32, f32) {
     if angle.abs() >= 256.0 || !angle.is_finite() {

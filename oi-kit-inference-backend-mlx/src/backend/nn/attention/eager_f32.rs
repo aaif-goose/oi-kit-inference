@@ -63,7 +63,7 @@ pub(super) fn apply(
         || q.dim(3) != k.dim(3)
         || q.dim(0) != k.dim(0)
         || q.dim(1) % k.dim(1) != 0
-        || !matches!(q.dim(3), 64 | 128)
+        || !matches!(q.dim(3), 64 | 104 | 128)
         || !(super::score_softmax::MIN_KEYS..=256).contains(&k.dim(2))
         || stream.get_device()?.get_type()? != DeviceType::Gpu
     {
