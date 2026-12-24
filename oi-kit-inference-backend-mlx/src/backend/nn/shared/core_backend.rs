@@ -217,6 +217,7 @@ impl NeuralBackend for MlxNeuralBackend {
             spec.output,
             spec.bias.is_some(),
             spec.format.encoding(),
+            spec.format.arithmetic(),
             context,
         ))?;
         module.exact_zero_inputs = spec.format.exact_zero_inputs()
@@ -224,7 +225,6 @@ impl NeuralBackend for MlxNeuralBackend {
                 .format
                 .compute_element()
                 .is_none_or(|element| element == oi_kit_inference_nn::TensorElementType::F32);
-        module.arithmetic = spec.format.arithmetic();
         module.nvfp4_outer_factor = spec.format.nvfp4_outer_factor();
         let mut topology = parameter_topology(&module, spec.weight, spec.bias, &spec.format)?;
         if spec.format.encoding() == oi_kit_inference_checkpoint::LinearFormat::Dense
@@ -360,6 +360,26 @@ impl NeuralBackend for MlxNeuralBackend {
 
     fn silu(input: MlxTensor, context: &Stream) -> Result<MlxTensor, ComputeError> {
         compute_tensor(common::layers::silu(input.into_array(), context))
+    }
+
+    fn eager_f32_silu(input: MlxTensor, context: &Stream) -> Result<MlxTensor, ComputeError> {
+        use super::super::arithmetic::{f32_pointwise, Pointwise};
+        if let Some(value) = compute(f32_pointwise(
+            input.as_array(),
+            Pointwise::EagerSilu,
+            context,
+        ))? {
+            return Ok(MlxTensor::from_array(value));
+        }
+        Self::silu(input, context)
+    }
+
+    fn eager_f32_gelu(input: &MlxTensor, context: &Stream) -> Result<MlxTensor, ComputeError> {
+        use super::super::arithmetic::{f32_pointwise, Pointwise};
+        if let Some(value) = compute(f32_pointwise(input.as_array(), Pointwise::Gelu, context))? {
+            return Ok(MlxTensor::from_array(value));
+        }
+        MlxTensor::gelu(input, context)
     }
 
     #[cfg(unix)]
@@ -847,6 +867,19 @@ impl NeuralBackend for MlxNeuralBackend {
         oi_kit_inference_nn::arithmetic::ordered_f32::unmasked_self_attention(
             query, key, value, scale, context,
         )
+    }
+
+    fn eager_f32_projection(
+        input: &MlxTensor,
+        weights: &MlxTensor,
+        context: &Stream,
+    ) -> Result<MlxTensor, ComputeError> {
+        oi_kit_inference_nn::arithmetic::f32_projection_shape(input, weights)?;
+        compute_tensor(super::super::linear::eager_f32_projection(
+            input.as_array(),
+            weights.as_array(),
+            context,
+        ))
     }
 
     fn ordered_f32_projection(
@@ -1532,6 +1565,7 @@ impl oi_kit_inference_nn::DistributedNeuralBackend for MlxNeuralBackend {
             local,
             spec.bias.is_some(),
             spec.format.encoding(),
+            spec.format.arithmetic(),
             context,
         ))?;
         module.exact_zero_inputs = spec.format.exact_zero_inputs()

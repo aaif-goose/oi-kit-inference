@@ -313,8 +313,16 @@ pub(crate) fn matrix_slot(
         // placeholder is broadcast over an additional group dimension.
         LinearFormat::Dense => Ok((
             CandleTensor::wrap(
-                crate::tensor::zeros((), DType::F32, &context.device)
-                    .and_then(|zero| zero.broadcast_as((rows as usize, columns as usize))),
+                crate::tensor::zeros(
+                    (),
+                    if format.arithmetic() == oi_kit_inference_nn::LinearArithmetic::StaticE4M3 {
+                        DType::U8
+                    } else {
+                        DType::F32
+                    },
+                    &context.device,
+                )
+                .and_then(|zero| zero.broadcast_as((rows as usize, columns as usize))),
             )?,
             None,
         )),

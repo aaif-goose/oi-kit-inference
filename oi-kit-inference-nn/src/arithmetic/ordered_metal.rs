@@ -1,11 +1,14 @@
 //! Shared source fragments for devices implementing ordered FP32 arithmetic.
 //! The caller supplies the Metal prelude, stable exponential and launch geometry.
 
+/// Shared two-component FP32 arithmetic.
+pub const PAIRED_F32: &str = include_str!("ordered_metal/paired_f32.metal");
+
 /// Paired FP32 range reduction and scalar sigmoid with a split exponential table.
 pub fn sigmoid_header() -> &'static str {
     static HEADER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     HEADER.get_or_init(|| {
-        let mut header = String::from(include_str!("ordered_metal/paired_f32.metal"));
+        let mut header = String::from(PAIRED_F32);
         header.push_str("constant float2 sigmoid_exp2_table[128] = {\n");
         for index in 0..128 {
             let power = (f64::from(index) / 128.0).exp2();

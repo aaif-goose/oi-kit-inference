@@ -620,6 +620,7 @@ mod linear_arithmetic {
                 ))
             }
             LinearArithmetic::RowMajorAffine => "row_major_affine",
+            LinearArithmetic::StaticE4M3 => "static_e4m3",
             LinearArithmetic::ChannelMajorAffine => "channel_major_affine",
             LinearArithmetic::Q8Blocks(oi_kit_inference_nn::Q8BlockReduction::Serial) => {
                 "q8_block_serial"
@@ -645,6 +646,7 @@ mod linear_arithmetic {
                 oi_kit_inference_nn::Q8BlockReduction::Pairs,
             )),
             "row_major_affine" => Ok(LinearArithmetic::RowMajorAffine),
+            "static_e4m3" => Ok(LinearArithmetic::StaticE4M3),
             "channel_major_affine" => Ok(LinearArithmetic::ChannelMajorAffine),
             _ => Err(serde::de::Error::custom("unknown projection arithmetic")),
         }

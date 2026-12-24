@@ -78,7 +78,7 @@ pub(super) fn forward(
                     ["input", "frequencies", "position", "amplitude"],
                     ["output"],
                     include_str!("input_products.metal"),
-                    "",
+                    oi_kit_inference_nn::arithmetic::ordered_metal::PAIRED_F32,
                     false,
                     false,
                 )?);

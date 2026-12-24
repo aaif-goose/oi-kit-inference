@@ -12,8 +12,8 @@
 //! kernels for, and refused as `Unsupported` in the others while their
 //! sources are validated (see `quantized`); recipes over such blocks are
 //! rejected, because their operations address packed bytes. Recipes over
-//! dense sources run on the device, except the scaled FP8 decode, F32
-//! scaling and negative logarithm, whose validation needs host values.
+//! dense sources run on the device except for tensor-scale E4M3 expansion,
+//! which reads the encoded bytes and any scalar multiplier on the host.
 
 use oi_kit_inference_checkpoint::{
     lowering::WeightLoweringDescriptor,
@@ -303,6 +303,7 @@ fn preflight_catalog(
                     validate_source(encoding(key).map_err(Error::from)?)?;
                 }
                 DerivedWeightRecipe::DecodeBlocks { .. }
+                | DerivedWeightRecipe::DecodeTensorFp8 { .. }
                 | DerivedWeightRecipe::Reshape { .. }
                 | DerivedWeightRecipe::Transpose { .. }
                 | DerivedWeightRecipe::SubtractOne { .. }
@@ -450,6 +451,16 @@ fn reinterpret_bytes(
     RocmTensor::from_array(flat)?.reshape(&shape, context)
 }
 
+fn expand_e4m3(
+    weight: &RocmTensor,
+    scale: f32,
+    context: &RocmContext,
+) -> Result<RocmTensor, Error> {
+    let bytes = weight.read::<u8>(weight.array(), context)?;
+    let values = oi_kit_inference_checkpoint::fp8::expand_e4m3(&bytes, scale);
+    RocmTensor::from_f32_slice(&values, weight.shape(), context)
+}
+
 impl RecipeExecution for RocmContext {
     type Value = RocmTensor;
     type Retained = std::convert::Infallible;
@@ -478,6 +489,19 @@ impl RecipeExecution for RocmContext {
         let axis =
             |axis: usize| i32::try_from(axis).map_err(|_| invalid("recipe axis exceeds i32"));
         match recipe {
+            DerivedWeightRecipe::DecodeTensorFp8 { .. } => {
+                let [weight, scale] = operands.as_slice() else {
+                    return Err(invalid("invalid FP8 expansion operands"));
+                };
+                let values = scale.to_f32_vec(self)?;
+                let [scale] = values.as_slice() else {
+                    return Err(invalid("expected scalar FP8 weight scale"));
+                };
+                if !scale.is_finite() || *scale <= 0.0 {
+                    return Err(invalid("expected positive finite FP8 weight scale"));
+                }
+                expand_e4m3(weight, *scale, self)
+            }
             DerivedWeightRecipe::Reshape { shape, .. } => {
                 unary()?.reshape(&checked_shape(shape)?, self)
             }

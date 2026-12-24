@@ -20,6 +20,25 @@ use crate::{
     nn,
 };
 
+/// Avoid split-K partials for short, explicitly FP32 matrices.
+pub(crate) fn eager_f32_projection(
+    input: &Array,
+    weight: &Array,
+    stream: &Stream,
+) -> Result<Array, Exception> {
+    if input.dtype() == Dtype::Float32
+        && weight.dtype() == Dtype::Float32
+        && super::native_quantization::uses_metal_device(stream.get_device()?.get_type()?)
+        && input.size() > 0
+        && matches!(input.shape(), [batch @ .., rows, _] if *rows<=64 && batch.iter().all(|&b|b==1))
+    {
+        if let Some(output) = super::ordered_f32::matrix_projection(input, weight, stream)? {
+            return Ok(output);
+        }
+    }
+    dense_projection(input, weight, stream)
+}
+
 /// Shared dense dispatch for ordinary and restored packed parameters.
 pub(crate) fn dense_projection(
     input: &Array,
@@ -280,6 +299,7 @@ impl PhysicalLinear {
         output_dimensions: i32,
         bias: bool,
         format: LinearFormat,
+        arithmetic: oi_kit_inference_nn::LinearArithmetic,
         stream: &Stream,
     ) -> Result<Self, Exception> {
         format
@@ -300,6 +320,11 @@ impl PhysicalLinear {
             }
         }
         let (weight_shape, weight_dtype) = match format {
+            LinearFormat::Dense
+                if arithmetic == oi_kit_inference_nn::LinearArithmetic::StaticE4M3 =>
+            {
+                (vec![output_dimensions, input_dimensions], Dtype::Uint8)
+            }
             LinearFormat::Dense => (vec![output_dimensions, input_dimensions], Dtype::Float32),
             LinearFormat::Affine(config) => (
                 vec![
@@ -420,7 +445,7 @@ impl PhysicalLinear {
             block_fp8: fp8,
             exact_zero_inputs: false,
             nvfp4_outer_factor: false,
-            arithmetic: oi_kit_inference_nn::LinearArithmetic::Native,
+            arithmetic,
         })
     }
 
@@ -476,7 +501,15 @@ impl PhysicalLinear {
             // Admitted packed edits publish only the affected parameter as F32.
             // Ordinary dense parameters and restored packed parameters take their
             // original paths; companions are retained unchanged for restoration.
-            dense_projection(input, self.weight.as_ref(), stream)?
+            if self.arithmetic.compute_element()
+                == Some(oi_kit_inference_nn::TensorElementType::F32)
+            {
+                eager_f32_projection(input, self.weight.as_ref(), stream)?
+            } else {
+                dense_projection(input, self.weight.as_ref(), stream)?
+            }
+        } else if self.arithmetic == oi_kit_inference_nn::LinearArithmetic::StaticE4M3 {
+            super::fp8::static_projection(input, self.weight.as_ref(), None, stream)?
         } else if let Some(quantization) = self.gguf {
             let (ggml_type, endian) = quantization.gguf_iquant().expect("GGUF format");
             let native = NativeQuantizedTensor::from_iq_array(

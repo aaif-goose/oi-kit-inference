@@ -132,6 +132,21 @@ impl CandleLinear {
     ) -> Result<CandleTensor, Error> {
         let weight = self.weight.as_ref();
         let bias = self.bias.as_ref().map(Parameter::as_ref);
+        if self.arithmetic == LinearArithmetic::StaticE4M3 {
+            // Every U8 is a valid table index. Keep the matrix on device.
+            let decoded = CandleTensor::wrap((|| {
+                let table: [f32; 256] =
+                    std::array::from_fn(|i| oi_kit_inference_checkpoint::fp8::decode_e4m3(i as u8));
+                let table = NativeTensor::from_slice(&table, 256, weight.value.device())?;
+                let ids = weight.value.flatten_all()?.to_dtype(DType::U32)?;
+                table.index_select(&ids, 0)?.reshape(weight.value.shape())
+            })())?;
+            let y = oi_kit_inference_nn::block_fp8::project_blocks(input, &decoded, context)?;
+            return match bias {
+                Some(bias) => y.add(bias, context),
+                None => Ok(y),
+            };
+        }
         if let Some(words) = &self.words {
             return words.project(input, weight, bias, None);
         }
@@ -147,7 +162,10 @@ impl LinearOperator<CandleTensor> for CandleLinear {
         if self.block_rows() {
             return Some(TensorElementType::Bf16);
         }
-        (self.packed.is_some() || self.words.is_some() || self.block.is_some())
+        (self.packed.is_some()
+            || self.words.is_some()
+            || self.block.is_some()
+            || self.arithmetic == LinearArithmetic::StaticE4M3)
             .then_some(TensorElementType::F32)
             .or_else(|| self.weight.as_ref().element_type())
     }
@@ -194,6 +212,15 @@ impl LinearOperator<CandleTensor> for CandleLinear {
     }
 
     fn set_compute_element(&mut self, element: Option<TensorElementType>) -> Result<(), Error> {
+        if self.arithmetic == oi_kit_inference_nn::LinearArithmetic::StaticE4M3 {
+            return if element.is_none()
+                || element == Some(oi_kit_inference_nn::TensorElementType::F32)
+            {
+                Ok(())
+            } else {
+                Err(Error::backend("static E4M3 requires FP32 accumulation"))
+            };
+        }
         self.arithmetic = oi_kit_inference_nn::LinearFormatSpec::unscaled(
             oi_kit_inference_checkpoint::LinearFormat::Dense,
         )?

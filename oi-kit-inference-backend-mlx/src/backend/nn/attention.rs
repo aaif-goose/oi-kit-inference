@@ -13,6 +13,8 @@ use safemlx::{
 
 use crate::backend::nn::tensor::create_causal_mask;
 
+#[cfg(all(feature = "metal", not(feature = "cuda")))]
+mod eager_f32;
 mod indexed;
 #[cfg(all(feature = "metal", not(feature = "cuda")))]
 use super::rope::table;
@@ -759,6 +761,12 @@ pub fn attention_with_softcap(
         );
     }
     if arithmetic == oi_kit_inference_nn::AttentionArithmetic::Float32 {
+        #[cfg(all(feature = "metal", not(feature = "cuda")))]
+        if sinks.is_none() && softcap.is_none() {
+            if let Some(output) = eager_f32::apply(queries, keys, values, scale, mask, stream)? {
+                return Ok(output);
+            }
+        }
         let output_type = Dtype::from_promoting_types(
             Dtype::from_promoting_types(queries.dtype(), keys.dtype()),
             values.dtype(),

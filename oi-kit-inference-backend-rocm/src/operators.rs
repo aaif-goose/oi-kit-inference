@@ -51,6 +51,11 @@ fn matrix_slot(
     if rows <= 0 || columns <= 0 {
         return Err(invalid("invalid native matrix geometry"));
     }
+    if format.arithmetic() == LinearArithmetic::StaticE4M3 {
+        return placeholder(&[], context)?
+            .cast_dtype(DType::U8, context)?
+            .broadcast_to(&[rows, columns], context);
+    }
     let slot = placeholder(&[rows, columns], context)?;
     Ok(match blocks {
         Some(format) => slot.with_blocks(format),
@@ -148,6 +153,7 @@ impl RocmLinear {
             // the native packed arithmetic, on unquantised activations.
             LinearArithmetic::Native
             | LinearArithmetic::GgmlBlockDot
+            | LinearArithmetic::StaticE4M3
             | LinearArithmetic::Q8Blocks(_) => None,
             LinearArithmetic::Compute(element) => Some(element),
             // Refused by `new`.
@@ -158,10 +164,22 @@ impl RocmLinear {
 
 impl LinearOperator<RocmTensor> for RocmLinear {
     fn parameter_element_type(&self) -> Option<TensorElementType> {
+        if self.arithmetic == LinearArithmetic::StaticE4M3 {
+            return Some(TensorElementType::F32);
+        }
         self.weight.as_ref().element_type()
     }
 
     fn set_compute_element(&mut self, element: Option<TensorElementType>) -> Result<(), Error> {
+        if self.arithmetic == oi_kit_inference_nn::LinearArithmetic::StaticE4M3 {
+            return if element.is_none()
+                || element == Some(oi_kit_inference_nn::TensorElementType::F32)
+            {
+                Ok(())
+            } else {
+                Err(Error::backend("static E4M3 requires FP32 accumulation"))
+            };
+        }
         self.arithmetic = oi_kit_inference_nn::LinearFormatSpec::unscaled(
             oi_kit_inference_checkpoint::LinearFormat::Dense,
         )?
@@ -190,6 +208,17 @@ impl LinearOperator<RocmTensor> for RocmLinear {
         }
         let weight = self.weight.as_ref();
         let bias = self.bias.as_ref().map(Parameter::as_ref);
+        if self.arithmetic == LinearArithmetic::StaticE4M3 {
+            let table: [f32; 256] =
+                std::array::from_fn(|i| oi_kit_inference_checkpoint::fp8::decode_e4m3(i as u8));
+            let decoded = RocmTensor::from_f32_slice(&table, &[256], context)?
+                .take_axis(weight, 0, context)?;
+            let y = oi_kit_inference_nn::block_fp8::project_blocks(source, &decoded, context)?;
+            return match bias {
+                Some(bias) => y.add(bias, context),
+                None => Ok(y),
+            };
+        }
         let output = match compute_element {
             Some(_) if weight.is_packed() => {
                 if source.dtype() != DType::F32 {

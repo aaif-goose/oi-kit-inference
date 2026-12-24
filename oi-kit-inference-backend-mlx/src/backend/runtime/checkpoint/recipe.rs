@@ -610,7 +610,7 @@ impl RecipeExecution for MlxRecipeExecution<'_> {
             DecodeTensorFp8 { .. } | ScaleF32 { .. } => {
                 let weight = next();
                 let scale = next();
-                let prepared = WeightMaterialization::prepare_retained(
+                let mut prepared = WeightMaterialization::prepare_retained(
                     vec![weight, scale],
                     std::mem::take(sources),
                 )?;
@@ -632,9 +632,15 @@ impl RecipeExecution for MlxRecipeExecution<'_> {
                 let weight = &prepared.inputs()[0];
                 let scale = &prepared.inputs()[1];
                 let output = if matches!(recipe, DecodeTensorFp8 { .. }) {
-                    weight
+                    let decoded = weight
                         .from_fp8(Dtype::Float32, stream)?
-                        .multiply(scale, stream)?
+                        .multiply(scale, stream)?;
+                    // Finish each dense expansion under its source lease. Otherwise
+                    // a resident transfer queues every CPU decode ahead of the
+                    // device copies in one cross-stream submission.
+                    prepared.retain_output(decoded.clone());
+                    decoded.evaluated()?;
+                    decoded
                 } else if scale.shape().is_empty() {
                     weight.multiply(scale, stream)?
                 } else {

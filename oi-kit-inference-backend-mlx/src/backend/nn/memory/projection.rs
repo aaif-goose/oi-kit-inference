@@ -25,6 +25,35 @@ pub(super) fn record(
     else {
         unreachable!("dispatched projection invocation")
     };
+    if arithmetic == oi_kit_inference_nn::LinearArithmetic::StaticE4M3 {
+        result.storage.push(allocation(
+            "static_e4m3_operands",
+            bytes(&[rows, input], 4)?,
+            MechanismStorageRole::Scratch,
+            StorageRetention::Evaluation,
+        ));
+        if !device.is_some_and(native_quantization::uses_metal_device) {
+            result.storage.push(allocation(
+                "static_e4m3_expanded_weight",
+                bytes(&[output, input], 4)?,
+                MechanismStorageRole::ParameterConversion,
+                StorageRetention::Evaluation,
+            ));
+            if input > 128 {
+                // N products and N - 1 additions, excluding the final projection output.
+                // The lazy evaluator can reuse partial buffers as dependencies retire.
+                let mut partials = allocation(
+                    "projection_partial_products",
+                    bytes(&[rows, output, input.div_ceil(128) - 1, 2], 4)?,
+                    MechanismStorageRole::Scratch,
+                    StorageRetention::Evaluation,
+                );
+                partials.payload.lower = 0;
+                partials.capacity = MechanismBytes::unknown(0);
+                result.storage.push(partials);
+            }
+        }
+    }
     if let oi_kit_inference_nn::LinearArithmetic::Compute(compute) = arithmetic {
         if compute != element {
             for (name, dimensions) in [

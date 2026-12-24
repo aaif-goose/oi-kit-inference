@@ -239,10 +239,7 @@ pub(crate) fn decode_scaled_e4m3(
         .flatten_all()
         .and_then(|data| data.to_vec1::<u8>())
         .map_err(Error::other_source)?;
-    let decoded: Vec<_> = bytes
-        .into_iter()
-        .map(|byte| oi_kit_inference_checkpoint::fp8::decode_e4m3(byte) * scale)
-        .collect();
+    let decoded = oi_kit_inference_checkpoint::fp8::expand_e4m3(&bytes, scale);
     NativeTensor::from_vec(decoded, weight.shape(), weight.device()).map_err(Error::other_source)
 }
 
