@@ -140,6 +140,34 @@ pub fn parameter_description(
     config.extend_common_parameters(base)
 }
 
+pub(super) fn with_fp8_scales(
+    base: ArchitectureParameterDescription,
+    layers: usize,
+) -> Result<ArchitectureParameterDescription, ParallelPlanError> {
+    let mut owned = base.groups().to_vec();
+    let group = base
+        .unit_layout()
+        .group_id(0)
+        .expect("validated text graph")
+        .clone();
+    for index in 0..layers {
+        let members = super::model::scale_names(index)
+            .into_iter()
+            .flatten()
+            .map(|name| ParameterMemberSpec::new(name, vec![1], MemberSharding::Replicated));
+        owned.push(OwnedParameterGroupSpec::new(
+            ParameterGroupOwner::execution_unit(group.clone(), index),
+            ParameterGroupSpec::new(
+                format!("model.layers.{index}.fp8_scales"),
+                ParameterRole::Replicated,
+                members,
+            )?,
+        ));
+    }
+    ArchitectureParameterDescription::from_owned(base.graph(), base.unit_layout(), owned)
+        .map_err(|e| ParallelPlanError::InvalidGroup(e.to_string()))
+}
+
 pub(crate) fn with_draft_parameters(
     base: ArchitectureParameterDescription,
     adapter: Option<&super::adapter::DraftAdapterDeclaration>,

@@ -1159,21 +1159,20 @@ impl ArtifactArchitecturePlan {
                     combined.ok_or_else(|| invalid("LFM3 VL requires processor_config.json"))?;
                 Some(NormalizedProcessorPlan::Qwen(declaration.processor(bytes)?))
             }
-            ModelKind::NemotronLabsDiffusion => {
+            ModelKind::Mistral3 | ModelKind::NemotronLabsDiffusion => {
                 let crate::configuration::SafetensorsModelConfig::NemotronLabsDiffusion(config) =
                     architecture.model()
                 else {
                     return Err(invalid(
-                        "masked model processor requires its admitted configuration",
+                        "Pixtral processor requires its admitted configuration",
                     ));
                 };
                 config
                     .vision
                     .as_ref()
-                    .map(|vision| {
-                        crate::nemotron_labs_diffusion::processing::ImageProcessor::new(
-                            config,
-                            1400.min(vision.image_size as u32),
+                    .map(|_| {
+                        crate::nemotron_labs_diffusion::processing::ImageProcessor::from_sidecar(
+                            config, combined,
                         )
                         .map(NormalizedProcessorPlan::NemotronLabsDiffusion)
                         .map_err(|error| invalid(error.to_string()))
@@ -1250,13 +1249,14 @@ impl ArtifactArchitecturePlan {
                         ..
                     } = projector.model()
                     else {
-                        return Err(invalid(
-                            "masked image processor requires its admitted companion",
-                        ));
+                        return Err(invalid("Pixtral processor requires its admitted companion"));
                     };
-                    crate::nemotron_labs_diffusion::processing::ImageProcessor::new(config, 1400)
-                        .map(NormalizedProcessorPlan::NemotronLabsDiffusion)
-                        .map_err(|error| invalid(error.to_string()))
+                    crate::nemotron_labs_diffusion::processing::ImageProcessor::new(
+                        config,
+                        if config.is_causal() { 1540 } else { 1400 },
+                    )
+                    .map(NormalizedProcessorPlan::NemotronLabsDiffusion)
+                    .map_err(|error| invalid(error.to_string()))
                 })
                 .transpose()?,
 

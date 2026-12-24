@@ -2383,9 +2383,10 @@ where
     }
 }
 
-/// Constructs an iterative stack under its independently selected read-only
-/// context mechanism, preserving ordinary parameter and completion ownership.
-fn visit_replicated_block_refinement_architecture<B, S, V>(
+/// Constructs the shared text kernels with their full cache contract. A causal
+/// configuration uses only ordinary writes, even when the kernel also supports
+/// read-only refinement.
+fn visit_replicated_shared_text_architecture<B, S, V>(
     plan: &ArtifactArchitecturePlan,
     selected: SelectedReplicatedTextRealization,
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
@@ -2595,8 +2596,10 @@ where
         oi_kit_inference_nn::CompressedAttentionCache<B::Tensor>
             + oi_kit_inference_runtime::RuntimeStateComponents<B>,
 {
-    if selected.requirements().block_refinement().is_some() {
-        return visit_replicated_block_refinement_architecture::<
+    if selected.requirements().block_refinement().is_some()
+        || plan.model_kind() == crate::ModelKind::Mistral3
+    {
+        return visit_replicated_shared_text_architecture::<
             B,
             D::AttentionState,
             D::AttentionVisitor,
@@ -4646,7 +4649,7 @@ fn derive_replicated_text_requirements(
     let plan = inspection.architecture_plan();
     let config = eligible_config(plan)?;
     let geometry = match &config {
-        EligibleConfig::NemotronLabsDiffusion(config) => Some(config.generation_geometry()),
+        EligibleConfig::NemotronLabsDiffusion(config) => config.refinement_geometry(),
         _ => None,
     };
     let requirements = replicated_text_requirements_for_config(inspection, config)?;
@@ -7863,7 +7866,9 @@ fn derive_composite_text_requirements(
         Some(definition),
     )?;
     if let CompositeConfig::NemotronLabsDiffusion(args) = &config {
-        execution = execution.with_block_refinement(args.generation_geometry());
+        if let Some(geometry) = args.refinement_geometry() {
+            execution = execution.with_block_refinement(geometry);
+        }
     }
     if let CompositeConfig::Diffusion(args) = &config {
         execution = execution.with_block_refinement(
@@ -8421,7 +8426,7 @@ where
             architecture,
             source,
             capability,
-            "nemotron_labs_diffusion_vlm".into(),
+            args.identity().into(),
             identity,
         )
     }

@@ -753,7 +753,13 @@ where
     type InputPartPlan = InputPartPlan;
     type PrefillRequest = SingleCompositePrefillRequest<B::Tensor, InputPartPlan>;
     type AdmissionConfig = FamilyConfig;
-    fn supports_attention_invocation(_: &FamilyConfig, invocation: AttentionInvocation) -> bool {
+    fn supports_attention_invocation(
+        config: &FamilyConfig,
+        invocation: AttentionInvocation,
+    ) -> bool {
+        if config.is_causal() {
+            return invocation == AttentionInvocation::CAUSAL;
+        }
         [
             AttentionInvocation::CAUSAL,
             AttentionInvocation::DIFFUSION,
@@ -769,13 +775,7 @@ where
     ) -> Option<
         oi_kit_inference_runtime::generation::refinement::architecture::BlockRefinementGeometry,
     > {
-        Some(
-            oi_kit_inference_runtime::generation::refinement::architecture::BlockRefinementGeometry {
-                canvas_length: config.block_size,
-                vocabulary_size: std::num::NonZeroU32::new(config.vocabulary_size() as u32)
-                    .unwrap(),
-            },
-        )
+        config.refinement_geometry()
     }
     fn prepare_prefill_request(
         prepared: oi_kit_inference_core::PreparedModelInput<B::Tensor>,
@@ -1202,7 +1202,12 @@ fn assemble_embeddings<T: Tensor, C>(
                     .ok_or_else(|| Error::backend("projected image has no payload"))?
             };
             let start = if native { image_offset } else { 0 };
-            values.push(slice(embedded, token_offset, token_offset + 1)?);
+            let prefix = positions - rows * (columns + 1);
+            if prefix == 1 {
+                values.push(slice(embedded, token_offset, token_offset + 1)?);
+            } else if prefix != 0 {
+                return Err(Error::backend("invalid Pixtral image span"));
+            }
             for row in 0..rows {
                 values.push(
                     slice(
@@ -1212,7 +1217,7 @@ fn assemble_embeddings<T: Tensor, C>(
                     )?
                     .cast_float(text_element, context)?,
                 );
-                let marker = token_offset + 1 + row * (columns + 1) + columns;
+                let marker = token_offset + prefix + row * (columns + 1) + columns;
                 values.push(slice(embedded, marker, marker + 1)?);
             }
             if native {
@@ -1237,7 +1242,11 @@ pub fn group_boundary_schema(
     use oi_kit_inference_runtime::{BoundaryTensorSpec, BoundaryWireSchema};
     let (identity, width) = match (source, destination) {
         (0, 0) => (
-            "nemotron_labs_diffusion.vision_continuation",
+            if config.is_causal() {
+                "mistral3.vision_continuation"
+            } else {
+                "nemotron_labs_diffusion.vision_continuation"
+            },
             config
                 .vision
                 .as_ref()
@@ -1245,7 +1254,11 @@ pub fn group_boundary_schema(
                 .hidden_size,
         ),
         (0, 1) => (
-            "nemotron_labs_diffusion.vision_to_projection",
+            if config.is_causal() {
+                "mistral3.vision_to_projection"
+            } else {
+                "nemotron_labs_diffusion.vision_to_projection"
+            },
             config
                 .vision
                 .as_ref()
@@ -1253,7 +1266,11 @@ pub fn group_boundary_schema(
                 .hidden_size,
         ),
         (1, 2) => (
-            "nemotron_labs_diffusion.projection_to_text",
+            if config.is_causal() {
+                "mistral3.projection_to_text"
+            } else {
+                "nemotron_labs_diffusion.projection_to_text"
+            },
             config.hidden_size(),
         ),
         _ => return Err(Error::backend("invalid image pipeline boundary")),

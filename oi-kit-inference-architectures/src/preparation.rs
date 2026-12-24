@@ -387,7 +387,9 @@ pub fn prepared_safetensors_floating_state_dtype_source(
 
     let parameter = match architecture.model() {
         SafetensorsModelConfig::NemotronLabsDiffusion(config) => {
-            if config.tensor_fp8() {
+            if config.tensor_fp8() && config.is_causal() {
+                "model.layers.0.self_attn.q_proj.weight_scale_inv".into()
+            } else if config.tensor_fp8() {
                 // Scalar-scaled FP8 projection recipes decode to F32. The
                 // admitted F32 scale establishes cache arithmetic even when
                 // embeddings and normalization gains retain BF16 storage.
@@ -465,7 +467,8 @@ pub fn prepared_safetensors_floating_state_dtype_source(
             .as_ref()
             .map(|vl| vl.text_declaration().common().as_ref())
     });
-    if decoder.is_some_and(|d| d.static_construction().embedding_spec().f32_lookup)
+    if matches!(architecture.model(), SafetensorsModelConfig::NemotronLabsDiffusion(config) if config.is_causal() || config.tensor_fp8())
+        || decoder.is_some_and(|d| d.static_construction().embedding_spec().f32_lookup)
         || matches!(
             architecture.model(),
             SafetensorsModelConfig::Gemma4(_)

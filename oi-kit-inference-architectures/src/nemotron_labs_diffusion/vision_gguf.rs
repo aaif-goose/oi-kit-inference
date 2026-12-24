@@ -18,7 +18,7 @@ pub(crate) fn companion_geometry(
         .vision
         .as_ref()
         .ok_or_else(|| invalid("vision companion requires a Pixtral configuration".into()))?;
-    if config.hidden_size() != 4096
+    if (!config.is_causal() && config.hidden_size() != 4096)
         || config.spatial_merge_size != 2
         || vision.hidden_size != 1024
         || vision.intermediate_size != 4096
@@ -68,7 +68,7 @@ impl VisionGgufPlan {
         let plan = Self::from_checkpoint(&checkpoint, config)?;
         Ok((checkpoint, plan))
     }
-    /// Checks the already-open source against the published companion receipt.
+    /// Checks causal projector metadata or the content-pinned diffusion companion.
     pub fn from_checkpoint(
         checkpoint: &Checkpoint,
         config: &FamilyConfig,
@@ -90,6 +90,9 @@ impl VisionGgufPlan {
         let members = fingerprints
             .fingerprint()
             .map_err(|e| invalid(e.to_string()))?;
+        if config.is_causal() {
+            return Self::admit(checkpoint, config, std::sync::Arc::new(fingerprints));
+        }
         let member = &members[0];
         let digest = member
             .digest()
@@ -178,6 +181,28 @@ impl VisionGgufPlan {
                 )));
             }
         }
+        if config.is_causal() {
+            for (key, expected) in [
+                (
+                    "clip.vision.image_mean",
+                    [0.48145466, 0.4578275, 0.40821073],
+                ),
+                (
+                    "clip.vision.image_std",
+                    [0.26862954, 0.261_302_6, 0.275_777_1],
+                ),
+            ] {
+                if !matches!(
+                    metadata.get(key).and_then(MetadataValue::as_array),
+                    Some(oi_kit_inference_gguf::MetadataArray::Float32(values))
+                        if values.as_slice() == expected
+                ) {
+                    return Err(invalid(format!(
+                        "vision GGUF {key} differs from Pixtral normalization"
+                    )));
+                }
+            }
+        }
         let epsilon = metadata
             .get("clip.vision.attention.layer_norm_epsilon")
             .and_then(MetadataValue::as_f32);
@@ -197,22 +222,26 @@ impl VisionGgufPlan {
             tensors.push(GgufTensorConstraint::required(
                 physical,
                 tensor.shape.clone(),
-                GgufTypeConstraint::Exact(if tensor.shape.len() == 1 {
-                    GgmlType::F32
+                if config.is_causal() && tensor.shape.len() > 1 {
+                    GgufTypeConstraint::OneOf(vec![GgmlType::F16, GgmlType::Bf16, GgmlType::F32])
                 } else {
-                    GgmlType::F16
-                }),
+                    GgufTypeConstraint::Exact(if tensor.shape.len() == 1 {
+                        GgmlType::F32
+                    } else {
+                        GgmlType::F16
+                    })
+                },
             ));
         }
         let mut marker = GgufTensorConstraint::required(
             "v.token_embd.img_break",
-            vec![4096],
+            vec![config.hidden_size() as usize],
             GgufTypeConstraint::Exact(GgmlType::F32),
         );
         marker.role = TensorRole::ArtifactMetadata;
         tensors.push(marker);
         let plan = GgufCheckpointPlan::new(
-            "Nemotron-Labs-Diffusion Pixtral companion",
+            "Pixtral vision and projection companion",
             tensors,
             Vec::new(),
             CatalogPolicy::strict(),

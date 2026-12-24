@@ -88,6 +88,22 @@ pub(crate) fn load_tokenizer_for_model_type(
         return Ok(load_gguf_tokenizer(model_dir)?.tokenizer);
     }
     match model_type {
+        name if name == ModelKind::Mistral3.canonical_name() => {
+            let path = model_dir.join("tokenizer.json");
+            let tokenizer = if path.exists() {
+                Tokenizer::from_file(path)?
+            } else {
+                oi_kit_inference_text::tiktoken::load_tekken(model_dir)?
+            };
+            let path = oi_kit_inference_checkpoint::safetensors::configuration_path(model_dir);
+            use oi_kit_inference_architectures::nemotron_labs_diffusion::{tokenizer, FamilyConfig};
+            let config = FamilyConfig::from_hf_json(&std::fs::read(path)?)
+                .map_err(|error| TextMetadataError::TokenizerConfiguration(error.to_string()))?;
+            let vocabulary = oi_kit_inference_text::tokenizer::token_id_vocabulary(&tokenizer);
+            tokenizer::validate_vocabulary(&config, &vocabulary)
+                .map_err(|error| TextMetadataError::TokenizerConfiguration(error.to_string()))?;
+            Ok(tokenizer)
+        }
         name if name == ModelKind::KimiLinear.canonical_name() => {
             let converted = model_dir.join("tokenizer.json");
             if converted.exists() {
@@ -154,7 +170,7 @@ pub(super) fn read_model_configuration(
     model_dir: &Path,
 ) -> Result<oi_kit_inference_architectures::configuration::ResolvedModelIdentity, TextMetadataError>
 {
-    let config_path = model_dir.join("config.json");
+    let config_path = oi_kit_inference_checkpoint::safetensors::configuration_path(model_dir);
     let file = std::fs::File::open(config_path)?;
     let json = serde_json::from_reader(file)?;
     Ok(oi_kit_inference_architectures::configuration::resolve_model_identity(&json)?)
@@ -255,6 +271,23 @@ pub(crate) fn load_chat_template(
         )?)));
     }
 
+    // Small 3.2 ships the v11 Tekken vocabulary without a Jinja sidecar.
+    // Preserve raw completion for base models without an instruction template.
+    if model_dir.join("tekken.json").is_file() {
+        let path = oi_kit_inference_checkpoint::safetensors::configuration_path(model_dir);
+        if path.is_file() {
+            let config: Value = serde_json::from_reader(std::fs::File::open(path)?)?;
+            let small = (config["model_type"] == "mistral3"
+                && config["text_config"]["model_type"] == "mistral")
+                || (config["vision_encoder"]["mm_projector_id"] == "patch_merge"
+                    && config["hidden_dim"] == 32768);
+            if small {
+                return Ok(Some(ModelChatTemplate::Single(
+                    include_str!("mistral_small.jinja").to_owned(),
+                )));
+            }
+        }
+    }
     Ok(None)
 }
 

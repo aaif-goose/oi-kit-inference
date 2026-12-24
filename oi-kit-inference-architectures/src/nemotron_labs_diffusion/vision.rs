@@ -20,6 +20,7 @@ pub struct ImageInput<'a, T> {
 /// Invocation-local positions and independent image spans. No vision KV cache exists.
 #[derive(Debug, Clone)]
 pub struct ImageState<T> {
+    eager_f32: bool,
     cosine: T,
     sine: T,
     grids: Vec<(i32, i32)>,
@@ -39,6 +40,7 @@ impl<T: Tensor> ImageState<T> {
         context: &T::Context,
     ) -> Result<ImageState<T>, Error> {
         config.validate_config()?;
+        let eager_f32 = config.static_activations();
         let merge = i32::try_from(config.spatial_merge_size).map_err(Error::backend)?;
         let config = config
             .vision
@@ -80,20 +82,31 @@ impl<T: Tensor> ImageState<T> {
                             } else {
                                 (column, 2 * (i - head / 4) + 1)
                             };
-                            position as f32
-                                * theta.powf(-(2 * frequency_index) as f64 / head as f64) as f32
+                            let exponent = (2 * frequency_index) as f32 / head as f32;
+                            let inverse = if eager_f32 {
+                                (theta as f32).powf(exponent).recip()
+                            } else {
+                                theta.powf(-f64::from(exponent)) as f32
+                            };
+                            position as f32 * inverse
                         })
                         .collect();
                     for _ in 0..2 {
                         for &phase in &phases {
-                            cosine.push(phase.cos());
-                            sine.push(phase.sin());
+                            let (sin, cos) = if eager_f32 {
+                                oi_kit_inference_nn::arithmetic::sin_cos(phase)
+                            } else {
+                                (phase.sin(), phase.cos())
+                            };
+                            cosine.push(cos);
+                            sine.push(sin);
                         }
                     }
                 }
             }
         }
         Ok(ImageState {
+            eager_f32,
             cosine: T::from_f32_slice(&cosine, &[1, 1, count, head], context)?,
             sine: T::from_f32_slice(&sine, &[1, 1, count, head], context)?,
             grids: grids.to_vec(),
@@ -153,19 +166,25 @@ impl<B: NeuralBackend> ImageEmbedding<B> {
             .element_type()
             .ok_or_else(|| Error::backend("unknown Pixtral patch projection precision"))?;
         let patches = input.patches.cast_float(element, context)?;
-        let hidden = oi_kit_inference_nn::multimodal::project_flattened_patches(
-            &patches,
-            self.patch_weight.as_ref(),
-            None,
-            oi_kit_inference_nn::multimodal::FlattenedPatchSpec {
-                channels: vision.num_channels,
-                temporal: 1,
-                height: vision.patch_size,
-                width: vision.patch_size,
-                output: vision.hidden_size,
-            },
-            context,
-        )?
+        let spec = oi_kit_inference_nn::multimodal::FlattenedPatchSpec {
+            channels: vision.num_channels,
+            temporal: 1,
+            height: vision.patch_size,
+            width: vision.patch_size,
+            output: vision.hidden_size,
+        };
+        let hidden = if state.eager_f32 {
+            let weight = spec.projection_weight(&patches, self.patch_weight.as_ref(), context)?;
+            B::eager_f32_projection(&patches, &weight, context)?
+        } else {
+            oi_kit_inference_nn::multimodal::project_flattened_patches(
+                &patches,
+                self.patch_weight.as_ref(),
+                None,
+                spec,
+                context,
+            )?
+        }
         .reshape(&[1, input.patches.dim(0), vision.hidden_size], context)?;
         Ok((self.ln_pre.forward(&hidden, context)?, state))
     }
@@ -276,15 +295,33 @@ impl<B: NeuralBackend> ImageProjector<B> {
                     ],
                     context,
                 )?;
-            images.push(self.merger.forward(&image, context)?);
+            images.push(if state.eager_f32 {
+                image
+            } else {
+                self.merger.forward(&image, context)?
+            });
             offset += height * width;
         }
+        // Eager FP32 projects all unfolded cells as one matrix. Never
+        // unfold across image boundaries, even when grids have equal widths.
+        let images = B::Tensor::concatenate(&images, 1, context)?;
         let merged = hooks.apply(
             "patch_merger.output",
-            B::Tensor::concatenate(&images, 1, context)?,
+            if state.eager_f32 {
+                self.merger.forward(&images, context)?
+            } else {
+                images
+            },
         )?;
         let projected = hooks.apply("linear_1.output", self.linear_1.forward(&merged, context)?)?;
-        let activated = hooks.apply("gelu.output", B::Tensor::gelu(&projected, context)?)?;
+        let activated = hooks.apply(
+            "gelu.output",
+            if state.eager_f32 {
+                B::eager_f32_gelu(&projected, context)?
+            } else {
+                B::Tensor::gelu(&projected, context)?
+            },
+        )?;
         hooks.apply(
             "linear_2.output",
             self.linear_2.forward(&activated, context)?,
@@ -464,7 +501,11 @@ impl<B: NeuralBackend> ImageLayer<B> {
                     mask: None,
                     sinks: None,
                     softcap: None,
-                    arithmetic: oi_kit_inference_nn::AttentionArithmetic::InputScores,
+                    arithmetic: if state.eager_f32 {
+                        oi_kit_inference_nn::AttentionArithmetic::Float32
+                    } else {
+                        oi_kit_inference_nn::AttentionArithmetic::InputScores
+                    },
                 },
                 context,
             )?);
@@ -483,7 +524,12 @@ impl<B: NeuralBackend> ImageLayer<B> {
         let hidden = hooks.apply("attention.residual", hidden.add(&attention, context)?)?;
         let normalized =
             hooks.apply("ffn_norm.output", self.ffn_norm.forward(&hidden, context)?)?;
-        let gate = B::silu(self.gate.forward(&normalized, context)?, context)?;
+        let gate = self.gate.forward(&normalized, context)?;
+        let gate = if state.eager_f32 {
+            B::eager_f32_silu(gate, context)?
+        } else {
+            B::silu(gate, context)?
+        };
         let feed = gate.multiply(&self.up.forward(&normalized, context)?, context)?;
         let feed = match parallel {
             Some(parallel) => B::row_parallel_linear(&mut self.down, &feed, parallel, context)?,

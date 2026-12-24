@@ -1,5 +1,5 @@
 //! Exact prepared image admission and semantic decoder positions.
-use super::{processing::image_token_ids, FamilyConfig};
+use super::{processing::marker_ids, FamilyConfig};
 use crate::{
     decoder::Config,
     media_plan::{
@@ -100,12 +100,15 @@ impl From<InputPartPlan> for PreparedInputPartPlan {
         }
     }
 }
-fn reject(reason: impl Into<String>) -> CapabilityError {
-    CapabilityError::UnsupportedInput {
-        architecture: "Nemotron-Labs-Diffusion".into(),
-        reason: reason.into(),
+impl FamilyConfig {
+    fn reject_input(&self, reason: impl Into<String>) -> CapabilityError {
+        CapabilityError::UnsupportedInput {
+            architecture: self.model_identity().into(),
+            reason: reason.into(),
+        }
     }
 }
+
 fn overflow() -> CapabilityError {
     CapabilityError::ArithmeticOverflow {
         operation: "Pixtral prepared input geometry",
@@ -120,7 +123,7 @@ pub fn admit_input<T>(
 ) -> Result<AdmittedCompositeInput<InputPartPlan>, CapabilityError> {
     config
         .validate_config()
-        .map_err(|e| reject(e.to_string()))?;
+        .map_err(|e| config.reject_input(e.to_string()))?;
     media_plan::admit_composite_input(input, inspector, |part| admit_part(config, part, inspector))
 }
 fn admit_part<T>(
@@ -130,7 +133,7 @@ fn admit_part<T>(
 ) -> Result<InputPartPlan, CapabilityError> {
     let descriptor = part
         .descriptor(&|tensor| inspector.identity(tensor))
-        .map_err(|e| reject(e.to_string()))?;
+        .map_err(|e| config.reject_input(e.to_string()))?;
     let payload = descriptor.payload();
     let shape = payload.shape();
     let floating = matches!(
@@ -155,15 +158,15 @@ fn admit_part<T>(
                 && floating =>
         {
             if part.metadata().len() != 1 {
-                return Err(reject("text embeddings require only original token IDs"));
+                return Err(config.reject_input("text embeddings require only original token IDs"));
             }
             let original = descriptor
                 .metadata_value(InputMetadataKey::OriginalTokenIds)
-                .ok_or_else(|| reject("text embeddings have no original token IDs"))?;
+                .ok_or_else(|| config.reject_input("text embeddings have no original token IDs"))?;
             if original.shape() != &shape[..2]
                 || !matches!(original.dtype(), TensorDtype::I32 | TensorDtype::U32)
             {
-                return Err(reject("text embeddings and original token IDs disagree"));
+                return Err(config.reject_input("text embeddings and original token IDs disagree"));
             }
             Ok(InputPartPlan::TextEmbeddings {
                 positions: u64::try_from(shape[1]).map_err(|_| overflow())?,
@@ -176,24 +179,22 @@ fn admit_part<T>(
             let vision = config
                 .vision
                 .as_ref()
-                .ok_or_else(|| reject("text artifact has no image tower"))?;
+                .ok_or_else(|| config.reject_input("text artifact has no image tower"))?;
             if part.metadata().len() != 1 || part.extents().len() != 1 {
-                return Err(reject(
-                    "image input requires exactly one patch grid and host extent",
-                ));
+                return Err(config
+                    .reject_input("image input requires exactly one patch grid and host extent"));
             }
             let metadata = descriptor
                 .metadata_value(InputMetadataKey::PatchGrid)
-                .ok_or_else(|| reject("image input has no patch grid"))?;
+                .ok_or_else(|| config.reject_input("image input has no patch grid"))?;
             if metadata.shape() != [1, 3] || *metadata.dtype() != TensorDtype::I32 {
-                return Err(reject(
-                    "image patch grid must be one int32 (time,height,width) row",
-                ));
+                return Err(config
+                    .reject_input("image patch grid must be one int32 (time,height,width) row"));
             }
             let grid =
                 inspector.i32_values(part.metadata_value(InputMetadataKey::PatchGrid).unwrap())?;
             let [1, height, width] = grid.as_slice() else {
-                return Err(reject("image patch grid requires time one"));
+                return Err(config.reject_input("image patch grid requires time one"));
             };
             let merge = i32::try_from(config.spatial_merge_size).map_err(|_| overflow())?;
             if *height <= 0
@@ -203,7 +204,7 @@ fn admit_part<T>(
                 || *height > vision.image_size / vision.patch_size
                 || *width > vision.image_size / vision.patch_size
             {
-                return Err(reject("invalid aligned image grid"));
+                return Err(config.reject_input("invalid aligned image grid"));
             }
             if part.extents()
                 != [InputExtent::PatchGrid {
@@ -212,7 +213,7 @@ fn admit_part<T>(
                     width: *width as usize,
                 }]
             {
-                return Err(reject("image metadata and host extent disagree"));
+                return Err(config.reject_input("image metadata and host extent disagree"));
             }
             let patches = (*height as u64)
                 .checked_mul(*width as u64)
@@ -232,13 +233,16 @@ fn admit_part<T>(
                 ]
             };
             if shape != expected {
-                return Err(reject(format!(
+                return Err(config.reject_input(format!(
                     "image payload must have shape {expected:?}, got {shape:?}"
                 )));
             }
-            let token_ids =
-                image_token_ids((*height as u32, *width as u32), config.spatial_merge_size)
-                    .map_err(|e| reject(e.to_string()))?;
+            let token_ids = marker_ids(
+                (*height as u32, *width as u32),
+                config.spatial_merge_size,
+                config.is_causal(),
+            )
+            .map_err(|e| config.reject_input(e.to_string()))?;
             let workspace = if native {
                 let attention = patches
                     .checked_mul(patches)
@@ -274,6 +278,6 @@ fn admit_part<T>(
                 native,
             })
         }
-        _ => Err(reject("unsupported image/text payload or precision")),
+        _ => Err(config.reject_input("unsupported image/text payload or precision")),
     }
 }

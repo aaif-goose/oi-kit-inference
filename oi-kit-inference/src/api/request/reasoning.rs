@@ -59,7 +59,8 @@ pub(super) fn recognize(
             let history = render(tokenizer, history.clone(), false, &kwargs);
             let framed = history
                 .as_deref()
-                .and_then(|text| text.split_once(format.opening))
+                // System instructions may include an example of the same delimiter.
+                .and_then(|text| text.rsplit_once(format.opening))
                 .and_then(|(_, rest)| rest.split_once(format.closing))
                 .filter(|(reasoning, rest)| {
                     reasoning.trim() == "__oi_kit_inference_reasoning_probe__"

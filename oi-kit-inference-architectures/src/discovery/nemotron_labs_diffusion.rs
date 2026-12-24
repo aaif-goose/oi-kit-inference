@@ -6,6 +6,9 @@ use oi_kit_inference_nn::DeclareLogicalParameters;
 pub(super) fn describe(g: &mut Builder, config: &FamilyConfig) {
     families::dense(g, config, None, config.text_declaration().as_ref());
     for layer in 0..config.num_hidden_layers() as usize {
+        if config.is_causal() {
+            break;
+        }
         let node = format!("decoder.layers.{layer}.attention");
         g.get_mut(&node).label =
             "Shared causal or prefix-and-block attention; request-local visibility".into();

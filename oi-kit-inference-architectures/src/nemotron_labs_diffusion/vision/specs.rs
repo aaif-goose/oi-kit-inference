@@ -23,6 +23,15 @@ fn linear(root: &str, input: i32, output: i32) -> Result<LinearSpec, Error> {
         )?,
     })
 }
+fn eager_projection(spec: &mut LinearSpec) -> Result<(), Error> {
+    spec.format =
+        spec.format
+            .clone()
+            .with_arithmetic(oi_kit_inference_nn::LinearArithmetic::Compute(
+                oi_kit_inference_nn::TensorElementType::F32,
+            ))?;
+    Ok(())
+}
 fn norm(root: &str, width: i32, epsilon: f32) -> Result<NormalizationConstructionSpec, Error> {
     Ok(NormalizationConstructionSpec {
         reduction: oi_kit_inference_nn::NormalizationReduction::Native,
@@ -84,6 +93,13 @@ pub struct ProjectorSpec {
     pub(crate) merge: i32,
 }
 impl ProjectorSpec {
+    pub(in crate::nemotron_labs_diffusion) fn eager_f32(&mut self) -> Result<(), Error> {
+        self.norm.groups = Some(1);
+        for spec in [&mut self.merger, &mut self.first, &mut self.second] {
+            eager_projection(spec)?;
+        }
+        Ok(())
+    }
     /// Declares exact channel-major spatial unfolding and text-width affines.
     pub(in crate::nemotron_labs_diffusion) fn new(
         v: &PixtralConfig,
@@ -300,6 +316,27 @@ pub struct TowerSpec {
     pub(crate) layers: std::sync::Arc<[LayerSpec]>,
 }
 impl TowerSpec {
+    pub(in crate::nemotron_labs_diffusion) fn eager_f32(&mut self) -> Result<(), Error> {
+        self.embedding.norm.groups = Some(1);
+        for layer in std::sync::Arc::make_mut(&mut self.layers) {
+            layer.attention_norm.groups = Some(1);
+            layer.ffn_norm.groups = Some(1);
+            let att = &mut layer.attention;
+            let ff = &mut layer.feed_forward;
+            for spec in [
+                &mut att.query,
+                &mut att.key,
+                &mut att.value,
+                &mut att.output,
+                &mut ff.gate,
+                &mut ff.up,
+                &mut ff.down,
+            ] {
+                eager_projection(spec)?;
+            }
+        }
+        Ok(())
+    }
     pub(in crate::nemotron_labs_diffusion) fn new(policy: &PixtralPolicy) -> Result<Self, Error> {
         let tower = Self {
             embedding: EmbeddingSpec::new(policy)?,

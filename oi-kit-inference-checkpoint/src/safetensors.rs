@@ -200,6 +200,24 @@ struct ShardCatalog {
     recipes: crate::recipe::RecipeInferenceCache,
 }
 
+/// A complete indexed or single-file HF layout takes precedence over a
+/// publisher-native pair. Never mix the configuration and weights of the two.
+pub fn uses_consolidated_layout(root: &Path) -> bool {
+    !root.join("model.safetensors.index.json").exists()
+        && !root.join("model.safetensors").exists()
+        && root.join("params.json").is_file()
+        && root.join("consolidated.safetensors").is_file()
+}
+
+/// Configuration sidecar for the selected SafeTensors payload layout.
+pub fn configuration_path(root: &Path) -> std::path::PathBuf {
+    root.join(if uses_consolidated_layout(root) {
+        "params.json"
+    } else {
+        "config.json"
+    })
+}
+
 impl SafetensorsShards {
     /// Discovers, admits, and validates a SafeTensors file or checkpoint directory.
     pub fn discover(path: impl AsRef<Path>) -> Result<Self, SafetensorsShardError> {
@@ -254,7 +272,12 @@ impl SafetensorsShards {
         let access_roots = checkpoint_access_roots(root)?;
         let index_path = root.join("model.safetensors.index.json");
         if !index_path.exists() {
-            let payload = admit_payload(&root.join("model.safetensors"), &access_roots)?;
+            let filename = if uses_consolidated_layout(root) {
+                "consolidated.safetensors"
+            } else {
+                "model.safetensors"
+            };
+            let payload = admit_payload(&root.join(filename), &access_roots)?;
             return Self::admit_single(payload);
         }
 

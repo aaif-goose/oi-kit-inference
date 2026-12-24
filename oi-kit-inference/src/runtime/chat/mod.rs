@@ -951,6 +951,43 @@ pub(crate) const MINISTRAL_JSON_LIST_TOOL_SPEC: DeclarativeDialectSpec = Declara
     ..MISTRAL_JSON_LIST_TOOL_SPEC
 };
 
+/// Tekken v13 uses a repeated name and JSON object without an outer list.
+pub(crate) const TEKKEN_TOOL_SPEC: DeclarativeDialectSpec = DeclarativeDialectSpec {
+    output: ExactEnvelope {
+        prefix: "",
+        suffix: "",
+    },
+    call: ExactEnvelope {
+        prefix: "[TOOL_CALLS]",
+        suffix: "",
+    },
+    payload_shape: DeclarativePayloadShape::NamedJsonArguments(NamedJsonArgumentsEncoding {
+        name_suffix: "[ARGS]",
+        arguments_suffix: "",
+        name_constraint: ToolNameConstraint::Any,
+        call_id: None,
+    }),
+    json_function: None,
+    call_separator: "",
+    parallel_layout: ParallelCallLayout::RepeatedEnvelopes,
+    required_structural_tokens: &["[TOOL_CALLS]", "[ARGS]", "</s>"],
+    ..MINISTRAL_JSON_LIST_TOOL_SPEC
+};
+
+/// Tekken v11 carries a separate ID when replaying a previous assistant call.
+pub(crate) const TEKKEN_ID_TOOL_SPEC: DeclarativeDialectSpec = DeclarativeDialectSpec {
+    payload_shape: DeclarativePayloadShape::NamedJsonArguments(NamedJsonArgumentsEncoding {
+        name_suffix: "[ARGS]",
+        arguments_suffix: "",
+        name_constraint: ToolNameConstraint::Any,
+        call_id: Some(NamedCallIdEncoding::OptionalIdentifier {
+            separator: "[CALL_ID]",
+        }),
+    }),
+    required_structural_tokens: &["[TOOL_CALLS]", "[ARGS]", "[CALL_ID]", "</s>"],
+    ..TEKKEN_TOOL_SPEC
+};
+
 pub(crate) const DEEPSEEK_STRUCTURAL_JSON_TOOL_SPEC: DeclarativeDialectSpec =
     DeclarativeDialectSpec {
         generation_prompt_behavior: GenerationPromptBehavior::HonorRequest,
@@ -1024,7 +1061,7 @@ pub(crate) const KIMI_K2_NATIVE_TOOL_SPEC: DeclarativeDialectSpec = DeclarativeD
         name_suffix: "<|tool_call_argument_begin|>",
         arguments_suffix: "",
         name_constraint: ToolNameConstraint::Any,
-        call_id: Some(NamedCallIdEncoding {
+        call_id: Some(NamedCallIdEncoding::Indexed {
             prefix: "functions.",
             index_separator: ":",
         }),

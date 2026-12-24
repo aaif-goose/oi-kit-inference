@@ -303,6 +303,36 @@ impl<T: Tensor> ComponentInstrumentation<'_, T> {
             None => projection.forward_with_input_observer(input, context, observer),
         }
     }
+    // Channel interventions operate on real values. The projection observer
+    // sees the actual dot operands. Row-parallel reduction precedes both scales.
+    fn project_scaled<B: NeuralBackend<Tensor = T>>(
+        &mut self,
+        boundary: &str,
+        projection: &mut B::Linear,
+        input: &T,
+        scales: Option<&StaticFp8Scales<T>>,
+        parallel: Option<&B::ParallelContext>,
+        context: &T::Context,
+    ) -> Result<T, Error> {
+        let Some(scales) = scales else {
+            return self.project::<B>(boundary, projection, input, parallel, context);
+        };
+        let codes = scales.codes(input, context)?;
+        if parallel.is_some() {
+            return self
+                .project::<B>(boundary, projection, &codes, parallel, context)?
+                .multiply(scales.activation.as_ref(), context)?
+                .multiply(scales.weight.as_ref(), context);
+        }
+        self.observe(boundary, &codes)?;
+        projection.forward_static_e4m3(
+            &codes,
+            scales.activation.as_ref(),
+            scales.weight.as_ref(),
+            context,
+        )
+    }
+
     /// Keeps grouped multiplication evidence in its actual rank-four geometry;
     /// generated evidence is admitted by the observer before materialization.
     pub(crate) fn project_grouped<B: oi_kit_inference_nn::GroupedNeuralBackend<Tensor = T>>(
@@ -747,6 +777,12 @@ pub trait Config: 'static {
         None
     }
 
+    /// Reduction policy for the decoder's attention and feed-forward matrices.
+    fn projection_arithmetic(&self) -> oi_kit_inference_nn::LinearArithmetic {
+        use oi_kit_inference_nn::LinearArithmetic;
+        self.linear_compute_element()
+            .map_or(LinearArithmetic::Native, LinearArithmetic::Compute)
+    }
     /// Whether eligible native GGML matrices prefer quantized activation dots.
     fn packed_activation_dots(&self) -> bool {
         false
@@ -1552,6 +1588,58 @@ pub struct AttentionInput<'a, T, C> {
     pub rotary_position: Option<RotaryPosition<'a, T>>,
 }
 
+/// Independent scales for a bias-free static E4M3 projection.
+#[derive(Debug, Clone, oi_kit_inference_nn::Parameterized)]
+#[parameterized(tensor = "T")]
+pub(crate) struct StaticFp8Scales<T: Tensor> {
+    pub activation: Parameter<T>,
+    pub weight: Parameter<T>,
+}
+
+impl<T: Tensor> StaticFp8Scales<T> {
+    fn project(
+        &self,
+        linear: &mut impl LinearOperator<T>,
+        input: &T,
+        context: &T::Context,
+    ) -> Result<T, Error> {
+        let codes = self.codes(input, context)?;
+        linear.forward_static_e4m3(
+            &codes,
+            self.activation.as_ref(),
+            self.weight.as_ref(),
+            context,
+        )
+    }
+
+    fn codes(&self, input: &T, context: &T::Context) -> Result<T, Error> {
+        let weight = self.weight.as_ref().to_f32_vec(context)?;
+        if !matches!(weight.as_slice(), [value] if value.is_finite() && *value > 0.0) {
+            return Err(Error::backend("invalid FP8 weight scale"));
+        }
+        oi_kit_inference_nn::block_fp8::static_activation(input, self.activation.as_ref(), context)
+    }
+}
+
+/// Static E4M3 scales for the four attention projections.
+#[derive(Debug, Clone, oi_kit_inference_nn::Parameterized)]
+#[parameterized(tensor = "T")]
+pub(crate) struct AttentionFp8Scales<T: Tensor> {
+    pub query: StaticFp8Scales<T>,
+    pub key: StaticFp8Scales<T>,
+    pub value: StaticFp8Scales<T>,
+    pub output: StaticFp8Scales<T>,
+}
+
+/// Static E4M3 scales for the three gated MLP projections.
+#[derive(Debug, Clone, oi_kit_inference_nn::Parameterized)]
+#[parameterized(tensor = "T")]
+pub(crate) struct MlpFp8Scales<T: Tensor> {
+    pub gate: StaticFp8Scales<T>,
+    pub up: StaticFp8Scales<T>,
+    pub down: StaticFp8Scales<T>,
+}
+
 /// Shared grouped-query self attention.
 #[derive(Debug, Clone, oi_kit_inference_nn::Parameterized)]
 #[parameterized(tensor = "B::Tensor")]
@@ -1591,6 +1679,7 @@ pub enum AttentionInputProjection<B: NeuralBackend> {
 #[derive(Debug, Clone, oi_kit_inference_nn::Parameterized)]
 #[parameterized(tensor = "B::Tensor")]
 pub struct Attention<B: NeuralBackend> {
+    pub(crate) fp8_scales: Option<Box<AttentionFp8Scales<B::Tensor>>>,
     /// Immutable query gain equations; positions belong to each invocation.
     #[parameter(skip)]
     pub query_position_scaling: Option<PositionQueryScaling>,
@@ -1845,6 +1934,7 @@ impl<B: NeuralBackend> Attention<B> {
             )));
         }
         Ok(Self {
+            fp8_scales: None,
             query_position_scaling: None,
             output_gate: None,
             output_gate_activation: OutputGateActivation::Sigmoid,
@@ -1934,6 +2024,7 @@ impl<B: NeuralBackend> Attention<B> {
             }
         };
         Ok(Self {
+            fp8_scales: None,
             query_position_scaling: config.query_position_scaling(),
             output_gate: parameters
                 .gate
@@ -2008,8 +2099,16 @@ impl<B: NeuralBackend> Attention<B> {
                 })?,
             ),
             AttentionInputProjection::Split { query, key, value } => {
-                let (query, key) = query.forward_pair(key, hidden, context)?;
-                (query, key, value.forward(hidden, context)?)
+                if let Some(scales) = &self.fp8_scales {
+                    (
+                        scales.query.project(query, hidden, context)?,
+                        scales.key.project(key, hidden, context)?,
+                        scales.value.project(value, hidden, context)?,
+                    )
+                } else {
+                    let (query, key) = query.forward_pair(key, hidden, context)?;
+                    (query, key, value.forward(hidden, context)?)
+                }
             }
             AttentionInputProjection::Fused(fused) => {
                 let projected = fused.projection.forward(hidden, context)?;
@@ -2416,10 +2515,11 @@ impl<B: NeuralBackend> Attention<B> {
             context,
         )?;
         let attended = instrumentation.apply("attention.channels", attended)?;
-        instrumentation.project::<B>(
+        instrumentation.project_scaled::<B>(
             "attention.write_input",
             &mut self.output,
             &attended,
+            self.fp8_scales.as_ref().map(|s| &s.output),
             parallel,
             context,
         )
@@ -2443,7 +2543,14 @@ impl<B: NeuralBackend> Attention<B> {
             input.selected_positions,
             context,
         )?;
-        self.output.forward(&attended, context)
+        ComponentInstrumentation::disabled().project_scaled::<B>(
+            "attention.write_input",
+            &mut self.output,
+            &attended,
+            self.fp8_scales.as_ref().map(|s| &s.output),
+            None,
+            context,
+        )
     }
 
     /// Executes grouped-query attention with a row-parallel output projection.
@@ -2475,7 +2582,14 @@ impl<B: NeuralBackend> Attention<B> {
             input.selected_positions,
             context,
         )?;
-        B::row_parallel_linear(&mut self.output, &attended, parallel, context)
+        ComponentInstrumentation::disabled().project_scaled::<B>(
+            "attention.write_input",
+            &mut self.output,
+            &attended,
+            self.fp8_scales.as_ref().map(|s| &s.output),
+            Some(parallel),
+            context,
+        )
     }
 }
 
@@ -2554,6 +2668,7 @@ pub enum GatedInputProjection<B: NeuralBackend> {
 #[derive(Debug, Clone, oi_kit_inference_nn::Parameterized)]
 #[parameterized(tensor = "B::Tensor")]
 pub struct Mlp<B: NeuralBackend> {
+    pub(crate) fp8_scales: Option<Box<MlpFp8Scales<B::Tensor>>>,
     /// Split or fused gate/up input projection.
     pub input_projection: GatedInputProjection<B>,
     /// Down projection.
@@ -2572,6 +2687,7 @@ impl<B: NeuralBackend> Mlp<B> {
         policy: GatedProductPolicy,
     ) -> Self {
         Self {
+            fp8_scales: None,
             input_projection: GatedInputProjection::Split { gate, up },
             down,
             policy,
@@ -2606,6 +2722,7 @@ impl<B: NeuralBackend> Mlp<B> {
         };
         Ok(Self {
             input_projection,
+            fp8_scales: None,
             down: B::linear(parameters.down().clone(), context)?,
             policy: parameters.policy(),
         })
@@ -2617,7 +2734,16 @@ impl<B: NeuralBackend> Mlp<B> {
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<B::Tensor, Error> {
         let (gate, up) = match &mut self.input_projection {
-            GatedInputProjection::Split { gate, up } => gate.forward_pair(up, input, context)?,
+            GatedInputProjection::Split { gate, up } => {
+                if let Some(scales) = &self.fp8_scales {
+                    (
+                        scales.gate.project(gate, input, context)?,
+                        scales.up.project(up, input, context)?,
+                    )
+                } else {
+                    gate.forward_pair(up, input, context)?
+                }
+            }
             GatedInputProjection::Fused(fused) => {
                 let projected = fused.projection.forward(input, context)?;
                 let mut components = fused.layout.split(&projected, context)?.into_iter();
@@ -2635,6 +2761,11 @@ impl<B: NeuralBackend> Mlp<B> {
                 (gate, up)
             }
         };
+        if self.fp8_scales.is_some()
+            && self.policy == oi_kit_inference_nn::GatedProductPolicy::ordinary_silu()
+        {
+            return B::eager_f32_silu(gate, context)?.multiply(&up, context);
+        }
         B::gated_product(gate, up, self.policy, context)
     }
 
@@ -2644,7 +2775,14 @@ impl<B: NeuralBackend> Mlp<B> {
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<B::Tensor, Error> {
         let hidden = self.hidden(input, context)?;
-        self.down.forward(&hidden, context)
+        ComponentInstrumentation::disabled().project_scaled::<B>(
+            "feed_forward.write_input",
+            &mut self.down,
+            &hidden,
+            self.fp8_scales.as_ref().map(|s| &s.down),
+            None,
+            context,
+        )
     }
 
     fn forward_parallel(
@@ -2654,7 +2792,14 @@ impl<B: NeuralBackend> Mlp<B> {
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<B::Tensor, Error> {
         let hidden = self.hidden(input, context)?;
-        B::row_parallel_linear(&mut self.down, &hidden, parallel, context)
+        ComponentInstrumentation::disabled().project_scaled::<B>(
+            "feed_forward.write_input",
+            &mut self.down,
+            &hidden,
+            self.fp8_scales.as_ref().map(|s| &s.down),
+            Some(parallel),
+            context,
+        )
     }
 }
 
@@ -2746,10 +2891,11 @@ impl<B: NeuralBackend> DecoderProjectionOperator<B> for Mlp<B> {
     ) -> Result<B::Tensor, Error> {
         let hidden = self.hidden(input, context)?;
         let hidden = instrumentation.apply("feed_forward.units", hidden)?;
-        instrumentation.project::<B>(
+        instrumentation.project_scaled::<B>(
             "feed_forward.write_input",
             &mut self.down,
             &hidden,
+            self.fp8_scales.as_ref().map(|s| &s.down),
             None,
             context,
         )
@@ -2775,10 +2921,11 @@ impl<B: NeuralBackend> TensorParallelProjectionOperator<B> for Mlp<B> {
     ) -> Result<B::Tensor, Error> {
         let hidden = self.hidden(input, context)?;
         let hidden = instrumentation.apply("feed_forward.units", hidden)?;
-        instrumentation.project::<B>(
+        instrumentation.project_scaled::<B>(
             "feed_forward.write_input",
             &mut self.down,
             &hidden,
+            self.fp8_scales.as_ref().map(|s| &s.down),
             Some(parallel),
             context,
         )
@@ -3076,10 +3223,11 @@ where
             context,
         )?;
         let attended = instrumentation.apply("attention.channels", attended)?;
-        let attention = instrumentation.project::<B>(
+        let attention = instrumentation.project_scaled::<B>(
             "attention.write_input",
             &mut self.self_attention.output,
             &attended,
+            self.self_attention.fp8_scales.as_ref().map(|s| &s.output),
             parallel,
             context,
         )?;
