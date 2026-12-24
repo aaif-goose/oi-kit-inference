@@ -1561,7 +1561,7 @@ fn inspect_safetensors<R: ModelConfigurationResolver>(
     path: &Path,
     resolver: &R,
 ) -> Result<ArtifactInspection<R::ArtifactPlan>, ArtifactError> {
-    let config_path = path.join("config.json");
+    let config_path = oi_kit_inference_checkpoint::safetensors::configuration_path(path);
     let json: Value = serde_json::from_reader(File::open(&config_path)?)?;
     let (configuration, resolved_plan) = resolver.resolve_safetensors(&json)?.into_parts();
     let sidecars = read_artifact_sidecars(path, resolver.sidecar_names(&resolved_plan))?;

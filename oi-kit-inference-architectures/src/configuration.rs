@@ -80,6 +80,16 @@ impl ModelConfigurationResolver for ModelConfigurations {
             )
             .map(|requirement| vec![requirement]);
         }
+        if crate::nemotron_labs_diffusion::gguf::is_causal_pixtral(checkpoint) {
+            return GgufCompanionRequirement::new(
+                ArtifactCompanionRole::MediaProjector,
+                false,
+                "mmproj",
+                1,
+                GgufCompanionEncoding::DenseRequired,
+            )
+            .map(|r| vec![r]);
+        }
         if matches!(
             architecture,
             "dream" | "mistral3" | "nemotron_labs_diffusion"
@@ -133,9 +143,10 @@ impl ModelConfigurationResolver for ModelConfigurations {
                 crate::processor_plan::PROCESSOR_CONFIG_FILENAME,
                 crate::processor_plan::VIDEO_PROCESSOR_CONFIG_FILENAME,
             ],
-            ModelKind::Lfm3Vl | ModelKind::MuseGlimmer | ModelKind::MuseSpark => {
-                &[crate::processor_plan::COMBINED_PROCESSOR_CONFIG_FILENAME]
-            }
+            ModelKind::Mistral3
+            | ModelKind::Lfm3Vl
+            | ModelKind::MuseGlimmer
+            | ModelKind::MuseSpark => &[crate::processor_plan::COMBINED_PROCESSOR_CONFIG_FILENAME],
             _ => &[],
         }
     }
@@ -391,6 +402,8 @@ pub enum ModelKind {
     NemotronH,
     /// Nemotron-Labs-Diffusion shared text backbone and optional Pixtral context.
     NemotronLabsDiffusion,
+    /// Causal Mistral and Ministral decoders with a Pixtral tower.
+    Mistral3,
     /// Moshi-family realtime speech architecture, including PersonaPlex.
     Moshi,
     /// NemotronLabs VoiceChat coupled realtime speech architecture.
@@ -432,7 +445,7 @@ impl<'de> Deserialize<'de> for ModelKind {
 
 impl ModelKind {
     /// Every architecture family implemented by this crate.
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 31] = [
         Self::DeepSeekV3,
         Self::Glm4MoeLite,
         Self::DeepSeekV4,
@@ -454,6 +467,7 @@ impl ModelKind {
         Self::Lfm3Vl,
         Self::NemotronH,
         Self::NemotronLabsDiffusion,
+        Self::Mistral3,
         Self::Moshi,
         Self::VoiceChat,
         Self::Qwen2,
@@ -489,6 +503,7 @@ impl ModelKind {
             Self::Lfm3Vl => "lfm3_vl",
             Self::NemotronH => "nemotron_h",
             Self::NemotronLabsDiffusion => "nemotron_labs_diffusion",
+            Self::Mistral3 => "mistral3",
             Self::Moshi => "moshi",
             Self::VoiceChat => "nemotron_voicechat",
             Self::Qwen2 => "qwen2",
@@ -512,6 +527,7 @@ impl ModelKind {
             Self::Inkling | Self::Inkling2Loop => &["thinkingmachines"],
             Self::K2Horizon => &["IFM"],
             Self::KimiLinear => &["moonshotai"],
+            Self::Mistral3 => &["mistralai"],
             Self::Llama => &["meta-llama", "mistralai", "microsoft", "HuggingFaceTB"],
             Self::Nanbeige => &["Nanbeige"],
             Self::MuseGlimmer | Self::MuseSpark => &["meta-models"],
@@ -575,6 +591,7 @@ impl ModelKind {
             "lfm3_audio" => Ok(Self::Lfm3Audio),
             "lfm3_vl" => Ok(Self::Lfm3Vl),
             "nemotron_h" => Ok(Self::NemotronH),
+            "mistral3" => Ok(Self::Mistral3),
             "nemotron_labs_diffusion" | "nemotron_labs_diffusion_vlm" => {
                 Ok(Self::NemotronLabsDiffusion)
             }
@@ -705,6 +722,9 @@ impl GgufArchitecture {
     /// Resolves shared container tags against their admitted decoder equations.
     fn admitted_family(self, model: &GgufModelConfig) -> ModelKind {
         match self {
+            Self::NemotronLabsDiffusion if matches!(model, GgufModelConfig::NemotronLabsDiffusion(plan) if plan.config().is_causal()) => {
+                ModelKind::Mistral3
+            }
             Self::NemotronLabsDiffusion => ModelKind::NemotronLabsDiffusion,
             Self::K2Horizon => ModelKind::K2Horizon,
             Self::KimiLinear => ModelKind::KimiLinear,
@@ -785,7 +805,9 @@ fn resolve_gguf_configuration(
             "d1 GGUF checkpoint requires decision execution".into(),
         ));
     }
-    let mut plan = if matches!(name, "dream" | "mistral3" | "nemotron_labs_diffusion") {
+    let mut plan = if crate::nemotron_labs_diffusion::gguf::is_causal_pixtral(checkpoint)
+        || matches!(name, "dream" | "mistral3" | "nemotron_labs_diffusion")
+    {
         let admitted =
             crate::nemotron_labs_diffusion::gguf::TextGgufPlan::from_checkpoint(checkpoint)
                 .map_err(|error| ArtifactError::InvalidArtifact(error.to_string()))?;
@@ -815,7 +837,10 @@ fn resolve_gguf_configuration(
     Ok((
         ModelConfiguration::new(
             name,
-            if matches!(kind, ModelKind::Lfm3Vl | ModelKind::Glm4MoeLite) {
+            if matches!(
+                kind,
+                ModelKind::Mistral3 | ModelKind::Lfm3Vl | ModelKind::Glm4MoeLite
+            ) {
                 kind.canonical_name()
             } else {
                 name
@@ -935,6 +960,16 @@ pub struct ResolvedModelIdentity {
 /// Resolves compatible family aliases and nested wrappers without parsing
 /// family geometry.
 pub fn resolve_model_identity(json: &Value) -> Result<ResolvedModelIdentity, ArtifactError> {
+    if json.get("model_type").is_none()
+        && json["vision_encoder"]["mm_projector_id"] == "patch_merge"
+    {
+        let kind = ModelKind::Mistral3;
+        return Ok(ResolvedModelIdentity {
+            kind,
+            model_type: kind.canonical_name().into(),
+            effective_model_type: kind.canonical_name().into(),
+        });
+    }
     // Assistant implementation model_types may overlap target families. The
     // released DFlash2 draft declares qwen3 but requires target captures and
     // draft-only convolution/selector state, so it is not a Qwen target.
@@ -2508,7 +2543,7 @@ fn resolve_safetensors_architecture(
     kind: ModelKind,
 ) -> Result<SafetensorsArchitecturePlan, ArtifactError> {
     let model = match kind {
-        ModelKind::NemotronLabsDiffusion => {
+        ModelKind::Mistral3 | ModelKind::NemotronLabsDiffusion => {
             crate::nemotron_labs_diffusion::FamilyConfig::from_hf_value(json)
                 .map(SafetensorsModelConfig::NemotronLabsDiffusion)
                 .map_err(|error| invalid_configuration(kind, error))

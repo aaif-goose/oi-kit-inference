@@ -1,4 +1,4 @@
-//! Exact pinned text conversions. Generic GGUF architecture aliases carry no authority.
+//! Self-describing causal conversions and content-pinned diffusion conversions.
 use super::{ConfigError, FamilyConfig};
 use crate::decoder::Config;
 use oi_kit_inference_checkpoint::{
@@ -143,15 +143,15 @@ impl TextConversionProvenance {
         provenance.catalog_digest = Some(digest);
         Ok(provenance)
     }
-    /// Pinned published repository.
+    /// Pinned publisher or "unattributed" for self-describing sources.
     pub fn repository(&self) -> &'static str {
         self.repository
     }
-    /// Pinned published revision.
+    /// Pinned revision or "metadata" for self-describing sources.
     pub fn revision(&self) -> &'static str {
         self.revision
     }
-    /// Original published payload size and SHA256; split membership is separate.
+    /// Published payload size and SHA256, or total size and catalog digest for self-describing sources.
     pub fn published_artifact(&self) -> (u64, [u8; 32]) {
         (self.size, self.digest)
     }
@@ -250,6 +250,33 @@ impl TextGgufPlan {
         let members = fingerprints
             .fingerprint()
             .map_err(|e| ConfigError::Invalid(e.to_string()))?;
+        if is_causal_pixtral(&checkpoint) {
+            let config = causal_config(&checkpoint)?;
+            let digest = oi_kit_inference_checkpoint::gguf_fingerprint::fingerprint_gguf_catalog(
+                &checkpoint,
+            )
+            .map_err(|e| ConfigError::Invalid(e.to_string()))?;
+            let provenance = TextConversionProvenance {
+                repository: "unattributed",
+                revision: "metadata",
+                size: members.iter().map(|m| m.length()).sum(),
+                digest,
+                members,
+                catalog_digest: Some(digest),
+                hidden: config.hidden_size(),
+                layers: config.num_hidden_layers(),
+                intermediate: config.intermediate_size(),
+                theta: config.dense().rope_theta.into(),
+                adjacent_pairs: true,
+                vlm: true,
+            };
+            return Self::resolve(
+                &checkpoint,
+                config,
+                provenance,
+                std::sync::Arc::new(fingerprints),
+            );
+        }
         let direct = (members.len() == 1)
             .then(|| TextConversionProvenance::from_fingerprint(&members[0]))
             .transpose();
@@ -430,6 +457,18 @@ impl TextGgufPlan {
             source["vision_config"] = serde_json::json!({"model_type":"pixtral","hidden_size":1024,"intermediate_size":4096,"num_hidden_layers":24,"num_attention_heads":16,"head_dim":64,"num_channels":3,"patch_size":14,"image_size":1540,"hidden_act":"silu","rope_parameters":{"rope_type":"default","rope_theta":10000.0}});
         }
         let config = FamilyConfig::from_hf_value(&source)?;
+        Self::resolve(checkpoint, config, provenance, fingerprints)
+    }
+
+    fn resolve(
+        checkpoint: &Checkpoint,
+        config: FamilyConfig,
+        provenance: TextConversionProvenance,
+        fingerprints: std::sync::Arc<
+            oi_kit_inference_checkpoint::artifact::ArtifactFingerprintSource,
+        >,
+    ) -> Result<Self, ConfigError> {
+        let invalid = ConfigError::Invalid;
         config
             .validate_config()
             .map_err(|e| invalid(e.to_string()))?;
@@ -442,9 +481,10 @@ impl TextGgufPlan {
             parameters.groups().iter().flat_map(|g| g.members()),
         )
         .map_err(invalid)?;
-        let resolution =
-            oi_kit_inference_checkpoint::validation::resolve_gguf_plan(checkpoint, &plan)
-                .map_err(|issues| invalid(format!("Nemotron GGUF tensor admission: {issues:?}")))?;
+        let resolution = oi_kit_inference_checkpoint::validation::resolve_gguf_plan(
+            checkpoint, &plan,
+        )
+        .map_err(|issues| invalid(format!("dense decoder GGUF tensor admission: {issues:?}")))?;
         let mapping = checkpoint
             .translated_outputs(crate::llama::translate_gguf_weight_name)
             .map_err(|e| invalid(e.to_string()))?;
@@ -513,4 +553,124 @@ impl TextGgufPlan {
     pub fn provenance(&self) -> &TextConversionProvenance {
         &self.provenance
     }
+}
+
+/// Both namespaces are shared. Require the causal vocabulary and exclude
+/// diffusion metadata before applying the complete format checks.
+pub(crate) fn is_causal_pixtral(checkpoint: &Checkpoint) -> bool {
+    let m = checkpoint.metadata();
+    let arch = m
+        .get("general.architecture")
+        .and_then(MetadataValue::as_str);
+    m.get("tokenizer.ggml.pre").and_then(MetadataValue::as_str) == Some("tekken")
+        && !m
+            .keys()
+            .any(|k| k.starts_with("nemotron_labs.") || k == "tokenizer.ggml.mask_token_id")
+        && (arch == Some("mistral3")
+            || (arch == Some("llama")
+                && m.get("llama.embedding_length")
+                    .and_then(MetadataValue::as_i64)
+                    == Some(5120)
+                && m.get("llama.feed_forward_length")
+                    .and_then(MetadataValue::as_i64)
+                    == Some(32768)
+                && m.get("general.name")
+                    .and_then(MetadataValue::as_str)
+                    .is_some_and(|s| s.to_ascii_lowercase().contains("mistral-small-3.2"))))
+}
+
+fn causal_config(checkpoint: &Checkpoint) -> Result<FamilyConfig, ConfigError> {
+    use serde_json::json;
+    let m = checkpoint.metadata();
+    let ns = m["general.architecture"].as_str().unwrap();
+    let integer = |field: &str| {
+        m.get(&format!("{ns}.{field}"))
+            .and_then(MetadataValue::as_i64)
+    };
+    let float = |field: &str| {
+        m.get(&format!("{ns}.{field}"))
+            .and_then(MetadataValue::as_f32)
+    };
+    let invalid =
+        |field: &str| ConfigError::Invalid(format!("invalid causal Pixtral GGUF {field}"));
+    let (hidden, layers, ffn, theta, tied) = match (ns, integer("embedding_length")) {
+        ("mistral3", Some(3072)) => (3072, 26, 9216, 1e6_f32, true),
+        ("mistral3", Some(4096)) => (4096, 34, 14336, 1e6, false),
+        ("mistral3", Some(5120)) => (5120, 40, 16384, 1e9, false),
+        ("llama", Some(5120)) => (5120, 40, 32768, 1e9, false),
+        _ => return Err(invalid("decoder geometry")),
+    };
+    let ministral = ns == "mistral3";
+    let context = if ministral { 262144 } else { 131072 };
+    for (field, expected) in [
+        ("block_count", layers),
+        ("feed_forward_length", ffn),
+        ("context_length", context),
+        ("attention.head_count", 32),
+        ("attention.head_count_kv", 8),
+        ("attention.key_length", 128),
+        ("attention.value_length", 128),
+        ("vocab_size", 131072),
+        ("rope.dimension_count", 128),
+    ] {
+        if integer(field) != Some(expected) {
+            return Err(invalid(field));
+        }
+    }
+    if float("rope.freq_base") != Some(theta)
+        || float("attention.layer_norm_rms_epsilon") != Some(1e-5)
+        || integer("attention.sliding_window").is_some()
+    {
+        return Err(invalid("attention policy"));
+    }
+    let tokens = m
+        .get("tokenizer.ggml.tokens")
+        .and_then(MetadataValue::as_strings)
+        .ok_or_else(|| invalid("vocabulary"))?;
+    if tokens.len() != 131072
+        || super::tokenizer::MISTRAL_TOKENS
+            .iter()
+            .any(|&(s, i)| &tokens[i as usize] != s)
+        || m.get("tokenizer.ggml.bos_token_id")
+            .and_then(MetadataValue::as_i64)
+            != Some(1)
+        || m.get("tokenizer.ggml.eos_token_id")
+            .and_then(MetadataValue::as_i64)
+            != Some(2)
+    {
+        return Err(invalid("reserved tokens"));
+    }
+    let mut text = json!({"model_type":"mistral","hidden_size":hidden,"num_hidden_layers":layers,"intermediate_size":ffn,
+        "max_position_embeddings":context,"head_dim":128,"num_attention_heads":32,"num_key_value_heads":8,
+        "rope_theta":theta,"rope_traditional":true,"vocab_size":131072,"tie_word_embeddings":tied,
+        "rms_norm_eps":1e-5,"hidden_act":"silu"});
+    if ministral {
+        if m.get("mistral3.rope.scaling.type")
+            .and_then(MetadataValue::as_str)
+            != Some("yarn")
+            || integer("rope.scaling.original_context_length") != Some(16384)
+        {
+            return Err(invalid("YaRN"));
+        }
+        for (field, expected) in [
+            ("rope.scaling.factor", 16.),
+            ("rope.scaling.yarn_beta_fast", 32.),
+            ("rope.scaling.yarn_beta_slow", 1.),
+            ("rope.scaling.yarn_log_multiplier", 1.),
+            ("attention.temperature_scale", 0.1),
+        ] {
+            if float(field) != Some(expected) {
+                return Err(invalid(field));
+            }
+        }
+        text["model_type"] = json!("ministral3");
+        text["rope_parameters"] = json!({"rope_type":"yarn","factor":16.0,"original_max_position_embeddings":16384,
+            "beta_fast":32.0,"beta_slow":1.0,"mscale":1.0,"mscale_all_dim":1.0,"llama_4_scaling_beta":0.1});
+    }
+    FamilyConfig::from_hf_value(&json!({"model_type":"mistral3","text_config":text,
+        "vision_config":{"model_type":"pixtral","hidden_size":1024,"intermediate_size":4096,
+            "num_hidden_layers":24,"num_attention_heads":16,"head_dim":64,"num_channels":3,"patch_size":14,
+            "image_size":1540,"hidden_act":"silu","rope_theta":10000.0},
+        "image_token_index":10,"spatial_merge_size":2,"projector_hidden_act":"gelu",
+        "vision_feature_layer":-1,"multimodal_projector_bias":false}))
 }

@@ -1035,6 +1035,9 @@ pub fn nemotron_labs_diffusion(
             )?,
         )?,
     );
+    if args.is_causal() {
+        return Ok(estimate);
+    }
     estimate.capabilities_mut().refinement_attention_publishers = args
         .text_declaration()
         .state_layout()

@@ -1744,6 +1744,44 @@ fn recognize_remaining_protocols(
         );
     }
 
+    for (header, identity, spec) in [
+        (
+            "[TOOL_CALLS]oi_kit_inference_probe_7c91[CALL_ID]abc123456[ARGS]{",
+            "mistral.tekken.v11",
+            &crate::runtime::chat::TEKKEN_ID_TOOL_SPEC,
+        ),
+        (
+            "[TOOL_CALLS]oi_kit_inference_probe_7c91[ARGS]{",
+            "mistral.tekken.v13",
+            &crate::runtime::chat::TEKKEN_TOOL_SPEC,
+        ),
+    ] {
+        let matches = |rendered: &Option<String>, argument: &str| {
+            supports(
+                rendered,
+                &[
+                    header,
+                    argument,
+                    "[TOOL_RESULTS]",
+                    "__oi_kit_inference_tool_result_probe__",
+                    "[/TOOL_RESULTS]",
+                ],
+            )
+        };
+        let mapping = matches(&mapping, "__oi_kit_inference_mapping_argument_probe__");
+        let string = matches(&string, "__oi_kit_inference_string_argument_probe__");
+        if mapping || string {
+            return recognized_tool_profile(
+                tokenizer,
+                identity,
+                &DECLARATIVE_DIALECT,
+                DialectParameters::Declarative(spec),
+                mapping,
+                string,
+            );
+        }
+    }
+
     let mistral_markers = [
         "[TOOL_CALLS]",
         "oi_kit_inference_probe_7c91",

@@ -204,6 +204,15 @@ fn build_byte_bpe(
     pattern: &str,
     policy: MergePolicy,
 ) -> Result<Tokenizer, Error> {
+    build_prefixed_byte_bpe(ranked, pattern, policy, &[])
+}
+
+fn build_prefixed_byte_bpe(
+    ranked: &RankedTokens,
+    pattern: &str,
+    policy: MergePolicy,
+    prefix: &[String],
+) -> Result<Tokenizer, Error> {
     let encoder = byte_encoder();
     let ranks = ranked
         .iter()
@@ -216,17 +225,24 @@ fn build_byte_bpe(
     if (0..=255u8).any(|byte| !ranks.contains_key([byte].as_slice())) {
         return Err(tokenizer_error("base vocabulary does not cover every byte"));
     }
-    let vocab = ranked
+    let mut vocab = ranked
         .iter()
         .enumerate()
         .map(|(rank, token)| {
             Ok((
                 encoded_token(token, &encoder),
-                u32::try_from(rank)
+                u32::try_from(rank + prefix.len())
                     .map_err(|_| tokenizer_error("vocabulary exceeds u32 token IDs"))?,
             ))
         })
         .collect::<Result<Vocab, Error>>()?;
+    for (id, name) in prefix.iter().enumerate() {
+        if name.is_empty() || vocab.insert(name.clone(), id as u32).is_some() {
+            return Err(tokenizer_error(
+                "reserved token missing or colliding with vocabulary",
+            ));
+        }
+    }
     let merges = match policy {
         MergePolicy::RankedPair => {
             let mut boundaries = Vec::new();
@@ -284,7 +300,78 @@ fn build_byte_bpe(
         PreTokenizerWrapper::ByteLevel(ByteLevel::new(false, false, false)),
     ])));
     tokenizer.with_decoder(Some(ByteLevelDecoder::new(false, false, true)));
+    if !prefix.is_empty() {
+        tokenizer.add_special_tokens(
+            prefix
+                .iter()
+                .map(|name| AddedToken::from(name.clone(), true))
+                .collect::<Vec<_>>(),
+        )?;
+    }
     Ok(tokenizer)
+}
+
+/// Loads the ranked byte vocabulary and reserved prefix from a Tekken asset.
+pub fn load_tekken(model_dir: &Path) -> Result<Tokenizer, Error> {
+    #[derive(Deserialize)]
+    struct Config {
+        pattern: String,
+        default_vocab_size: usize,
+        default_num_special_tokens: usize,
+    }
+    #[derive(Deserialize)]
+    struct Special {
+        rank: usize,
+        token_str: String,
+    }
+    #[derive(Deserialize)]
+    struct Entry {
+        rank: usize,
+        token_bytes: String,
+    }
+    #[derive(Deserialize)]
+    struct File {
+        config: Config,
+        special_tokens: Vec<Special>,
+        vocab: Vec<Entry>,
+    }
+    let file: File = serde_json::from_slice(&fs::read(model_dir.join("tekken.json"))?)?;
+    let count = file
+        .config
+        .default_vocab_size
+        .checked_sub(file.config.default_num_special_tokens)
+        .filter(|&n| n <= file.vocab.len() && file.config.default_vocab_size <= u32::MAX as usize)
+        .ok_or_else(|| tokenizer_error("invalid Tekken vocabulary extent"))?;
+    if file.special_tokens.len() != file.config.default_num_special_tokens {
+        return Err(tokenizer_error("incomplete Tekken reserved prefix"));
+    }
+    let mut prefix = Vec::new();
+    for token in file.special_tokens {
+        if token.rank != prefix.len() {
+            return Err(tokenizer_error("unordered Tekken reserved tokens"));
+        }
+        prefix.push(token.token_str);
+    }
+    let mut ranked = RankedTokens {
+        bytes: Vec::new(),
+        ranges: Vec::with_capacity(count),
+    };
+    for token in file.vocab.into_iter().take(count) {
+        let start = ranked.bytes.len();
+        STANDARD
+            .decode_vec(token.token_bytes, &mut ranked.bytes)
+            .map_err(|e| tokenizer_error(e.to_string()))?;
+        if start == ranked.bytes.len() || token.rank != ranked.len() {
+            return Err(tokenizer_error("invalid Tekken rank"));
+        }
+        ranked.ranges.push(start..ranked.bytes.len());
+    }
+    build_prefixed_byte_bpe(
+        &ranked,
+        &file.config.pattern,
+        MergePolicy::VocabularySplits,
+        &prefix,
+    )
 }
 
 fn special_tokens(config_path: &Path, base_count: usize) -> Result<Vec<AddedToken>, Error> {

@@ -1076,10 +1076,12 @@ where
                     .map(oi_kit_inference_runtime::ModalityProcessorRequirements::modality),
             )
             .with_available_raw_media(
-                policy
-                    .topology()
-                    .is_none_or(ParallelTopology::is_replicated)
-                    && inspection.architecture_plan().has_processor(),
+                inspection.architecture_plan().has_processor()
+                    && (policy.topology().is_none_or(ParallelTopology::is_replicated)
+                        // Each rank prepares the same Pixtral grid and token layout.
+                        // Only the owning stages run the vision modules.
+                        || inspection.architecture_plan().nemotron_labs_diffusion()
+                            .is_some_and(|processor| processor.causal)),
             );
             oi_kit_inference_runtime::select_processor_execution(
                 &requirements,

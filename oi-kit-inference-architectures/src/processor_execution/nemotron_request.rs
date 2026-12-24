@@ -1,4 +1,4 @@
-//! Complete Pixtral host-buffer admission before floating cubic preprocessing.
+//! Complete Pixtral host-buffer admission before cubic preprocessing.
 use super::*;
 use crate::nemotron_labs_diffusion::processing::ImageProcessor;
 
@@ -33,12 +33,20 @@ impl<'a> Request<'a> {
                     let patches = mul(height.into(), width.into())?;
                     let floats = mul(mul(patches, plan.patch_vector_width() as u64)?, 4)?;
                     let columns = mul(width.into(), plan.patch_size().into())?;
-                    // Packed patches are charged to output. Scratch includes normalized
-                    // pixels, cubic column weights and up to four interpolated rows.
-                    let temporary = add(floats, mul(columns, 160)?)?;
+                    let temporary = if plan.causal {
+                        // The byte resizer retains output and one strip of horizontal rows.
+                        // Bound filter taps by their source axis, including downsampling.
+                        let source_axis = u64::from(image.width().max(image.height()));
+                        let horizontal = mul(mul(columns, 3)?, image.height().into())?;
+                        let resize = add(horizontal, mul(source_axis, 32)?)?;
+                        add(floats / 4, resize.max(floats))?
+                    } else {
+                        // Floating cubic retains normalized pixels, column weights and four rows.
+                        add(floats, mul(columns, 160)?)?
+                    };
                     let merge = u64::from(plan.merge_size());
                     let positions = add(
-                        1,
+                        u64::from(!plan.causal),
                         mul(u64::from(height) / merge, add(u64::from(width) / merge, 1)?)?,
                     )?;
                     (

@@ -1072,7 +1072,7 @@ where
             layout,
             tasks,
             capability_estimate: capability,
-            effective_model_type: "nemotron_labs_diffusion_vlm".into(),
+            effective_model_type: args.identity().into(),
             publication,
             routed: None,
             rows: None,

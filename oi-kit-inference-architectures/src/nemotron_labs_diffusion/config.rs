@@ -138,6 +138,21 @@ impl std::fmt::Debug for PixtralConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CausalDecoder {
+    Mistral,
+    Ministral,
+}
+
+mod mistral3;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TensorFp8 {
+    None,
+    WeightsOnly,
+    StaticActivations,
+}
+
 /// Architecture-owned shared text geometry and optional Pixtral context ingress.
 #[derive(Debug, Clone)]
 pub struct FamilyPolicy {
@@ -150,9 +165,12 @@ pub struct FamilyPolicy {
     /// Patch groups concatenated along each image axis before projection.
     pub spatial_merge_size: u32,
     text: crate::llama::ModelArgs,
-    tensor_fp8: bool,
+    tensor_fp8: TensorFp8,
     identity: String,
-    query_scaling: PositionQueryScaling,
+    query_scaling: Option<PositionQueryScaling>,
+    causal: Option<CausalDecoder>,
+    pub(super) consolidated: bool,
+    pub(super) mlx_affine: Option<oi_kit_inference_checkpoint::AffineQuantization>,
     draft_adapter: Option<std::sync::Arc<super::adapter::DraftAdapterDeclaration>>,
     text_projection: bool,
 }
@@ -175,7 +193,7 @@ impl std::ops::Deref for FamilyConfig {
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     /// Configuration decoding failed.
-    #[error("invalid Nemotron-Labs-Diffusion configuration: {0}")]
+    #[error("invalid dense decoder or Pixtral configuration: {0}")]
     Json(#[from] serde_json::Error),
     /// Reusable dense geometry validation failed.
     #[error(transparent)]
@@ -187,11 +205,11 @@ pub enum ConfigError {
 
 impl FamilyConfig {
     /// Validates source policy and retained draft geometry, and declares the spatial projector once.
-    pub fn new(policy: FamilyPolicy) -> Result<Self, ConfigError> {
+    pub fn new(mut policy: FamilyPolicy) -> Result<Self, ConfigError> {
         policy
-            .validate(false)
+            .validate(policy.text_projection)
             .map_err(|e| ConfigError::Invalid(e.to_string()))?;
-        let projector = policy
+        let mut projector = policy
             .vision
             .as_ref()
             .map(|vision| {
@@ -205,8 +223,25 @@ impl FamilyConfig {
             })
             .transpose()
             .map_err(|e| ConfigError::Invalid(e.to_string()))?;
-        let declaration = crate::decoder::DecoderDeclaration::new(&policy)
+        if policy.static_activations() {
+            if let Some(vision) = policy.vision.as_mut() {
+                std::sync::Arc::make_mut(&mut vision.tower)
+                    .eager_f32()
+                    .map_err(|e| ConfigError::Invalid(e.to_string()))?;
+            }
+            if let Some(spec) = projector.as_mut() {
+                std::sync::Arc::make_mut(spec)
+                    .eager_f32()
+                    .map_err(|e| ConfigError::Invalid(e.to_string()))?;
+            }
+        }
+        let mut declaration = crate::decoder::DecoderDeclaration::new(&policy)
             .map_err(|e| ConfigError::Invalid(e.to_string()))?;
+        // Preserve the residual stream and KV precision through deep BF16 stacks.
+        // The embedding table and projection matrices retain their storage encoding.
+        if policy.is_causal() {
+            declaration.set_f32_lookup();
+        }
         policy.validate_text_formats(&declaration)?;
         let config = Self {
             policy,
@@ -251,6 +286,14 @@ impl FamilyConfig {
     /// Parses the same family contract from an inspected configuration value.
     pub fn from_hf_value(source: &Value) -> Result<Self, ConfigError> {
         let invalid = |message: &str| ConfigError::Invalid(message.into());
+        if source.get("model_type").is_none()
+            && source["vision_encoder"]["mm_projector_id"] == "patch_merge"
+        {
+            return Self::from_consolidated(source);
+        }
+        if source["model_type"] == "mistral3" {
+            return Self::from_mistral3(source);
+        }
         let identity = source
             .get("model_type")
             .and_then(Value::as_str)
@@ -426,9 +469,16 @@ impl FamilyConfig {
             vision,
             spatial_merge_size,
             text,
-            tensor_fp8,
+            tensor_fp8: if tensor_fp8 {
+                TensorFp8::WeightsOnly
+            } else {
+                TensorFp8::None
+            },
             identity,
-            query_scaling,
+            query_scaling: Some(query_scaling),
+            causal: None,
+            consolidated: false,
+            mlx_affine: None,
             draft_adapter: None,
             text_projection: false,
         })
@@ -436,7 +486,7 @@ impl FamilyConfig {
 
     /// Whether source text projections require scalar E4M3-to-F32 conversion.
     pub fn tensor_fp8(&self) -> bool {
-        self.tensor_fp8
+        self.tensor_fp8 != TensorFp8::None
     }
 
     /// Shared dense geometry for exact declarative schema construction.
@@ -467,6 +517,9 @@ impl FamilyConfig {
         mut self,
         declaration: std::sync::Arc<super::adapter::DraftAdapterDeclaration>,
     ) -> Result<Self, String> {
+        if self.is_causal() {
+            return Err("causal model cannot use diffusion adapter".into());
+        }
         declaration.validate_for(&self).map_err(|e| e.to_string())?;
         self.policy.draft_adapter = Some(declaration);
         Ok(self)
@@ -491,6 +544,19 @@ impl FamilyConfig {
 }
 
 impl FamilyPolicy {
+    /// Static FP8 rounds every projection input at its calibration scale.
+    pub(super) fn static_activations(&self) -> bool {
+        self.tensor_fp8 == TensorFp8::StaticActivations
+    }
+
+    /// Whether this policy only admits causal text execution.
+    pub fn is_causal(&self) -> bool {
+        self.causal.is_some()
+    }
+    pub(crate) fn identity(&self) -> &str {
+        &self.identity
+    }
+
     fn validate_text_formats(
         &self,
         declaration: &crate::decoder::DecoderDeclaration,
@@ -529,19 +595,41 @@ impl FamilyPolicy {
     /// Stable geometry identity shared by causal and transient block invocations.
     pub fn architecture_fingerprint(&self) -> String {
         oi_kit_inference_core::cache::derive_prompt_cache_architecture_fingerprint(
-            "nemotron_labs_diffusion",
+            self.model_family(),
             [
                 (
                     "text",
                     crate::llama::prompt_cache_architecture_fingerprint(&self.text),
                 ),
                 ("identity", self.identity.clone()),
-                ("tensor_fp8", self.tensor_fp8.to_string()),
+                (
+                    "tensor_fp8",
+                    match self.tensor_fp8 {
+                        TensorFp8::None => "false",
+                        TensorFp8::WeightsOnly if self.is_causal() => "dequantized",
+                        TensorFp8::WeightsOnly => "true",
+                        TensorFp8::StaticActivations => "static_postscale_128",
+                    }
+                    .into(),
+                ),
                 ("rotary_arithmetic", "input_products".into()),
-                ("attention_arithmetic", "input_scores".into()),
+                (
+                    "attention_arithmetic",
+                    if self.static_activations() {
+                        "eager_f32"
+                    } else {
+                        "input_scores"
+                    }
+                    .into(),
+                ),
                 ("block_size", self.block_size.to_string()),
                 ("mask", self.mask_token_id.to_string()),
-                ("query_beta", self.query_scaling.beta.to_bits().to_string()),
+                (
+                    "query_beta",
+                    self.query_scaling
+                        .map(|q| q.beta.to_bits().to_string())
+                        .unwrap_or_default(),
+                ),
                 (
                     "vision",
                     format!("{:?}/{}", self.vision, self.spatial_merge_size),
@@ -555,11 +643,15 @@ macro_rules! impl_family_config {
     ($ty:ty) => {
         impl Config for $ty {
             fn refinement_reads_attention(&self, layer: usize) -> bool {
-                layer < self.attention_schedule().len()
+                !self.is_causal() && layer < self.attention_schedule().len()
             }
 
             fn model_family(&self) -> &'static str {
-                "nemotron_labs_diffusion"
+                if self.is_causal() {
+                    "mistral3"
+                } else {
+                    "nemotron_labs_diffusion"
+                }
             }
             fn model_identity(&self) -> &str {
                 &self.identity
@@ -581,6 +673,12 @@ macro_rules! impl_family_config {
                 oi_kit_inference_runtime::ArchitectureParameterDescription,
                 oi_kit_inference_runtime::ParallelPlanError,
             > {
+                if self.static_activations() {
+                    return super::parallel::with_fp8_scales(
+                        common,
+                        self.num_hidden_layers() as usize,
+                    );
+                }
                 super::parallel::with_draft_parameters(
                     common,
                     self.policy().draft_adapter.as_deref(),
@@ -604,6 +702,11 @@ macro_rules! impl_family_config {
             fn head_dim(&self) -> i32 {
                 self.text.head_dim
             }
+            fn normalization_groups(&self) -> Option<i32> {
+                // One full-width group retains the FP32 cascade sum before
+                // the static projection quantizes the normalized input.
+                self.static_activations().then_some(1)
+            }
             fn rms_norm_epsilon(&self) -> f32 {
                 self.text.rms_norm_eps
             }
@@ -617,7 +720,7 @@ macro_rules! impl_family_config {
                 false
             }
             fn tie_word_embeddings(&self) -> bool {
-                false
+                self.text.tie_word_embeddings
             }
             fn attention_schedule(&self) -> &LayerSchedule<AttentionPolicy> {
                 &self.text.attention_schedule
@@ -631,12 +734,22 @@ macro_rules! impl_family_config {
                 spec.arithmetic = oi_kit_inference_nn::RotaryArithmetic::InputProducts;
                 spec
             }
+            fn projection_arithmetic(&self) -> oi_kit_inference_nn::LinearArithmetic {
+                if self.static_activations() {
+                    oi_kit_inference_nn::LinearArithmetic::StaticE4M3
+                } else {
+                    oi_kit_inference_nn::LinearArithmetic::Native
+                }
+            }
             fn attention_arithmetic(&self) -> oi_kit_inference_nn::AttentionArithmetic {
+                if self.static_activations() {
+                    return oi_kit_inference_nn::AttentionArithmetic::Float32;
+                }
                 // The published eager equation rounds scores and probabilities at input precision.
                 oi_kit_inference_nn::AttentionArithmetic::InputScores
             }
             fn query_position_scaling(&self) -> Option<PositionQueryScaling> {
-                Some(self.query_scaling)
+                self.query_scaling
             }
         }
     };
@@ -720,12 +833,15 @@ impl PartitionedConfig for FamilyConfig {
 impl FamilyPolicy {
     fn validate(&self, text_projection: bool) -> Result<(), Error> {
         self.text.validate().map_err(Error::backend)?;
-        self.query_scaling.validate()?;
+        if let Some(gain) = self.query_scaling {
+            gain.validate()?;
+        }
         if self.mask_token_id >= self.text.vocab_size as u32
             || if text_projection {
                 self.vision.is_some()
             } else {
-                (self.identity == "nemotron_labs_diffusion_vlm") != self.vision.is_some()
+                (self.is_causal() || self.identity == "nemotron_labs_diffusion_vlm")
+                    != self.vision.is_some()
             }
         {
             return Err(Error::backend(

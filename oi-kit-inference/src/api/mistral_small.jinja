@@ -1,0 +1,50 @@
+{{- '<s>' -}}
+{%- set latest = namespace(user=-1) -%}
+{%- for message in messages -%}
+    {%- if message.role == 'user' -%}{%- set latest.user = loop.index0 -%}{%- endif -%}
+{%- endfor -%}
+{%- for message in messages -%}
+    {%- if message.role == 'user' -%}
+        {%- if tools and loop.index0 == latest.user -%}
+            {{- '[AVAILABLE_TOOLS][' -}}
+            {%- for tool in tools -%}
+                {%- if not loop.first -%}{{ ', ' }}{%- endif -%}
+                {%- set fn = tool.function -%}
+                {{- '{"type": "function", "function": {"name": ' ~ (fn.name|tojson) -}}
+                {{- ', "description": ' ~ ((fn.description or '')|tojson) -}}
+                {{- ', "parameters": ' ~ (fn.parameters|tojson) ~ '}}' -}}
+            {%- endfor -%}
+            {{- '][/AVAILABLE_TOOLS]' -}}
+        {%- endif -%}
+        {{- '[INST]' -}}
+    {%- elif message.role == 'system' -%}
+        {{- '[SYSTEM_PROMPT]' -}}
+    {%- elif message.role in ['tool', 'tool_results'] -%}
+        {%- if not message.tool_call_id -%}{{ raise_exception('Missing tool call ID') }}{%- endif -%}
+        {{- '[TOOL_RESULTS]' ~ message.tool_call_id ~ '[TOOL_CONTENT]' -}}
+    {%- elif message.role != 'assistant' -%}
+        {{- raise_exception('Unknown Mistral message role') -}}
+    {%- endif -%}
+    {%- if message.content is string -%}
+        {{- message.content -}}
+    {%- elif message.content -%}
+        {%- for part in message.content -%}
+            {%- if part.type == 'text' -%}{{ part.text }}
+            {%- elif part.type in ['image', 'image_url'] and message.role == 'user' -%}{{ '[IMG]' }}
+            {%- else -%}{{ raise_exception('Invalid Mistral content part') }}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+    {%- if message.role == 'assistant' -%}
+        {%- for call in message.tool_calls or [] -%}
+            {%- if not call.id -%}{{ raise_exception('Missing tool call ID') }}{%- endif -%}
+            {{- '[TOOL_CALLS]' ~ call.function.name ~ '[CALL_ID]' ~ call.id ~ '[ARGS]' -}}
+            {%- set args = call.function.arguments -%}
+            {{- args if args is string else args|tojson -}}
+        {%- endfor -%}
+        {{- '</s>' -}}
+    {%- elif message.role == 'user' -%}{{ '[/INST]' }}
+    {%- elif message.role == 'system' -%}{{ '[/SYSTEM_PROMPT]' }}
+    {%- else -%}{{ '[/TOOL_RESULTS]' }}
+    {%- endif -%}
+{%- endfor -%}

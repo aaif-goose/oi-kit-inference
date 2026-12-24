@@ -50,7 +50,11 @@ const fn formats(
     ]
 }
 
-pub(crate) static DELIMITED_FORMATS: [(&str, [ReasoningFormat; 3]); 2] = [
+pub(crate) static DELIMITED_FORMATS: [(&str, [ReasoningFormat; 3]); 3] = [
+    (
+        "reasoning.tekken.v1",
+        formats("[THINK]", "[/THINK]", "[THINK]\n", "\n[/THINK]"),
+    ),
     (
         "reasoning.think.v1",
         formats("<think>", "</think>", "<think>\n", "\n</think>"),

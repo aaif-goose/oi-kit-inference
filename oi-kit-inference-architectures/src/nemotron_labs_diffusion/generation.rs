@@ -21,11 +21,21 @@ impl FamilyConfig {
         }
     }
 
+    /// Causal models never allocate a refinement canvas.
+    pub(crate) fn refinement_geometry(&self) -> Option<BlockRefinementGeometry> {
+        (!self.is_causal()).then(|| self.generation_geometry())
+    }
+
     /// Published ordinary masked unmasking with one transfer step per position.
     pub fn diffusion_policy(
         &self,
         temperature: f32,
     ) -> Result<RefinementPolicy, DecodingModeError> {
+        if self.is_causal() {
+            return Err(DecodingModeError::Unsupported(
+                "Mistral 3 requires causal decoding",
+            ));
+        }
         let config = MaskedRefinementOptions {
             max_denoising_steps: self.block_size.get(),
             temperature,

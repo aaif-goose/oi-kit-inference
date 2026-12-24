@@ -2,7 +2,10 @@
 use super::FamilyConfig;
 use crate::decoder::Config;
 use oi_kit_inference_media::{
-    image::{resize_and_normalize_rgb8_cubic, RgbImageView},
+    image::{
+        normalize_rgb8, resize_and_normalize_rgb8_cubic, resize_rgb8_antialiased_bicubic,
+        Rgb8Rescale, RgbImageView,
+    },
     MediaError,
 };
 
@@ -32,6 +35,14 @@ pub const IMAGE_TOKENS: [(&str, u32); 4] = [
 
 /// Complete published marker sequence for one aligned unmerged patch grid.
 pub fn image_token_ids(grid: (u32, u32), merge: u32) -> Result<Vec<u32>, ImagePreparationError> {
+    marker_ids(grid, merge, false)
+}
+
+pub(crate) fn marker_ids(
+    grid: (u32, u32),
+    merge: u32,
+    causal: bool,
+) -> Result<Vec<u32>, ImagePreparationError> {
     let (height, width) = grid;
     if merge == 0 || height == 0 || width == 0 || height % merge != 0 || width % merge != 0 {
         return Err(ImagePreparationError::invalid("invalid image marker grid"));
@@ -43,10 +54,13 @@ pub fn image_token_ids(grid: (u32, u32), merge: u32) -> Result<Vec<u32>, ImagePr
         .and_then(|v| v.checked_add(1))
         .ok_or_else(|| ImagePreparationError::invalid("image marker buffer overflow"))?;
     let mut tokens = Vec::with_capacity(count);
-    tokens.push(18);
+    if !causal {
+        tokens.push(18);
+    }
+    let (pad, end, line) = if causal { (10, 13, 12) } else { (19, 21, 20) };
     for row in 0..rows {
-        tokens.extend(std::iter::repeat_n(19, columns as usize));
-        tokens.push(if row + 1 == rows { 21 } else { 20 });
+        tokens.extend(std::iter::repeat_n(pad, columns as usize));
+        tokens.push(if row + 1 == rows { end } else { line });
     }
     Ok(tokens)
 }
@@ -58,6 +72,7 @@ pub struct ImageProcessor {
     merge: u32,
     longest_edge: u32,
     tower_extent: u32,
+    pub(crate) causal: bool,
 }
 
 /// Prepared row-major patches and matching complete image marker sequence.
@@ -98,7 +113,49 @@ impl ImageProcessor {
         )?;
         self.prepare(rgb.as_view())
     }
-    /// Selects an explicit processor extent; the published release uses 1400.
+    /// Checks the optional Pixtral processor against the selected tower and marker policy.
+    pub(crate) fn from_sidecar(
+        config: &FamilyConfig,
+        sidecar: Option<&[u8]>,
+    ) -> Result<Self, ImagePreparationError> {
+        let vision = config
+            .vision
+            .as_ref()
+            .ok_or_else(|| ImagePreparationError::invalid("missing Pixtral geometry"))?;
+        let limit = vision.image_size as u32;
+        if !config.is_causal() {
+            return Self::new(config, 1400.min(limit));
+        }
+        let Some(bytes) = sidecar else {
+            return Self::new(config, limit);
+        };
+        let metadata: serde_json::Value = serde_json::from_slice(bytes)
+            .map_err(|e| ImagePreparationError::invalid(e.to_string()))?;
+        let image = &metadata["image_processor"];
+        let invalid = || ImagePreparationError::invalid("incompatible Pixtral processor metadata");
+        let edge = image["size"]["longest_edge"]
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())
+            .ok_or_else(invalid)?;
+        if metadata["image_token"] != "[IMG]"
+            || metadata["image_break_token"] != "[IMG_BREAK]"
+            || metadata["image_end_token"] != "[IMG_END]"
+            || metadata["spatial_merge_size"] != config.spatial_merge_size
+            || metadata["patch_size"] != vision.patch_size
+            || image["patch_size"] != vision.patch_size
+            || image["resample"] != 3
+            || image["image_mean"] != serde_json::json!([0.48145466, 0.4578275, 0.40821073])
+            || image["image_std"] != serde_json::json!([0.26862954, 0.26130258, 0.27577711])
+            || image["rescale_factor"].as_f64().map(|x| x as f32) != Some(1.0 / 255.0)
+            || ["do_resize", "do_convert_rgb", "do_normalize", "do_rescale"]
+                .iter()
+                .any(|key| image[*key] != true)
+        {
+            return Err(invalid());
+        }
+        Self::new(config, edge)
+    }
+    /// Selects an explicit processor extent bounded by the rotary table.
     pub fn new(config: &FamilyConfig, longest_edge: u32) -> Result<Self, ImagePreparationError> {
         config
             .validate_config()
@@ -116,6 +173,7 @@ impl ImageProcessor {
             patch: vision.patch_size as u32,
             merge: config.spatial_merge_size,
             longest_edge,
+            causal: config.is_causal(),
             tower_extent: vision.image_size as u32,
         })
     }
@@ -129,10 +187,15 @@ impl ImageProcessor {
         }
         let ratio = f64::from(width.max(height)) / f64::from(self.longest_edge);
         let (width, height) = if ratio > 1.0 {
-            (
-                (f64::from(width) / ratio).round_ties_even() as u32,
-                (f64::from(height) / ratio).round_ties_even() as u32,
-            )
+            let scaled = |dimension: u32| {
+                let value = f64::from(dimension) / ratio;
+                if self.causal {
+                    value.floor() as u32
+                } else {
+                    value.round_ties_even() as u32
+                }
+            };
+            (scaled(width), scaled(height))
         } else {
             (width, height)
         };
@@ -162,19 +225,33 @@ impl ImageProcessor {
         Ok((height, width))
     }
 
-    /// Prepares RGB pixels with floating cubic overshoot and the released CLIP
+    /// Prepares RGB pixels with the selected resize arithmetic and CLIP
     /// statistics, then flattens each channel-major convolution patch.
     pub fn prepare(&self, image: RgbImageView<'_>) -> Result<PreparedImage, ImagePreparationError> {
         let (height, width) = self.grid(image.width(), image.height())?;
-        let normalized = resize_and_normalize_rgb8_cubic(
-            image,
-            width * self.patch,
-            height * self.patch,
-            -0.75,
-            1.0 / 255.0,
-            [0.48145466, 0.4578275, 0.40821073],
-            [0.26862954, 0.261_302_6, 0.275_777_1],
-        )?;
+        let mean = [0.48145466, 0.4578275, 0.40821073];
+        let std = [0.26862954, 0.261_302_6, 0.275_777_1];
+        let normalized = if self.causal {
+            // Pixtral resizes bytes and folds rescaling into the CLIP statistics.
+            let resized =
+                resize_rgb8_antialiased_bicubic(image, width * self.patch, height * self.patch)?;
+            normalize_rgb8(
+                resized.as_view(),
+                Rgb8Rescale::Multiply(1.0),
+                mean.map(|x| x * 255.0),
+                std.map(|x| x * 255.0),
+            )?
+        } else {
+            resize_and_normalize_rgb8_cubic(
+                image,
+                width * self.patch,
+                height * self.patch,
+                -0.75,
+                1.0 / 255.0,
+                mean,
+                std,
+            )?
+        };
         let count = (height as usize)
             .checked_mul(width as usize)
             .and_then(|x| x.checked_mul(3))
@@ -197,7 +274,7 @@ impl ImageProcessor {
                 }
             }
         }
-        let token_ids = image_token_ids((height, width), self.merge)?;
+        let token_ids = marker_ids((height, width), self.merge, self.causal)?;
         Ok(PreparedImage {
             patches,
             grid: (height, width),

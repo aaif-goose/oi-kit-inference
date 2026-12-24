@@ -1,4 +1,6 @@
-//! Shared-backbone Nemotron-Labs-Diffusion equations and artifact contracts.
+//! Shared dense decoder and Pixtral tower for Mistral 3 and Nemotron-Labs-Diffusion.
+//! The causal policy uses ordinary KV attention and its own image protocol.
+//! Only the diffusion policy admits a refinement canvas or a draft adapter.
 
 pub mod adapter;
 mod checkpoint;

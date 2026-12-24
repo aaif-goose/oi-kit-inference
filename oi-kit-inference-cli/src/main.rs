@@ -446,6 +446,10 @@ struct PlanningArgs {
     )]
     no_auto: bool,
 
+    /// Prepare converted weights in memory without persistent prepared weight files.
+    #[arg(long, conflicts_with_all = ["prepared_cache_dir", "prepared_cache_bytes"])]
+    no_prepared_cache: bool,
+
     /// Read or update a reusable automatic-plan cache at this path.
     #[arg(long, value_name = "PATH", requires = "auto")]
     auto_cache: Option<PathBuf>,
@@ -567,7 +571,7 @@ impl PlanningArgs {
         if self.speculative_draft_tokens == 0 {
             plan = plan.with_drafting(DraftingPlan::Disabled);
         }
-        if plan.prepared_checkpoint_cache().is_none() {
+        if !self.no_prepared_cache && plan.prepared_checkpoint_cache().is_none() {
             plan = plan.with_prepared_checkpoint_cache(self.common.prepared_cache.policy());
         }
         plan
@@ -665,6 +669,7 @@ const AUTOMATIC_OVERRIDE_ARGUMENTS: &[&str] = &[
     "cached_shards",
     "prepared_cache_dir",
     "prepared_cache_bytes",
+    "no_prepared_cache",
 ];
 
 #[derive(Debug, Default)]
@@ -1802,6 +1807,11 @@ fn isolated_benchmark_trial(
             .arg(&telemetry_path)
             .arg("--max-tokens")
             .arg(tokens.to_string())
+            .args(
+                plan.prepared_checkpoint_cache()
+                    .is_none()
+                    .then_some("--no-prepared-cache"),
+            )
             .args((!prepared_chat).then_some("--raw"))
             .arg(prompt)
             .stdin(Stdio::null())
@@ -2429,19 +2439,22 @@ where
         match args.auto {
             Some(mode) => match mode {
                 AutoMode::Benchmark => {
-                    if automatic_overrides
-                        .explicit
-                        .iter()
-                        .any(|id| !matches!(*id, "prepared_cache_dir" | "prepared_cache_bytes"))
-                    {
+                    if automatic_overrides.explicit.iter().any(|id| {
+                        !matches!(
+                            *id,
+                            "prepared_cache_dir" | "prepared_cache_bytes" | "no_prepared_cache"
+                        )
+                    }) {
                         bail!(
                             "performance overrides are supported by automatic quick execution and plan reporting, not --auto benchmark"
                         );
                     }
                     let mut heuristic = automatic_plan_with_overrides(factory, planning_input)?.0;
-                    heuristic.plan = heuristic
-                        .plan
-                        .with_prepared_checkpoint_cache(args.common.prepared_cache.policy());
+                    if !args.no_prepared_cache {
+                        heuristic.plan = heuristic
+                            .plan
+                            .with_prepared_checkpoint_cache(args.common.prepared_cache.policy());
+                    }
                     let benchmark = benchmark_automatic_plans(
                         factory,
                         model_path,
@@ -3432,7 +3445,11 @@ fn cli_execution_plan(
         .with_drafting(drafting)
         .with_required_device_capabilities(DeviceCapabilities::new(true, false, false))
         .with_required_session_capabilities(SessionCapabilities::default());
-    Ok(plan.with_prepared_checkpoint_cache(args.common.prepared_cache.policy()))
+    Ok(if args.no_prepared_cache {
+        plan
+    } else {
+        plan.with_prepared_checkpoint_cache(args.common.prepared_cache.policy())
+    })
 }
 
 fn format_bytes(bytes: u64) -> String {

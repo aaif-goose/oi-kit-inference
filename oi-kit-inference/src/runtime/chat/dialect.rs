@@ -281,11 +281,14 @@ pub(crate) struct NamedJsonArgumentsEncoding {
 
 /// Syntax for a protocol identifier such as `functions.get_weather:0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct NamedCallIdEncoding {
-    /// Exact prefix before the declared function name.
-    pub(crate) prefix: &'static str,
-    /// Exact delimiter before a nonnegative decimal call index.
-    pub(crate) index_separator: &'static str,
+pub(crate) enum NamedCallIdEncoding {
+    /// The complete header identifies the call, including its decimal index.
+    Indexed {
+        prefix: &'static str,
+        index_separator: &'static str,
+    },
+    /// A separate optional nine-character alphanumeric identifier follows the name.
+    OptionalIdentifier { separator: &'static str },
 }
 
 /// Restrictions imposed on function names by a tool output protocol.
@@ -389,6 +392,8 @@ impl DeclarativeDialectSpec {
     fn has_call_delimiters(&self) -> bool {
         !self.call.prefix.is_empty()
             && (!self.call.suffix.is_empty()
+                // A complete JSON argument object closes the named call.
+                || matches!(self.payload_shape, DeclarativePayloadShape::NamedJsonArguments(_))
                 || matches!(self.payload_shape, DeclarativePayloadShape::TaggedParameters(tags) if !tags.function_suffix.is_empty()))
     }
 
@@ -429,13 +434,14 @@ impl DeclarativeDialectSpec {
                     );
                 }
                 encoding.name_constraint.validate("valid_name")?;
-                if encoding.call_id.is_some_and(|call_id| {
-                    call_id.prefix.is_empty() || call_id.index_separator.is_empty()
+                if encoding.call_id.is_some_and(|call_id| match call_id {
+                    NamedCallIdEncoding::Indexed {
+                        prefix,
+                        index_separator,
+                    } => prefix.is_empty() || index_separator.is_empty(),
+                    NamedCallIdEncoding::OptionalIdentifier { separator } => separator.is_empty(),
                 }) {
-                    return Err(
-                        "declarative named call IDs require non-empty prefix and index delimiter"
-                            .into(),
-                    );
+                    return Err("declarative named call IDs require non-empty delimiters".into());
                 }
                 if self.json_function.is_some() {
                     return Err(
@@ -819,20 +825,32 @@ impl DeclarativeDialectSpec {
                         &crate::runtime::chat::tool_schema::arguments_schema(&tool.parameters, "")?,
                     )
                     .expect("JSON schema values serialize");
-                    alternatives.push(if let Some(call_id) = encoding.call_id {
-                        format!(
-                            "{} {} {} /[0-9]+/ {} named_arguments_{index}",
-                            literal(call_id.prefix)?,
+                    alternatives.push(match encoding.call_id {
+                        Some(NamedCallIdEncoding::Indexed {
+                            prefix,
+                            index_separator,
+                        }) => {
+                            format!(
+                                "{} {} {} /[0-9]+/ {} named_arguments_{index}",
+                                literal(prefix)?,
+                                literal(&tool.name)?,
+                                literal(index_separator)?,
+                                literal(encoding.name_suffix)?,
+                            )
+                        }
+                        Some(NamedCallIdEncoding::OptionalIdentifier { separator }) => format!(
+                            "{} ({} /[a-zA-Z0-9]{{9}}/)? {} named_arguments_{index}",
                             literal(&tool.name)?,
-                            literal(call_id.index_separator)?,
+                            literal(separator)?,
                             literal(encoding.name_suffix)?,
-                        )
-                    } else {
-                        format!(
-                            "{} {} named_arguments_{index}",
-                            literal(&tool.name)?,
-                            literal(encoding.name_suffix)?,
-                        )
+                        ),
+                        None => {
+                            format!(
+                                "{} {} named_arguments_{index}",
+                                literal(&tool.name)?,
+                                literal(encoding.name_suffix)?,
+                            )
+                        }
                     });
                     argument_rules.push_str(&format!("named_arguments_{index}: %json {schema}\n"));
                 }
@@ -2179,29 +2197,40 @@ impl DeclarativeParser {
                         return Ok(());
                     };
                     let raw_name = self.pending[..position].to_owned();
-                    let (id, name) = if let Some(call_id) = encoding.call_id {
-                        let header = raw_name.strip_prefix(call_id.prefix).ok_or_else(|| {
-                            format!(
-                                "declarative named call ID must begin with {:?}",
-                                call_id.prefix
-                            )
-                        })?;
-                        let (name, index) =
-                            header.rsplit_once(call_id.index_separator).ok_or_else(|| {
-                                format!(
-                                    "declarative named call ID must contain {:?}",
-                                    call_id.index_separator
-                                )
+                    let (id, name) = match encoding.call_id {
+                        Some(NamedCallIdEncoding::Indexed {
+                            prefix,
+                            index_separator,
+                        }) => {
+                            let header = raw_name.strip_prefix(prefix).ok_or_else(|| {
+                                format!("declarative named call ID must begin with {:?}", prefix)
                             })?;
-                        if index.is_empty() || !index.bytes().all(|byte| byte.is_ascii_digit()) {
-                            return Err(
-                                "declarative named call index must be a nonnegative decimal integer"
-                                    .into(),
-                            );
+                            let (name, index) =
+                                header.rsplit_once(index_separator).ok_or_else(|| {
+                                    format!(
+                                        "declarative named call ID must contain {:?}",
+                                        index_separator
+                                    )
+                                })?;
+                            if index.is_empty() || !index.bytes().all(|byte| byte.is_ascii_digit())
+                            {
+                                return Err("invalid decimal named call index".into());
+                            }
+                            (raw_name.clone(), name.to_owned())
                         }
-                        (raw_name.clone(), name.to_owned())
-                    } else {
-                        (format!("call_{}", sink.next_tool_index()), raw_name.clone())
+                        Some(NamedCallIdEncoding::OptionalIdentifier { separator }) => {
+                            if let Some((name, id)) = raw_name.split_once(separator) {
+                                if id.len() != 9 || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                                    return Err(
+                                        "invalid nine-character tool call identifier".into()
+                                    );
+                                }
+                                (id.to_owned(), name.to_owned())
+                            } else {
+                                (format!("{:09}", sink.next_tool_index()), raw_name)
+                            }
+                        }
+                        None => (format!("call_{}", sink.next_tool_index()), raw_name),
                     };
                     if name.is_empty() {
                         return Err("declarative named JSON tool name must be non-empty".into());

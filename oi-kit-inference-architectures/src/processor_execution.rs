@@ -558,7 +558,7 @@ impl<T: Clone, M: std::fmt::Display>
             | ProcessorKind::Inkling2(_)
             | ProcessorKind::Muse(_)
             | ProcessorKind::Qwen(_) => true,
-            ProcessorKind::NemotronLabsDiffusion(_) => false,
+            ProcessorKind::NemotronLabsDiffusion(ref plan) => plan.causal,
         }
     }
 

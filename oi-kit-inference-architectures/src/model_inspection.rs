@@ -686,6 +686,7 @@ fn projects_rank_resources(plan: &ArtifactArchitecturePlan) -> bool {
     matches!(
         plan.model_kind(),
         crate::ModelKind::K2Horizon
+            | crate::ModelKind::Mistral3
             | crate::ModelKind::NemotronLabsDiffusion
             | crate::ModelKind::MuseGlimmer
             | crate::ModelKind::MuseSpark

@@ -76,6 +76,23 @@ where
     }
 }
 
+// Projection order matches split decoder Q/K/V/O and gate/up/down operands.
+pub(super) fn scale_names(layer: usize) -> [[String; 2]; 7] {
+    [
+        "self_attn.q",
+        "self_attn.k",
+        "self_attn.v",
+        "self_attn.o",
+        "mlp.gate",
+        "mlp.up",
+        "mlp.down",
+    ]
+    .map(|name| {
+        ["activation_scale", "weight_scale_inv"]
+            .map(|field| format!("model.layers.{layer}.{name}_proj.{field}"))
+    })
+}
+
 /// One shared base layer and optional separately bound low-rank draft parameters.
 #[derive(Debug, Clone, oi_kit_inference_nn::Parameterized)]
 #[parameterized(tensor = "B::Tensor")]
@@ -203,12 +220,13 @@ where
         S: LayerRuntimeState<B>,
         S::LayerState: ReadOnlyAttentionCache<B::Tensor>,
     {
-        if ![
-            AttentionInvocation::CAUSAL,
-            AttentionInvocation::DIFFUSION,
-            AttentionInvocation::DRAFT,
-        ]
-        .contains(&invocation)
+        if (self.config().is_causal() && invocation != AttentionInvocation::CAUSAL)
+            || ![
+                AttentionInvocation::CAUSAL,
+                AttentionInvocation::DIFFUSION,
+                AttentionInvocation::DRAFT,
+            ]
+            .contains(&invocation)
         {
             return Err(Error::backend(
                 "invalid shared-backbone invocation semantics",
@@ -241,7 +259,31 @@ where
         index: usize,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<TextLayer<B>, Error> {
-        let base = self.base.construct_block(index, context)?;
+        let mut base = self.base.construct_block(index, context)?;
+        if self.config().static_activations() {
+            let [query, key, value, output, gate, up, down] = scale_names(index).map(|pair| {
+                let [activation, weight] = pair.map(|name| {
+                    let spec = oi_kit_inference_nn::ParameterSpec::trainable(name)
+                        .map_err(Error::backend)?;
+                    oi_kit_inference_nn::Parameter::unloaded(spec, &[1], context)
+                });
+                Ok::<_, Error>(decoder::StaticFp8Scales {
+                    activation: activation?,
+                    weight: weight?,
+                })
+            });
+            base.body.self_attention.fp8_scales = Some(Box::new(decoder::AttentionFp8Scales {
+                query: query?,
+                key: key?,
+                value: value?,
+                output: output?,
+            }));
+            base.body.mlp.fp8_scales = Some(Box::new(decoder::MlpFp8Scales {
+                gate: gate?,
+                up: up?,
+                down: down?,
+            }));
+        }
         let draft_adapter = self
             .config()
             .draft_parameters()
@@ -734,7 +776,7 @@ where
     ) -> Option<
         oi_kit_inference_runtime::generation::refinement::architecture::BlockRefinementGeometry,
     > {
-        Some(self.config().generation_geometry())
+        self.config().refinement_geometry()
     }
     fn invocation_input<'a>(
         tokens: &'a B::Tensor,

@@ -273,6 +273,19 @@ pub(crate) fn resolve_media_projector(
     projector: &Checkpoint,
 ) -> Result<GgufMediaProjectorPlan, String> {
     if let GgufModelConfig::NemotronLabsDiffusion(text) = primary_plan.model() {
+        if text.config().is_causal() {
+            let name = |c: &Checkpoint| {
+                c.metadata()
+                    .get("general.name")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+            };
+            if name(primary).is_none() || name(primary) != name(projector) {
+                return Err(
+                    "Pixtral projector and causal decoder declare different releases".into(),
+                );
+            }
+        }
         let vision = crate::nemotron_labs_diffusion::vision_gguf::VisionGgufPlan::from_checkpoint(
             projector,
             text.config(),
