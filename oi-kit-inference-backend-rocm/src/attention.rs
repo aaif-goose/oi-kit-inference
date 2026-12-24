@@ -346,13 +346,18 @@ pub(crate) fn attention_with_window(
     let v = values.cast_dtype(work, context)?;
     let key_t = k.array().transpose(2, 3).map_err(&fail)?;
     let score_shape = dims(&[batch, key_heads, group * query_len, key_len]);
-    let mut scores = Array::empty_on(context.stream(), work, &score_shape).map_err(&fail)?;
-    context
-        .gemm()
-        .array_matmul_into(stream, q.array(), &key_t, &mut scores, scale, 0.0)
-        .map_err(&fail)?;
     let flat = dims(&[batch, heads, query_len, key_len]);
-    let mut scores = scores.reshape(&flat).map_err(&fail)?;
+    // Only the reshaped view may own the product: a second handle would keep
+    // the unmasked scores alive beside the masked scores and the
+    // probabilities, one score-sized buffer more than the bound allows.
+    let mut scores = {
+        let mut product = Array::empty_on(context.stream(), work, &score_shape).map_err(&fail)?;
+        context
+            .gemm()
+            .array_matmul_into(stream, q.array(), &key_t, &mut product, scale, 0.0)
+            .map_err(&fail)?;
+        product.reshape(&flat).map_err(&fail)?
+    };
     if let Some(cap) = adjustments.softcap {
         let wide = RocmTensor::from_array(scores.clone())?.cast_dtype(DType::F32, context)?;
         let capped =
