@@ -3,7 +3,7 @@
 pub mod ordered_f32;
 pub mod ordered_metal;
 mod paired_f32;
-pub use paired_f32::sin_cos;
+pub use paired_f32::{rotary_inverse_frequency, sin_cos};
 mod residual_depthwise;
 mod window;
 pub use residual_depthwise::{ResidualDepthwiseFilter, ResidualScale, TapModulation};
