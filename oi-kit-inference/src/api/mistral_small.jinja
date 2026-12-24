@@ -1,11 +1,13 @@
 {{- '<s>' -}}
-{%- set latest = namespace(user=-1) -%}
+{%- set latest = namespace(user=-1, first=-1) -%}
 {%- for message in messages -%}
-    {%- if message.role == 'user' -%}{%- set latest.user = loop.index0 -%}{%- endif -%}
+    {%- if message.role == 'user' -%}{%- set latest.user = loop.index0 -%}
+        {%- if latest.first == -1 -%}{%- set latest.first = loop.index0 -%}{%- endif -%}
+    {%- endif -%}
 {%- endfor -%}
 {%- for message in messages -%}
     {%- if message.role == 'user' -%}
-        {%- if tools and loop.index0 == latest.user -%}
+        {%- if tools and loop.index0 == (latest.first if tekken == 13 else latest.user) -%}
             {{- '[AVAILABLE_TOOLS][' -}}
             {%- for tool in tools -%}
                 {%- if not loop.first -%}{{ ', ' }}{%- endif -%}
@@ -21,15 +23,22 @@
         {{- '[SYSTEM_PROMPT]' -}}
     {%- elif message.role in ['tool', 'tool_results'] -%}
         {%- if not message.tool_call_id -%}{{ raise_exception('Missing tool call ID') }}{%- endif -%}
-        {{- '[TOOL_RESULTS]' ~ message.tool_call_id ~ '[TOOL_CONTENT]' -}}
+        {{- '[TOOL_RESULTS]' -}}
+        {%- if tekken == 11 -%}{{ message.tool_call_id ~ '[TOOL_CONTENT]' }}{%- endif -%}
     {%- elif message.role != 'assistant' -%}
         {{- raise_exception('Unknown Mistral message role') -}}
+    {%- endif -%}
+    {%- if tekken == 13 and message.role == 'assistant' and message.reasoning_content -%}
+        {{- '[THINK]' ~ message.reasoning_content ~ '[/THINK]' -}}
     {%- endif -%}
     {%- if message.content is string -%}
         {{- message.content -}}
     {%- elif message.content -%}
         {%- for part in message.content -%}
             {%- if part.type == 'text' -%}{{ part.text }}
+            {%- elif tekken == 13 and part.type == 'thinking' and message.role == 'assistant' -%}
+                {{- '[THINK]' ~ part.thinking -}}
+                {%- if part.closed is not defined or part.closed -%}{{ '[/THINK]' }}{%- endif -%}
             {%- elif part.type in ['image', 'image_url'] and message.role == 'user' -%}{{ '[IMG]' }}
             {%- else -%}{{ raise_exception('Invalid Mistral content part') }}
             {%- endif -%}
@@ -38,7 +47,9 @@
     {%- if message.role == 'assistant' -%}
         {%- for call in message.tool_calls or [] -%}
             {%- if not call.id -%}{{ raise_exception('Missing tool call ID') }}{%- endif -%}
-            {{- '[TOOL_CALLS]' ~ call.function.name ~ '[CALL_ID]' ~ call.id ~ '[ARGS]' -}}
+            {{- '[TOOL_CALLS]' ~ call.function.name -}}
+            {%- if tekken == 11 -%}{{ '[CALL_ID]' ~ call.id }}{%- endif -%}
+            {{- '[ARGS]' -}}
             {%- set args = call.function.arguments -%}
             {{- args if args is string else args|tojson -}}
         {%- endfor -%}

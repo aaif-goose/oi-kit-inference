@@ -13,16 +13,19 @@ def _static_linear(layer, activation, weight_scale, inputs):
     """
     codes = (inputs.float() / activation).clamp(-448, 448).to(torch.float8_e4m3fn).float()
     output = None
-    for x, w in zip(codes.split(128, -1), layer.weight.split(128, -1), strict=True):
+    # Streaming keeps the encoded file mapping and widens one projection
+    # at a time. Both paths use the same FP32 operands and reduction order.
+    weight = layer.weight.float()
+    for x, w in zip(codes.split(128, -1), weight.split(128, -1), strict=True):
         product = torch.nn.functional.linear(x, w)
         output = product if output is None else output + product
     return output * activation * weight_scale
 
 
-def apply_static_fp8(model, state, *, dequantize=False):
+def apply_static_fp8(model, state, *, dequantize=False, stream=False):
     """Install the static tensor-scale operator or explicitly expand dense weights."""
     for name, layer in model.named_modules():
-        if not name.startswith("model.language_model.layers.") or not isinstance(layer, torch.nn.Linear):
+        if not name.startswith(("model.language_model.layers.", "model.layers.")) or not isinstance(layer, torch.nn.Linear):
             continue
         key = name + ".weight"
         if layer.bias is not None or state[key].dtype != torch.float8_e4m3fn:
@@ -33,7 +36,8 @@ def apply_static_fp8(model, state, *, dequantize=False):
         for scale in scales:
             if scale.ndim != 0 or not torch.isfinite(scale) or scale <= 0:
                 raise ValueError(f"{name} requires positive finite scalar calibration")
-        state[key] = state[key].float()
+        if not stream or dequantize:
+            state[key] = state[key].float()
         if dequantize:
             state[key] = state[key] * weight_scale
         else:

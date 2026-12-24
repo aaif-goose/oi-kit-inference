@@ -1172,7 +1172,7 @@ impl ArtifactArchitecturePlan {
                     .as_ref()
                     .map(|_| {
                         crate::nemotron_labs_diffusion::processing::ImageProcessor::from_sidecar(
-                            config, combined,
+                            config, combined, image,
                         )
                         .map(NormalizedProcessorPlan::NemotronLabsDiffusion)
                         .map_err(|error| invalid(error.to_string()))

@@ -206,7 +206,16 @@ pub fn uses_consolidated_layout(root: &Path) -> bool {
     !root.join("model.safetensors.index.json").exists()
         && !root.join("model.safetensors").exists()
         && root.join("params.json").is_file()
-        && root.join("consolidated.safetensors").is_file()
+        && (root.join("consolidated.safetensors").is_file()
+            || root.join("consolidated.safetensors.index.json").exists())
+}
+
+fn index_path(root: &Path) -> PathBuf {
+    root.join(if uses_consolidated_layout(root) {
+        "consolidated.safetensors.index.json"
+    } else {
+        "model.safetensors.index.json"
+    })
 }
 
 /// Configuration sidecar for the selected SafeTensors payload layout.
@@ -234,7 +243,7 @@ impl SafetensorsShards {
                     StoreError::ContradictoryIndexMapping { .. }
                     | StoreError::UnindexedShardTensor { .. } => {
                         SafetensorsShardError::MalformedIndex {
-                            path: path.join("model.safetensors.index.json"),
+                            path: index_path(path),
                             message: error.to_string(),
                         }
                     }
@@ -270,7 +279,7 @@ impl SafetensorsShards {
         selection: Option<&dyn Fn(&str) -> bool>,
     ) -> Result<Self, SafetensorsShardError> {
         let access_roots = checkpoint_access_roots(root)?;
-        let index_path = root.join("model.safetensors.index.json");
+        let index_path = index_path(root);
         if !index_path.exists() {
             let filename = if uses_consolidated_layout(root) {
                 "consolidated.safetensors"

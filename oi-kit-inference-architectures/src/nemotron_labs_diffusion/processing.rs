@@ -117,6 +117,7 @@ impl ImageProcessor {
     pub(crate) fn from_sidecar(
         config: &FamilyConfig,
         sidecar: Option<&[u8]>,
+        preprocessor: Option<&[u8]>,
     ) -> Result<Self, ImagePreparationError> {
         let vision = config
             .vision
@@ -131,7 +132,16 @@ impl ImageProcessor {
         };
         let metadata: serde_json::Value = serde_json::from_slice(bytes)
             .map_err(|e| ImagePreparationError::invalid(e.to_string()))?;
-        let image = &metadata["image_processor"];
+        // Earlier Pixtral releases keep the same image controls in a
+        // separate preprocessor_config.json.
+        let separate: Option<serde_json::Value> = preprocessor
+            .map(serde_json::from_slice)
+            .transpose()
+            .map_err(|e| ImagePreparationError::invalid(e.to_string()))?;
+        let image = metadata
+            .get("image_processor")
+            .or(separate.as_ref())
+            .ok_or_else(|| ImagePreparationError::invalid("missing Pixtral image processor"))?;
         let invalid = || ImagePreparationError::invalid("incompatible Pixtral processor metadata");
         let edge = image["size"]["longest_edge"]
             .as_u64()

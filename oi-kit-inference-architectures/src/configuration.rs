@@ -143,10 +143,13 @@ impl ModelConfigurationResolver for ModelConfigurations {
                 crate::processor_plan::PROCESSOR_CONFIG_FILENAME,
                 crate::processor_plan::VIDEO_PROCESSOR_CONFIG_FILENAME,
             ],
-            ModelKind::Mistral3
-            | ModelKind::Lfm3Vl
-            | ModelKind::MuseGlimmer
-            | ModelKind::MuseSpark => &[crate::processor_plan::COMBINED_PROCESSOR_CONFIG_FILENAME],
+            ModelKind::Mistral3 => &[
+                crate::processor_plan::COMBINED_PROCESSOR_CONFIG_FILENAME,
+                crate::processor_plan::PROCESSOR_CONFIG_FILENAME,
+            ],
+            ModelKind::Lfm3Vl | ModelKind::MuseGlimmer | ModelKind::MuseSpark => {
+                &[crate::processor_plan::COMBINED_PROCESSOR_CONFIG_FILENAME]
+            }
             _ => &[],
         }
     }
@@ -591,7 +594,7 @@ impl ModelKind {
             "lfm3_audio" => Ok(Self::Lfm3Audio),
             "lfm3_vl" => Ok(Self::Lfm3Vl),
             "nemotron_h" => Ok(Self::NemotronH),
-            "mistral3" => Ok(Self::Mistral3),
+            "mistral3" | "ministral3" => Ok(Self::Mistral3),
             "nemotron_labs_diffusion" | "nemotron_labs_diffusion_vlm" => {
                 Ok(Self::NemotronLabsDiffusion)
             }
@@ -960,9 +963,7 @@ pub struct ResolvedModelIdentity {
 /// Resolves compatible family aliases and nested wrappers without parsing
 /// family geometry.
 pub fn resolve_model_identity(json: &Value) -> Result<ResolvedModelIdentity, ArtifactError> {
-    if json.get("model_type").is_none()
-        && json["vision_encoder"]["mm_projector_id"] == "patch_merge"
-    {
+    if crate::nemotron_labs_diffusion::FamilyConfig::is_consolidated(json) {
         let kind = ModelKind::Mistral3;
         return Ok(ResolvedModelIdentity {
             kind,

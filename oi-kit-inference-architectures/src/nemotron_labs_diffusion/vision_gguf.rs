@@ -18,13 +18,19 @@ pub(crate) fn companion_geometry(
         .vision
         .as_ref()
         .ok_or_else(|| invalid("vision companion requires a Pixtral configuration".into()))?;
+    let (width, intermediate, layers, head) = if config.is_causal() && config.hidden_size() == 12288
+    {
+        (1664, 8192, 48, 104)
+    } else {
+        (1024, 4096, 24, 64)
+    };
     if (!config.is_causal() && config.hidden_size() != 4096)
         || config.spatial_merge_size != 2
-        || vision.hidden_size != 1024
-        || vision.intermediate_size != 4096
-        || vision.num_hidden_layers != 24
+        || vision.hidden_size != width
+        || vision.intermediate_size != intermediate
+        || vision.num_hidden_layers != layers
         || vision.num_attention_heads != 16
-        || vision.head_dim != 64
+        || vision.head_dim != head
         || vision.num_channels != 3
         || vision.patch_size != 14
         || vision.image_size != 1540
@@ -90,15 +96,29 @@ impl VisionGgufPlan {
         let members = fingerprints
             .fingerprint()
             .map_err(|e| invalid(e.to_string()))?;
-        if config.is_causal() {
-            return Self::admit(checkpoint, config, std::sync::Arc::new(fingerprints));
-        }
         let member = &members[0];
         let digest = member
             .digest()
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
+        if config.is_causal() {
+            let metadata = checkpoint.metadata();
+            if (metadata
+                .get("general.name")
+                .and_then(MetadataValue::as_str)
+                .is_none()
+                || metadata.get("general.type").and_then(MetadataValue::as_str)
+                    == Some("clip-vision"))
+                && (members.len() != 1
+                    || digest != "26594528d61f4a10e39e3d72ab44a784a2213a7c710ee93d5cb55e60cf6b5c78")
+            {
+                return Err(invalid(
+                    "unknown anonymous or legacy Pixtral companion".into(),
+                ));
+            }
+            return Self::admit(checkpoint, config, std::sync::Arc::new(fingerprints));
+        }
         if members.len() != 1
             || member.length() != 857_077_888
             || digest != "0705006bdaac2a3e330a9e0b80767653fce5a07fedd99995c869082b0278ff75"
@@ -129,9 +149,19 @@ impl VisionGgufPlan {
         let invalid = |message: String| ConfigError::Invalid(message);
         let vision = companion_geometry(config)?;
         let metadata = checkpoint.metadata();
+        // The early Small 3.1 export labels its Pixtral companion clip-vision
+        // and sets the generic GELU flag. The tower uses the pinned SiLU MLP.
+        let legacy = config.is_causal()
+            && config.hidden_size() == 5120
+            && config.dense().rope_theta == 1e9
+            && config.intermediate_size() == 32768
+            && metadata.get("general.type").and_then(MetadataValue::as_str) == Some("clip-vision");
         for (key, expected) in [
             ("general.architecture", "clip"),
-            ("general.type", "mmproj"),
+            (
+                "general.type",
+                if legacy { "clip-vision" } else { "mmproj" },
+            ),
             ("clip.projector_type", "pixtral"),
         ] {
             if metadata.get(key).and_then(MetadataValue::as_str) != Some(expected) {
@@ -140,7 +170,14 @@ impl VisionGgufPlan {
                 )));
             }
         }
-        for key in ["clip.has_vision_encoder", "clip.use_silu"] {
+        for key in [
+            "clip.has_vision_encoder",
+            if legacy {
+                "clip.use_gelu"
+            } else {
+                "clip.use_silu"
+            },
+        ] {
             if metadata.get(key).and_then(MetadataValue::as_bool) != Some(true) {
                 return Err(invalid(format!(
                     "vision GGUF {key} differs from Pixtral equations"
@@ -175,6 +212,19 @@ impl VisionGgufPlan {
                 i64::from(config.spatial_merge_size),
             ),
         ] {
+            // Devstral Small 2 exports the FFN width in this field. The
+            // projection tensors and marker must still match the decoder.
+            if key == "clip.vision.projection_dim"
+                && config.is_causal()
+                && config.hidden_size() == 5120
+                && config.intermediate_size() == 32768
+                && config.dense().rope_theta == 1e8
+                && metadata.get("general.name").and_then(MetadataValue::as_str)
+                    == Some("Devstral-Small-2-24B-Instruct-2512")
+                && metadata.get(key).and_then(MetadataValue::as_i64) == Some(32768)
+            {
+                continue;
+            }
             if metadata.get(key).and_then(MetadataValue::as_i64) != Some(expected) {
                 return Err(invalid(format!(
                     "vision GGUF {key} differs from admitted geometry"

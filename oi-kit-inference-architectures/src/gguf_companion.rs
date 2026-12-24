@@ -280,7 +280,13 @@ pub(crate) fn resolve_media_projector(
                     .and_then(|v| v.as_str())
                     .map(str::to_owned)
             };
-            if name(primary).is_none() || name(primary) != name(projector) {
+            // The original ggml-org Small 3.1 companion is anonymous.
+            // VisionGgufPlan verifies its complete file digest before admission.
+            let release = name(primary);
+            let companion = name(projector);
+            let anonymous_small = release.as_deref() == Some("Mistral-Small-3.1-24B-Instruct-2503")
+                && companion.is_none();
+            if release.is_none() || (release != companion && !anonymous_small) {
                 return Err(
                     "Pixtral projector and causal decoder declare different releases".into(),
                 );

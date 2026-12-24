@@ -655,6 +655,26 @@
       "tags": ["static-e4m3"]
     },
     {
+      "path": "validation/mistral3_reference.py",
+      "tags": ["mistral3-checkpoint"]
+    },
+    {
+      "path": "validation/mistral3_context.py",
+      "tags": ["mistral3-checkpoint"]
+    },
+    {
+      "path": "validation/mistral3_gguf.json",
+      "tags": ["mistral3-checkpoint"]
+    },
+    {
+      "path": "validation/mistral3_safetensors.json",
+      "tags": ["mistral3-checkpoint"]
+    },
+    {
+      "path": "validation/generated_checkpoints/mistral3_weights.py",
+      "tags": ["static-e4m3"]
+    },
+    {
       "path": "validation/mistral3_fp8.py",
       "tags": ["static-e4m3"]
     },

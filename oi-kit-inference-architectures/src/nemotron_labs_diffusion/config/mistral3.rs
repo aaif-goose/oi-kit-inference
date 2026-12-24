@@ -6,14 +6,42 @@ use serde_json::{json, Value};
 use std::num::NonZeroU32;
 
 impl FamilyConfig {
+    /// Native causal layouts have no Transformers model type. The standalone
+    /// text signature must not claim arbitrary params.json or MLA/MoE checkpoints.
+    pub(crate) fn is_consolidated(params: &Value) -> bool {
+        params.get("model_type").is_none()
+            && (params["vision_encoder"]["mm_projector_id"] == "patch_merge"
+                || (params["vision_encoder"].is_null()
+                    && params["dim"] == 12288
+                    && params["n_layers"] == 88
+                    && params["hidden_dim"] == 28672
+                    && params["n_heads"] == 96
+                    && params["n_kv_heads"] == 8
+                    && params["head_dim"] == 128
+                    && params["yarn"]["factor"] == 64
+                    && params["moe"].is_null()
+                    && params["kv_lora_rank"].is_null()))
+    }
+
     pub(super) fn from_consolidated(params: &Value) -> Result<Self, ConfigError> {
         let invalid = || ConfigError::Invalid("incompatible consolidated Mistral 3 policy".into());
         let v = &params["vision_encoder"];
-        if v["image_break_token_id"] != 12
-            || v["image_end_token_id"] != 13
-            || v["add_pre_mm_projector_layer_norm"] != true
-            || v["image_size"] != v["max_image_size"]
-            || !params["sliding_window"].is_null()
+        // Medium's native encoder leaves the delimiters to its Tekken
+        // processor. The tokenizer still reserves IMG_BREAK and IMG_END.
+        let markers = (
+            v["image_break_token_id"].as_i64(),
+            v["image_end_token_id"].as_i64(),
+        );
+        let processor_markers = markers == (Some(-1), Some(-1))
+            && v["hidden_size"] == 1664
+            && v["num_hidden_layers"] == 48;
+        if !params["sliding_window"].is_null()
+            || !params["moe"].is_null()
+            || !params["kv_lora_rank"].is_null()
+            || (!v.is_null()
+                && ((!processor_markers && markers != (Some(12), Some(13)))
+                    || v["add_pre_mm_projector_layer_norm"] != true
+                    || v["image_size"] != v["max_image_size"]))
         {
             return Err(invalid());
         }
@@ -26,31 +54,48 @@ impl FamilyConfig {
         let gain = &params["llama_4_scaling"];
         let yarn = &params["yarn"];
         if !yarn.is_null() || !gain.is_null() {
-            if yarn["apply_scale"] != false
-                || yarn["original_max_position_embeddings"]
+            let apply_scale = yarn["apply_scale"].as_bool().ok_or_else(invalid)?;
+            let beta = if gain.is_null() && apply_scale {
+                json!(0.0)
+            } else {
+                if yarn["original_max_position_embeddings"]
                     != gain["original_max_position_embeddings"]
-            {
-                return Err(invalid());
-            }
+                {
+                    return Err(invalid());
+                }
+                gain["beta"].clone()
+            };
             text["model_type"] = json!("ministral3");
             text["rope_parameters"] = json!({"rope_type":"yarn","factor":yarn["factor"],
                 "original_max_position_embeddings":yarn["original_max_position_embeddings"],
-                "beta_fast":yarn["beta"],"beta_slow":yarn["alpha"],"mscale":1.0,"mscale_all_dim":1.0,
-                "llama_4_scaling_beta":gain["beta"]});
+                "beta_fast":yarn["beta"],"beta_slow":yarn["alpha"],"mscale":1.0,"mscale_all_dim":if apply_scale {0.0} else {1.0},
+                "llama_4_scaling_beta":beta});
         }
-        let mut vision = v.clone();
-        vision["model_type"] = json!("pixtral");
-        vision["head_dim"] = json!(64);
-        vision["hidden_act"] = json!("silu");
-        let mut root = json!({"model_type":"mistral3","text_config":text,"vision_config":vision,
-            "image_token_index":v["image_token_id"],"spatial_merge_size":v["spatial_merge_size"],
-            "multimodal_projector_bias":v["adapter_bias"],"projector_hidden_act":"gelu","vision_feature_layer":-1});
+        let mut root = if v.is_null() {
+            text
+        } else {
+            let mut vision = v.clone();
+            vision["model_type"] = json!("pixtral");
+            vision["head_dim"] = json!(v["hidden_size"]
+                .as_u64()
+                .and_then(|width| width.checked_div(v["num_attention_heads"].as_u64()?))
+                .ok_or_else(invalid)?);
+            vision["hidden_act"] = json!("silu");
+            json!({"model_type":"mistral3","text_config":text,"vision_config":vision,
+                "image_token_index":v["image_token_id"],"spatial_merge_size":v["spatial_merge_size"],
+                "multimodal_projector_bias":v["adapter_bias"],"projector_hidden_act":"gelu","vision_feature_layer":-1})
+        };
         if let Some(q) = params.get("quantization").filter(|q| !q.is_null()) {
             if q["qformat_weight"] != "fp8_e4m3" || q["qscheme_act"] != "TENSOR" {
                 return Err(invalid());
             }
             // The FP8 source recipe places adjacent Q/K rows in split-half order.
-            root["text_config"]["rope_traditional"] = json!(false);
+            let decoder = if v.is_null() {
+                &mut root
+            } else {
+                &mut root["text_config"]
+            };
+            decoder["rope_traditional"] = json!(false);
             root["quantization_config"] =
                 json!({"quant_method":"fp8","activation_scheme":"static"});
         }
@@ -62,17 +107,31 @@ impl FamilyConfig {
     pub(super) fn from_mistral3(root: &Value) -> Result<Self, ConfigError> {
         let invalid =
             |s: &str| ConfigError::Invalid(format!("invalid Mistral 3 configuration: {s}"));
-        let mut text = root["text_config"].clone();
+        let standalone = root["model_type"] == "ministral3";
+        if standalone && (!root["vision_config"].is_null() || !root["text_config"].is_null()) {
+            return Err(invalid("unexpected nested model in standalone decoder"));
+        }
+        let mut text = if standalone {
+            root.clone()
+        } else {
+            root["text_config"].clone()
+        };
+        // Projection arithmetic is selected separately from dense decoder parsing.
+        if let Some(fields) = text.as_object_mut().filter(|_| standalone) {
+            fields.remove("quantization_config");
+            fields.remove("quantization");
+        }
         let kind = match text["model_type"].as_str() {
             Some("mistral") => CausalDecoder::Mistral,
             Some("ministral3") => CausalDecoder::Ministral,
             _ => return Err(invalid("unknown causal decoder")),
         };
-        if root["image_token_index"] != 10
-            || root["spatial_merge_size"] != 2
-            || root["vision_feature_layer"] != -1
-            || root["multimodal_projector_bias"] != false
-            || root["projector_hidden_act"] != "gelu"
+        if (!standalone
+            && (root["image_token_index"] != 10
+                || root["spatial_merge_size"] != 2
+                || root["vision_feature_layer"] != -1
+                || root["multimodal_projector_bias"] != false
+                || root["projector_hidden_act"] != "gelu"))
             || text["hidden_act"] != "silu"
             || !text["sliding_window"].is_null()
             || ["attention_bias", "mlp_bias"]
@@ -86,8 +145,10 @@ impl FamilyConfig {
             return Err(invalid("incompatible image, projection or decoder policy"));
         }
         let mut vision = root["vision_config"].clone();
-        let language_only =
-            vision.is_null() && kind == CausalDecoder::Mistral && root["quantization"].is_object();
+        let language_only = standalone
+            || (vision.is_null()
+                && kind == CausalDecoder::Mistral
+                && root["quantization"].is_object());
         let vision = if language_only {
             None
         } else {
@@ -186,13 +247,21 @@ impl FamilyConfig {
         let text = crate::llama::model_args_from_config_value(&text)?;
         let mlx_affine = match text.weight_quantization() {
             Some(oi_kit_inference_checkpoint::WeightQuantization::Affine(format)) => Some(format),
-            None if !language_only => None,
+            None if !language_only || standalone => None,
             _ => return Err(invalid("unrecognized packed layout")),
         };
         Self::new(FamilyPolicy {
             causal: Some(kind),
             consolidated: false,
             identity: "mistral3".into(),
+            dense_mlx_outputs: mlx_affine.is_some()
+                && vision.is_some()
+                && kind == CausalDecoder::Ministral
+                && !text.tie_word_embeddings
+                && matches!(
+                    (text.hidden_size, text.intermediate_size),
+                    (5120, 32768) | (12288, 28672)
+                ),
             vision,
             mlx_affine,
             spatial_merge_size: 2,

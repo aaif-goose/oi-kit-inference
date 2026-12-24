@@ -108,7 +108,8 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
             ][..],
             None,
         ),
-        "ministral3-bf16" | "ministral3-fp8" | "ministral3-fp8-dequantized" | "mistral-small32-bf16" => {
+        "ministral3-bf16" | "ministral3-fp8" | "ministral3-fp8-dequantized" | "mistral-small32-bf16"
+        | "devstral-small2-fp8" | "devstral2-fp8" | "mistral-medium35-fp8" => {
             let ministral = recipe.starts_with("ministral3-");
             let mut text = json!({
                 "model_type":"mistral","hidden_size":64,"intermediate_size":128,"num_hidden_layers":2,
@@ -116,28 +117,38 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
                 "hidden_act":"silu","vocab_size":64,"tie_word_embeddings":ministral,
                 "max_position_embeddings":128,"rope_theta":1000000000.0,"sliding_window":null
             });
-            if ministral {
+            let yarn = match recipe {
+                "devstral-small2-fp8" => Some((48, 1e8, 32.0, 0.1, 1.0)),
+                "devstral2-fp8" | "mistral-medium35-fp8" => Some((64, 1e6, 4.0, 0.0, 0.0)),
+                _ if ministral => Some((16, 1e6, 32.0, 0.1, 1.0)),
+                _ => None,
+            };
+            if let Some((factor, theta, fast, gain, all_dim)) = yarn {
                 text["model_type"] = json!("ministral3");
-                text["rope_theta"] = json!(1000000.0);
-                text["rope_parameters"] = json!({"rope_type":"yarn","rope_theta":1000000.0,
-                    "factor":16.0,"original_max_position_embeddings":8,"llama_4_scaling_beta":0.1,
-                    "beta_fast":32.0,"beta_slow":1.0,"mscale":1.0,"mscale_all_dim":1.0});
+                text["max_position_embeddings"] = json!(8 * factor);
+                text["rope_theta"] = json!(theta);
+                text["rope_parameters"] = json!({"rope_type":"yarn","rope_theta":theta,
+                    "factor":f64::from(factor),"original_max_position_embeddings":8,
+                    "llama_4_scaling_beta":gain,"beta_fast":fast,"beta_slow":1.0,
+                    "mscale":1.0,"mscale_all_dim":all_dim});
             }
+            let (heads, head_dim) = if recipe == "mistral-medium35-fp8" { (2, 104) } else { (4, 8) };
             (
                 "mistral3",
                 ModelKind::Mistral3,
                 2,
                 json!({
-                    "text_config":text,"vision_config":{"model_type":"pixtral","hidden_size":32,
-                        "intermediate_size":64,"num_hidden_layers":2,"num_attention_heads":4,"head_dim":8,
+                    "text_config":text,"vision_config":{"model_type":"pixtral","hidden_size":heads * head_dim,
+                        "intermediate_size":64,"num_hidden_layers":2,"num_attention_heads":heads,"head_dim":head_dim,
                         "hidden_act":"silu","num_channels":3,"image_size":32,"patch_size":2,"rope_theta":10000.0},
                     "tie_word_embeddings":ministral,"image_token_index":10,"spatial_merge_size":2,
                     "projector_hidden_act":"gelu","vision_feature_layer":-1,"multimodal_projector_bias":false
                 }),
-                &[
-                    "model.vision_tower.patch_conv.weight",
-                    "model.layers.0.self_attn.q_proj.weight",
-                ][..],
+                if recipe == "devstral2-fp8" {
+                    &["model.layers.0.self_attn.q_proj.weight"][..]
+                } else {
+                    &["model.vision_tower.patch_conv.weight", "model.layers.0.self_attn.q_proj.weight"][..]
+                },
                 None,
             )
         }
@@ -559,13 +570,18 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
     config_fields.extend(options.as_object().context("fixture options")?.clone());
 
     let fp8_dequantize = match recipe {
-        "ministral3-fp8" => Some(false),
+        "ministral3-fp8" | "devstral-small2-fp8" | "devstral2-fp8" | "mistral-medium35-fp8" => {
+            Some(false)
+        }
         "ministral3-fp8-dequantized" => Some(true),
         _ => None,
     };
     if let Some(dequantize) = fp8_dequantize {
         // Exercise two accumulation blocks and a partial final block.
         config["text_config"]["intermediate_size"] = json!(320);
+        if recipe == "devstral2-fp8" {
+            config = config["text_config"].take();
+        }
         config["quantization_config"] =
             json!({"quant_method":"fp8","activation_scheme":"static","weight_block_size":null,"dequantize":dequantize});
     }
@@ -927,8 +943,14 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
             .iter()
             .enumerate()
             .map(|(index, entry)| {
-                let name =
-                    entry.aliases[mistral_name(entry).context("missing publisher alias")?].clone();
+                let name = match recipe {
+                    "devstral2-fp8" => entry.key.clone(),
+                    "mistral-medium35-fp8" if entry.key.starts_with("model.layers.")
+                        || entry.key.starts_with("model.embed_tokens.") || entry.key.starts_with("model.norm.") =>
+                        entry.key.replacen("model.", "model.language_model.", 1),
+                    "mistral-medium35-fp8" => entry.key.clone(),
+                    _ => entry.aliases[mistral_name(entry).context("missing publisher alias")?].clone(),
+                };
                 let shape = entry.shape.clone();
                 let (dtype, bytes) = if entry.dtype.accepts(&StoredDtype::F8E4M3) {
                     let count = shape.iter().product::<usize>();

@@ -231,7 +231,8 @@ fn source_recipes_for(
                 recipes.insert(canonical, recipe);
                 continue;
             }
-            if canonical.starts_with("model.multi_modal_projector.")
+            if !config.dense_mlx_outputs
+                && canonical.starts_with("model.multi_modal_projector.")
                 && !canonical.ends_with(".norm.weight")
             {
                 if let Some(prefix) = key.strip_suffix(".weight") {
@@ -272,14 +273,22 @@ fn source_recipes_for(
         {
             use oi_kit_inference_checkpoint::recipe::{DerivedWeightRecipe as Recipe, RecipeDtype};
             use oi_kit_inference_nn::DeclareLogicalParameters;
-            let vision = super::vision_gguf::companion_geometry(config)
-                .map_err(|error| error.to_string())?;
+            // Native sources carry their own validated Pixtral geometry.
+            // External companions additionally require a pinned GGUF profile.
+            let vision = if config.consolidated {
+                config
+                    .vision
+                    .as_ref()
+                    .ok_or("missing native Pixtral geometry")?
+            } else {
+                super::vision_gguf::companion_geometry(config).map_err(|error| error.to_string())?
+            };
             let (index, field) = super::vision_gguf::vision_pair(&canonical)
-                .ok_or("unresolved Pixtral GGUF projection reference")?;
+                .ok_or("unresolved Pixtral projection reference")?;
             let index = index.parse::<usize>().map_err(|error| error.to_string())?;
             if index >= vision.num_hidden_layers as usize {
                 return Err(format!(
-                    "Pixtral GGUF projection {canonical} is outside the declared tower"
+                    "Pixtral projection {canonical} is outside the declared tower"
                 ));
             }
             let layer = vision
@@ -289,7 +298,7 @@ fn source_recipes_for(
             let projection = match field {
                 "q_proj" => &layer.attention.query,
                 "k_proj" => &layer.attention.key,
-                _ => return Err("unresolved Pixtral GGUF projection".into()),
+                _ => return Err("unresolved Pixtral projection".into()),
             };
             let parameter = projection
                 .logical_parameters()
@@ -304,7 +313,7 @@ fn source_recipes_for(
             ) || metadata.logical_shape != parameter.shape
             {
                 return Err(
-                    "Pixtral GGUF Q/K differs from admitted half-head conversion geometry".into(),
+                    "Pixtral Q/K differs from admitted half-head conversion geometry".into(),
                 );
             }
             let recipe = split_rotary_pairs(
@@ -446,7 +455,10 @@ pub fn safetensors_plan(config: &FamilyConfig) -> Result<SafetensorsCheckpointPl
             let name = parameter.parameter.id.as_str();
             let mut shape = parameter.shape;
             if let Some(format) = config.mlx_affine {
-                if name.starts_with("model.multi_modal_projector.") && shape.len() == 2 {
+                if !config.dense_mlx_outputs
+                    && name.starts_with("model.multi_modal_projector.")
+                    && shape.len() == 2
+                {
                     let mut inputs = oi_kit_inference_checkpoint::schema::matrix_for_packed_words(
                         name,
                         std::iter::empty::<String>(),
