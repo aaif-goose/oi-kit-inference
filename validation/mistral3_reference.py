@@ -48,15 +48,51 @@ def inputs(directory, images):
     return ids, forced, kwargs
 
 
-def encoded_model(checkpoint, *, language_only=False):
+def reference_config(checkpoint):
+    metadata = json.loads((checkpoint / "config.json").read_text())
+    standalone = metadata["model_type"] == "ministral3"
+    cls = transformers.Ministral3Config if standalone else transformers.Mistral3Config
+    config = cls.from_pretrained(checkpoint)
+    # Older Small exports omit the flag but supply distinct readout weights.
+    if not standalone:
+        config.text_config.tie_word_embeddings = metadata["text_config"].get(
+            "tie_word_embeddings", metadata.get("tie_word_embeddings", False)
+        )
+    config._attn_implementation = "eager"
+    return config, standalone
+
+
+def streamed_weight(model, key, decode):
+    """Keep the original Transformers linear, binding one CPU FP32 weight per call."""
+    layer = model.get_submodule(key.removesuffix(".weight"))
+    if not isinstance(layer, torch.nn.Linear) or layer.bias is not None:
+        raise ValueError(f"expected a bias-free projection at {key}")
+    placeholder = torch.empty_like(layer.weight, device="meta", dtype=torch.float32)
+
+    def load(module, _):
+        weight = decode()
+        if weight.dtype != torch.float32 or weight.device.type != "cpu":
+            raise ValueError(f"expected CPU FP32 at {key}")
+        module.load_state_dict({"weight": weight}, strict=True, assign=True)
+
+    def release(module, args, output):
+        module.to_empty(device="meta")
+
+    layer.register_forward_pre_hook(load)
+    layer.register_forward_hook(release)
+    return placeholder
+
+
+def encoded_model(checkpoint, *, language_only=False, stream=False):
     from safetensors.torch import load_file
     from transformers.initialization import no_init_weights
     from transformers import MistralForCausalLM
 
-    config = transformers.Mistral3Config.from_pretrained(checkpoint)
-    config._attn_implementation = "eager"
+    config, standalone = reference_config(checkpoint)
     with no_init_weights():
-        if language_only:
+        if standalone:
+            model = transformers.Ministral3ForCausalLM(config)
+        elif language_only:
             config.text_config._attn_implementation = "eager"
             model = MistralForCausalLM(config.text_config)
         else:
@@ -79,6 +115,21 @@ def encoded_model(checkpoint, *, language_only=False):
         sys.path.insert(0, str(Path(__file__).parent / "generated_checkpoints"))
         from publisher import unpack_mlx
 
+        if stream:
+            for name in list(state):
+                if not name.endswith(".scales") or ".layers." not in name:
+                    continue
+                base = name.removesuffix(".scales")
+                packed = {base + suffix: state.pop(base + suffix)
+                          for suffix in (".weight", ".scales", ".biases")}
+                key = base + ".weight"
+
+                def decode(packed=packed, key=key):
+                    weights = packed.copy()
+                    unpack_mlx(weights, config.quantization, "mistral3")
+                    return weights[key]
+
+                state[key] = streamed_weight(model, key, decode)
         unpack_mlx(state, config.quantization, "mistral3")
         if not language_only:
             patch = "model.vision_tower.patch_conv.weight"
@@ -86,26 +137,27 @@ def encoded_model(checkpoint, *, language_only=False):
     elif config.quantization_config.get("quant_method") == "fp8":
         from generated_checkpoints.mistral3_weights import apply_static_fp8
 
-        apply_static_fp8(model, state, dequantize=config.quantization_config.get("dequantize", False))
+        apply_static_fp8(model, state, dequantize=config.quantization_config.get("dequantize", False), stream=stream)
     else:
         raise ValueError("unrecognized encoded Mistral checkpoint")
-    state = {key: value.float() for key, value in state.items()}
-    if config.text_config.tie_word_embeddings:
+    state = {key: value if stream and value.dtype == torch.float8_e4m3fn else value.float()
+             for key, value in state.items()}
+    if not standalone and config.text_config.tie_word_embeddings and "lm_head.weight" not in state:
         state["lm_head.weight"] = state["model.language_model.embed_tokens.weight"]
     model.load_state_dict(state, strict=True, assign=True)
     return model
 
 
-def converted_model(checkpoint, directory):
+def converted_model(checkpoint, directory, *, stream=False):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "oi-kit-inference-evaluation/scripts"))
     from gguf_fp32_reference import decode_fp32, open_pinned_gguf
     from nemotron_vlm_gguf_ancestry import source_name
 
-    config = transformers.Mistral3Config.from_pretrained(checkpoint)
-    config._attn_implementation = "eager"
+    config, standalone = reference_config(checkpoint)
     from transformers.initialization import no_init_weights
     with no_init_weights():
-        model = transformers.Mistral3ForConditionalGeneration(config)
+        cls = transformers.Ministral3ForCausalLM if standalone else transformers.Mistral3ForConditionalGeneration
+        model = cls(config)
     pins = json.loads(Path(__file__).with_name("mistral3_gguf.json").read_text())
     weights = {}
     release = next(pin for pin in pins.values() if all((directory / f).is_file() for f in pin["files"]))
@@ -115,16 +167,23 @@ def converted_model(checkpoint, directory):
             if tensor.name == "v.token_embd.img_break":
                 continue  # redundant marker vector, looked up in token_embd
             source = source_name(tensor.name, vision)
-            root = "model." if vision else "model.language_model."
+            root = "model." if vision or standalone else "model.language_model."
             key = source.replace("encoder.", root).replace("diffusion_head.", "lm_head.")
-            value = torch.from_numpy(decode_fp32(tensor))
-            if key.endswith(("q_proj.weight", "k_proj.weight")):
-                width = config.vision_config.head_dim if vision else config.text_config.head_dim
-                value = value.reshape(-1, width//2, 2, value.shape[-1]).transpose(1, 2).reshape_as(value)
             if key in weights:
                 raise ValueError(f"duplicate parameter {key}")
-            weights[key] = value
-    if config.text_config.tie_word_embeddings:
+
+            def decode(tensor=tensor, key=key, vision=vision):
+                value = torch.from_numpy(decode_fp32(tensor))
+                if key.endswith(("q_proj.weight", "k_proj.weight")):
+                    width = (config if standalone else config.vision_config if vision else config.text_config).head_dim
+                    value = value.reshape(-1, width//2, 2, value.shape[-1]).transpose(1, 2).reshape_as(value)
+                return value
+
+            if stream and tensor.name.startswith("blk.") and len(tensor.shape) == 2:
+                weights[key] = streamed_weight(model, key, decode)
+            else:
+                weights[key] = decode()
+    if not standalone and config.text_config.tie_word_embeddings and "lm_head.weight" not in weights:
         weights["lm_head.weight"] = weights["model.language_model.embed_tokens.weight"]
     model.load_state_dict(weights, assign=True, strict=True)
     # Nonpersistent rotary buffers must be initialized on CPU.
@@ -134,15 +193,12 @@ def converted_model(checkpoint, directory):
     return model
 
 
-def verify_native(checkpoint, directory):
-    """Prove the two 3B FP8 publications use the same executed values."""
-    from safetensors.torch import load_file
-
-    native = load_file(directory / "consolidated.safetensors")
-    hf = load_file(checkpoint / "model.safetensors")
+def native_name(key):
+    """Map a Transformers parameter to its publisher-native spelling."""
     names = {
-        "language_model.model.embed_tokens.weight": "tok_embeddings.weight",
-        "language_model.model.norm.weight": "norm.weight",
+        "embed_tokens.weight": "tok_embeddings.weight",
+        "norm.weight": "norm.weight",
+        "lm_head.weight": "output.weight",
         "multi_modal_projector.norm.weight": "pre_mm_projector_norm.weight",
         "multi_modal_projector.linear_1.weight": "vision_language_adapter.w_in.weight",
         "multi_modal_projector.linear_2.weight": "vision_language_adapter.w_out.weight",
@@ -156,12 +212,36 @@ def verify_native(checkpoint, directory):
         "activation_scale": "qscale_act", "weight_scale_inv": "qscale_weight",
         "vision_tower": "vision_encoder",
     }
+    path = key.removeprefix("model.").removeprefix("language_model.").removeprefix("model.")
+    return names.get(path, ".".join(fields.get(part, part) for part in path.split(".")))
+
+
+def verify_native(checkpoint, directory):
+    """Verify every executed native tensor against the corresponding HF publication."""
+    from safetensors.torch import load_file
+
+    def tensors(path, stem):
+        index = path / f"{stem}.safetensors.index.json"
+        locations = json.loads(index.read_text())["weight_map"] if index.exists() else None
+        values = {}
+        for file in sorted(set(locations.values())) if locations else [f"{stem}.safetensors"]:
+            for name, value in load_file(path / file).items():
+                if name in values or (locations and locations.get(name) != file):
+                    raise ValueError(f"invalid index for {name}")
+                values[name] = value
+        if locations and values.keys() != locations.keys():
+            raise ValueError("incomplete shard index")
+        return values
+
+    config = json.loads((checkpoint / "config.json").read_text())
+    text = config.get("text_config", config)
+    native = tensors(directory, "consolidated")
+    hf = tensors(checkpoint, "model")
     for key, target in hf.items():
-        path = key.removeprefix("language_model.model.")
-        source = names.get(key, ".".join(fields.get(part, part) for part in path.split(".")))
+        source = native_name(key)
         value = native.pop(source)
         if key.endswith(("q_proj.weight", "k_proj.weight")):
-            head = 64 if key.startswith("vision_tower.") else 128
+            head = (config["vision_config"] if source.startswith("vision_encoder.") else text)["head_dim"]
             value = value.reshape(-1, head // 2, 2, value.shape[-1]).transpose(1, 2).reshape_as(target)
         if value.shape != target.shape or value.dtype != target.dtype or not torch.equal(
             value.contiguous().flatten().view(torch.uint8), target.flatten().view(torch.uint8)
@@ -169,9 +249,9 @@ def verify_native(checkpoint, directory):
             raise ValueError(f"{source} differs from {key}")
     calibration = {
         f"layers.{i}.attention.{field}_fake_quantizer.qscale_act"
-        for i in range(26) for field in "qkv"
+        for i in range(text["num_hidden_layers"]) for field in "qkv"
     }
-    if native.keys() != calibration:
+    if native and ("quantization_config" not in config or native.keys() != calibration):
         raise ValueError("unexpected native calibration set")
     print("Matched", len(hf), "parameters and scales")
 
@@ -221,14 +301,13 @@ def main():
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--gguf", type=Path)
+    parser.add_argument("--stream-fp8", action="store_true", help="widen one static FP8 projection at a time")
+    parser.add_argument("--stream-packed", action="store_true", help="decode one GGUF or affine MLX projection at a time")
     parser.add_argument("--compare", type=Path, help="directory containing both checkpoint_probe runs")
-    parser.add_argument("--native", type=Path, help="verify the equivalent native 3B FP8 export")
+    parser.add_argument("--native", type=Path, help="verify the equivalent native export")
     args = parser.parse_args()
     metadata = json.loads((args.checkpoint / "config.json").read_text())
-    # Only the published text-only Small MLX conversion omits the image tower.
-    language_only = (metadata.get("vision_config") is None
-                     and metadata["text_config"]["model_type"] == "mistral"
-                     and "quantization" in metadata and args.gguf is None)
+    language_only = metadata.get("vision_config") is None
     cases = ("text",) if language_only else ("text", "images")
     if args.native:
         verify_native(args.checkpoint, args.native)
@@ -236,13 +315,20 @@ def main():
         raise SystemExit(0 if compare(args.output, args.compare, cases) else 1)
     args.output.mkdir(parents=True, exist_ok=True)
     torch.set_num_threads(8)
+    quant = metadata.get("quantization_config") or {}
+    if args.stream_fp8 and (args.gguf or quant.get("quant_method") != "fp8" or quant.get("dequantize")):
+        parser.error("--stream-fp8 requires a static FP8 checkpoint")
+    if args.stream_packed and not (args.gguf or "quantization" in metadata):
+        parser.error("--stream-packed requires GGUF or affine MLX weights")
     if args.gguf:
-        model = converted_model(args.checkpoint, args.gguf)
-    elif "quantization_config" in metadata:
-        model = encoded_model(args.checkpoint, language_only=language_only)
+        model = converted_model(args.checkpoint, args.gguf, stream=args.stream_packed)
+    elif "quantization_config" in metadata or "quantization" in metadata:
+        model = encoded_model(args.checkpoint, language_only=language_only, stream=args.stream_fp8 or args.stream_packed)
     else:
-        model, report = transformers.Mistral3ForConditionalGeneration.from_pretrained(
-            args.checkpoint, local_files_only=True, attn_implementation="eager",
+        config, standalone = reference_config(args.checkpoint)
+        cls = transformers.Ministral3ForCausalLM if standalone else transformers.Mistral3ForConditionalGeneration
+        model, report = cls.from_pretrained(
+            args.checkpoint, config=config, local_files_only=True, attn_implementation="eager",
             dtype=torch.float32, output_loading_info=True,
         )
         if any(report.get(key) for key in ("missing_keys", "unexpected_keys", "mismatched_keys", "error_msgs")):

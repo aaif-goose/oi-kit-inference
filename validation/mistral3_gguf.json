@@ -14,5 +14,47 @@
       "Ministral-3-3B-Instruct-2512-Q4_K_M.gguf": "fd46fc371ff0509bfa8657ac956b7de8534d7d9baaa4947975c0648c3aa397f4",
       "mmproj-F16.gguf": "5ddb0f568242657aa527c6dadafd5d0fd55438d68d7b40830dc502b8d7231b88"
     }
+  },
+  "Devstral-Small-2-24B-Instruct-2512": {
+    "repo": "unsloth/Devstral-Small-2-24B-Instruct-2512-GGUF",
+    "revision": "6e458b8add42681bfd023de5eab93637694aaf82",
+    "files": {
+      "Devstral-Small-2-24B-Instruct-2512-Q4_K_M.gguf": "d14ba9edee1bb4c4996a726deb81e49ae81800a3216f0774634238c380aee496",
+      "mmproj-F16.gguf": "236bb4f0500620164917f26749cd402485b7d749034ea817c6a2d65253b126b9"
+    }
+  },
+  "Magistral-Small-2509": {
+    "repo": "unsloth/Magistral-Small-2509-GGUF",
+    "revision": "77fe877ee8e44eadf97235a1ad77471678eed310",
+    "files": {
+      "Magistral-Small-2509-Q4_K_M.gguf": "6d3e5f2a83ed9d64bd3382fb03be2f6e0bc7596a9de16e107bf22f959891945b",
+      "mmproj-F16.gguf": "88a9f83ab64365849114ccf13d1b9d61d6d4c7ae2003020025dbc444b2090eb2"
+    }
+  },
+  "Mistral-Small-3.1-24B-Instruct-2503": {
+    "repo": "ggml-org/Mistral-Small-3.1-24B-Instruct-2503-GGUF",
+    "revision": "68a3e055a6ec6952faa1db12aea9592e23d890e0",
+    "files": {
+      "Mistral-Small-3.1-24B-Instruct-2503-UD-IQ2_M.gguf": "fadb5c04d1140ac878f8e59187853258a2c0e4e127ddcb19cc76a111a9450b3a",
+      "mmproj-Mistral-Small-3.1-24B-Instruct-2503-f16.gguf": "26594528d61f4a10e39e3d72ab44a784a2213a7c710ee93d5cb55e60cf6b5c78"
+    }
+  },
+  "Devstral-2-123B-Instruct-2512": {
+    "repo": "unsloth/Devstral-2-123B-Instruct-2512-GGUF",
+    "revision": "1f2bfbe35f7f9071d9b318374bf5eeffefab4459",
+    "files": {
+      "Q4_K_M/Devstral-2-123B-Instruct-2512-Q4_K_M-00001-of-00002.gguf": "e1d870265f1dced7ca17c198a8701c0fb2c32c5a664f71183c25bbe7dcb95ef2",
+      "Q4_K_M/Devstral-2-123B-Instruct-2512-Q4_K_M-00002-of-00002.gguf": "18137111738c71ff3cda27a6012ec448c51ff0cb0cf7b20ec8d01b9801281114"
+    }
+  },
+  "Mistral-Medium-3.5-128B": {
+    "repo": "unsloth/Mistral-Medium-3.5-128B-GGUF",
+    "revision": "c8f5b1477e1b22cd2d819157d450f001f7047298",
+    "files": {
+      "Q4_K_M/Mistral-Medium-3.5-128B-Q4_K_M-00001-of-00003.gguf": "94bf2dd90d80f41b1dfb1f94b569d11fd78fd302a79ae9fdf828f8082d1dfeaa",
+      "Q4_K_M/Mistral-Medium-3.5-128B-Q4_K_M-00002-of-00003.gguf": "8396392f4b9eafac69e59355b569b6603f42d103505988e26939db7f5bfecb95",
+      "Q4_K_M/Mistral-Medium-3.5-128B-Q4_K_M-00003-of-00003.gguf": "3f4ddc0284d522e6f1a020eaa731eaf851d6708a26431773de7bba504227c2e5",
+      "mmproj-F16.gguf": "494e993f80330f170ca6dd436db7a8f64cbc5617fcccf3e7d12564667114b272"
+    }
   }
 }

@@ -1,4 +1,7 @@
 {
+  "mistralai/Devstral-2-123B-Instruct-2512": "9e1ea36ef022e0eeee598f0edbd27a54b8e09334",
+  "mistralai/Devstral-Small-2-24B-Instruct-2512": "d9ff3a2e073c5593f4d4fef4513eb067e862839f",
+  "mistralai/Magistral-Small-2509": "a31cc96ab10cf19bc42c628fedf1e359e0853c49",
   "mistralai/Ministral-3-14B-Base-2512": "5b0ceedbb42dff466ae60b258ba296f32da51384",
   "mistralai/Ministral-3-14B-Instruct-2512": "d5c22c88d8d86ab6a1eb7a0a804720a111810dee",
   "mistralai/Ministral-3-14B-Instruct-2512-BF16": "e4cc03482199411cf0051723b3303e2c6a93c8b6",
@@ -11,7 +14,13 @@
   "mistralai/Ministral-3-8B-Instruct-2512": "d2ff65a33fc5f72d77a65a2bc366feefd44ca320",
   "mistralai/Ministral-3-8B-Instruct-2512-BF16": "fb3313d27dd71163eb24636a1845883489b542f2",
   "mistralai/Ministral-3-8B-Reasoning-2512": "f92c85ca4ef2ea45cb3f5ac7445ff8243a997460",
+  "mistralai/Mistral-Medium-3.5-128B": "ff62230e1c990bdf05bbf6efa1c73fefe094ebf4",
+  "mistralai/Mistral-Small-3.1-24B-Base-2503": "ba6496e3dce1d0bdc93848804b1d4b9d5f3c57bc",
+  "mistralai/Mistral-Small-3.1-24B-Instruct-2503": "6422280d08bb8453a133c022ef110d6fdef41559",
   "mistralai/Mistral-Small-3.2-24B-Instruct-2506": "95a6d26c4bfb886c58daf9d3f7332c857cb27b43",
+  "mlx-community/Devstral-2-123B-Instruct-2512-4bit": "4df017152f869b334922f9dd7a7e8d5dca42cf0b",
+  "mlx-community/Devstral-Small-2-24B-Instruct-2512-4bit": "97228558fcbdd1adefd39d515155db3a894b37f7",
   "mlx-community/Ministral-3-3B-Instruct-2512-4bit": "a962dcb09eee4169c890e544c9eb938f1113fdee",
+  "mlx-community/Mistral-Medium-3.5-128B-4bit": "5a7b6b72ca9eb2324a90bdb5e6079789dae68348",
   "mlx-community/Mistral-Small-3.2-24B-Instruct-2506-4bit": "2a1d5eabfc504747bdc24178394821a1efc0edde"
 }
