@@ -108,6 +108,37 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
             ][..],
             None,
         ),
+        "mistral-small4-fp8"
+        | "mistral-small4-native"
+        | "mistral-large3-fp8"
+        | "mistral-large3-bf16" => (
+            "mistral3",
+            ModelKind::Mistral3,
+            1,
+            json!({
+                "text_config":{
+                    "model_type":"mistral4","hidden_size":128,"intermediate_size":256,"num_hidden_layers":2,
+                    "num_attention_heads":4,"num_key_value_heads":4,"head_dim":64,"rms_norm_eps":1e-6,
+                    "hidden_act":"silu","vocab_size":64,"tie_word_embeddings":false,
+                    "first_k_dense_replace":0,"max_position_embeddings":2048,
+                    "n_routed_experts":8,"num_experts_per_tok":4,"n_shared_experts":1,
+                    "n_group":1,"topk_group":1,"norm_topk_prob":true,"routed_scaling_factor":1.0,
+                    "moe_intermediate_size":256,"kv_lora_rank":128,"q_lora_rank":128,
+                    "qk_nope_head_dim":32,"qk_rope_head_dim":32,"v_head_dim":64,"rope_interleave":true,
+                    "rope_parameters":{"rope_type":"yarn","rope_theta":10000.0,
+                        "factor":128.0,"original_max_position_embeddings":16,"llama_4_scaling_beta":0.1,
+                        "beta_fast":32.0,"beta_slow":1.0,"mscale":1.0,"mscale_all_dim":1.0}
+                },
+                "vision_config":{"model_type":"pixtral","hidden_size":32,"intermediate_size":64,
+                    "num_hidden_layers":2,"num_attention_heads":4,"head_dim":8,"hidden_act":"silu",
+                    "num_channels":3,"image_size":32,"patch_size":2,
+                    "rope_parameters":{"rope_type":"default","rope_theta":10000.0}},
+                "image_token_index":10,"spatial_merge_size":2,"projector_hidden_act":"gelu",
+                "vision_feature_layer":-1,"multimodal_projector_bias":false
+            }),
+            &["model.vision_tower.patch_conv.weight","model.layers.0.mlp.experts.gate_up_proj"][..],
+            None,
+        ),
         "ministral3-bf16" | "ministral3-fp8" | "ministral3-fp8-dequantized" | "mistral-small32-bf16"
         | "devstral-small2-fp8" | "devstral2-fp8" | "mistral-medium35-fp8" => {
             let ministral = recipe.starts_with("ministral3-");
@@ -569,10 +600,47 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
     };
     config_fields.extend(options.as_object().context("fixture options")?.clone());
 
-    let fp8_dequantize = match recipe {
-        "ministral3-fp8" | "devstral-small2-fp8" | "devstral2-fp8" | "mistral-medium35-fp8" => {
-            Some(false)
+    let native_moe = matches!(
+        recipe,
+        "mistral-large3-bf16" | "mistral-large3-fp8" | "mistral-small4-native"
+    );
+    if native_moe {
+        let small = recipe == "mistral-small4-native";
+        let mut vision = config["vision_config"].take();
+        vision.as_object_mut().unwrap().extend(
+            json!({
+                "mm_projector_id":"patch_merge","image_token_id":10,"image_break_token_id":12,
+                "image_end_token_id":13,"spatial_merge_size":2,"rope_theta":10000.0,
+                "adapter_bias":false,"add_pre_mm_projector_layer_norm":true
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        config = json!({
+            "dim":128,"hidden_dim":256,"n_layers":2,"n_heads":4,"n_kv_heads":4,"vocab_size":64,
+            "head_dim":192,"q_lora_rank":128,"kv_lora_rank":128,"qk_nope_head_dim":128,
+            "qk_rope_head_dim":64,"v_head_dim":128,"norm_eps":1e-6,"rope_theta":10000.0,
+            "max_position_embeddings":2048,"llama_4_scaling":{"beta":0.1,"original_max_position_embeddings":16},
+            "moe":{"expert_hidden_dim":256,"num_experts":8,"num_shared_experts":1,
+              "num_experts_per_tok":4,"route_every_n":1,"num_expert_groups":1,"num_expert_groups_per_tok":1,
+              "first_k_dense_replace":if small{0}else{1},"routed_scale":1.0},
+            "yarn":{"factor":128,"original_max_position_embeddings":16,"apply_scale":false,"beta":32,"alpha":1},
+            "vision_encoder":vision
+        });
+        if small {
+            config["quantization"] = json!({"qformat_weight":"fp8_e4m3","qscheme_act":"TENSOR"});
+        } else if recipe == "mistral-large3-fp8" {
+            config["quantization_config"] = json!({"quant_method":"compressed-tensors","format":"float-quantized",
+              "config_groups":{"FP8_BLOCK":{"weights":{"block_structure":[128,128]},"input_activations":{"group_size":128,"dynamic":true}}}});
         }
+    }
+    let fp8_dequantize = match recipe {
+        "mistral-small4-fp8"
+        | "ministral3-fp8"
+        | "devstral-small2-fp8"
+        | "devstral2-fp8"
+        | "mistral-medium35-fp8" => Some(false),
         "ministral3-fp8-dequantized" => Some(true),
         _ => None,
     };
@@ -910,7 +978,7 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
         // Assign target seeds independently of any prediction parameters.
         tensors.sort_by_key(|entry| entry.key.starts_with("mtp."));
     }
-    for signature in signatures {
+    for signature in signatures.iter().filter(|_| !native_moe) {
         ensure!(
             tensors.iter().any(|entry| entry.key == *signature),
             "publisher layout requires {signature}"
@@ -937,17 +1005,22 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
                     || k.starts_with("vision_tower.")
             })
         };
-    if let Some(dequantize) = fp8_dequantize {
+    if let Some(dequantize) = fp8_dequantize.or(native_moe.then_some(false)) {
         use safetensors::Dtype;
         let weights = tensors
             .iter()
             .enumerate()
             .map(|(index, entry)| {
                 let name = match recipe {
+                    _ if native_moe => entry.aliases[0].clone(),
                     "devstral2-fp8" => entry.key.clone(),
-                    "mistral-medium35-fp8" if entry.key.starts_with("model.layers.")
-                        || entry.key.starts_with("model.embed_tokens.") || entry.key.starts_with("model.norm.") =>
-                        entry.key.replacen("model.", "model.language_model.", 1),
+                    "mistral-medium35-fp8"
+                        if entry.key.starts_with("model.layers.")
+                            || entry.key.starts_with("model.embed_tokens.")
+                            || entry.key.starts_with("model.norm.") =>
+                    {
+                        entry.key.replacen("model.", "model.language_model.", 1)
+                    }
                     "mistral-medium35-fp8" => entry.key.clone(),
                     _ => entry.aliases[mistral_name(entry).context("missing publisher alias")?].clone(),
                 };
@@ -961,7 +1034,14 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
                         .collect();
                     (Dtype::F8_E4M3, codes)
                 } else {
-                    let values = if name.ends_with(".activation_scale") {
+                    let values = if name.ends_with(".weight_scale"){
+                        vec![0.004;shape.iter().product()]
+                    }else if name.ends_with(".qscale_weight") || name.ends_with(".qscale_act"){
+                        vec![if name.ends_with(".qscale_act"){0.011}else{0.003}]
+                    }else if name.ends_with("_activation_scale") || name.ends_with("_scale_inv") && shape.len()==3 {
+                        let base=if name.ends_with("_activation_scale"){0.011}else{0.003};
+                        (0..shape[0]).map(|e|base*(1.0+e as f32/16.0)).collect()
+                    } else if name.ends_with(".activation_scale") {
                         vec![0.013]
                     } else if name.ends_with(".weight_scale_inv") {
                         vec![0.0065]
@@ -991,7 +1071,11 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
             checkpoint: path,
             reference_checkpoint: alternate,
             format: super::ArtifactFormat::SafeTensors,
-            encoding: Encoding::StaticFp8 { dequantize },
+            encoding: match recipe {
+                "mistral-large3-fp8" => Encoding::BlockFp8,
+                "mistral-large3-bf16" => Encoding::Bf16,
+                _ => Encoding::StaticFp8 { dequantize },
+            },
             family: family.canonical_name(),
             vocabulary: 64,
             shards: 1,
@@ -1856,7 +1940,8 @@ fn expanded_storage(
 ) -> Result<std::path::PathBuf> {
     use safetensors::Dtype;
     for tensor in &mut weights {
-        if tensor.dtype == Dtype::BF16 {
+        // The packed expert operator consumes exact pairs of BF16 calibration values.
+        if tensor.dtype == Dtype::BF16 && !(tensor.name.contains(".experts.") && (tensor.name.contains(".qscale_")||tensor.name.ends_with("_scale_inv")||tensor.name.ends_with("_activation_scale"))) {
             tensor.bytes = tensor.bytes.chunks_exact(2)
                 .flat_map(|b| half::bf16::from_le_bytes([b[0], b[1]]).to_f32().to_le_bytes())
                 .collect();

@@ -15767,6 +15767,188 @@
       ]
     },
     {
+      "id": "mistral-small4-gguf-ud-q4-k-m",
+      "family": "mistral3",
+      "profile": "mistral-small4-gguf-mla",
+      "format": "gguf",
+      "quantization": "UD-Q4_K_M",
+      "recipe": "mistral-small4-gguf-ud-q4-k-m",
+      "reference_inputs": [
+        "text"
+      ],
+      "tags": [
+        "mistral3-checkpoint",
+        "ring-loopback"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/Mistral-Small-4-119B-2603-GGUF",
+          "revision": "bd93c721735aa32c035c0f19e738cb3371fd56ff",
+          "files": [
+            "UD-Q4_K_M/Mistral-Small-4-119B-2603-UD-Q4_K_M-00001-of-00003.gguf",
+            "UD-Q4_K_M/Mistral-Small-4-119B-2603-UD-Q4_K_M-00002-of-00003.gguf",
+            "UD-Q4_K_M/Mistral-Small-4-119B-2603-UD-Q4_K_M-00003-of-00003.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "mistral-large3-gguf-q4-k-m",
+      "family": "mistral3",
+      "profile": "mistral-large3-gguf-mla",
+      "format": "gguf",
+      "quantization": "Q4_K_M",
+      "recipe": "mistral-large3-gguf-q4-k-m",
+      "reference_inputs": [
+        "text"
+      ],
+      "tags": [
+        "mistral3-checkpoint",
+        "ring-loopback"
+      ],
+      "sources": [
+        {
+          "publisher": "unsloth",
+          "repository": "unsloth/Mistral-Large-3-675B-Instruct-2512-GGUF",
+          "revision": "922217b859d90a8d94088a1c900fdf03f8fd078e",
+          "files": [
+            "Q4_K_M/Mistral-Large-3-675B-Instruct-2512-Q4_K_M-00001-of-00009.gguf",
+            "Q4_K_M/Mistral-Large-3-675B-Instruct-2512-Q4_K_M-00002-of-00009.gguf",
+            "Q4_K_M/Mistral-Large-3-675B-Instruct-2512-Q4_K_M-00003-of-00009.gguf",
+            "Q4_K_M/Mistral-Large-3-675B-Instruct-2512-Q4_K_M-00004-of-00009.gguf",
+            "Q4_K_M/Mistral-Large-3-675B-Instruct-2512-Q4_K_M-00005-of-00009.gguf",
+            "Q4_K_M/Mistral-Large-3-675B-Instruct-2512-Q4_K_M-00006-of-00009.gguf",
+            "Q4_K_M/Mistral-Large-3-675B-Instruct-2512-Q4_K_M-00007-of-00009.gguf",
+            "Q4_K_M/Mistral-Large-3-675B-Instruct-2512-Q4_K_M-00008-of-00009.gguf",
+            "Q4_K_M/Mistral-Large-3-675B-Instruct-2512-Q4_K_M-00009-of-00009.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "mistral-small4-safetensors-fp8",
+      "family": "mistral3",
+      "profile": "mistral-small4-pixtral",
+      "format": "safetensors",
+      "quantization": "FP8-E4M3-STATIC",
+      "recipe": "mistral-small4-fp8",
+      "reference_inputs": [
+        "text",
+        "image"
+      ],
+      "tags": [
+        "static-e4m3",
+        "ring-loopback",
+        "storage-text",
+        "image",
+        "visual-processor",
+        "mistral3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "official",
+          "repository": "mistralai/Mistral-Small-4-119B-2603",
+          "revision": "7ecb947bde3885a67436a956c76681660eb32456",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "mistral-small4-native-consolidated",
+      "family": "mistral3",
+      "profile": "mistral-small4-pixtral",
+      "format": "safetensors",
+      "quantization": "FP8-E4M3-STATIC",
+      "recipe": "mistral-small4-native",
+      "reference_inputs": [
+        "text",
+        "image"
+      ],
+      "tags": [
+        "static-e4m3",
+        "ring-loopback",
+        "storage-text",
+        "image",
+        "visual-processor",
+        "mistral3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "official",
+          "repository": "mistralai/Mistral-Small-4-119B-2603",
+          "revision": "7ecb947bde3885a67436a956c76681660eb32456",
+          "files": [
+            "params.json",
+            "consolidated.safetensors.index.json"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "mistral-large3-fp8-consolidated",
+      "family": "mistral3",
+      "profile": "mistral-large3-pixtral",
+      "format": "safetensors",
+      "quantization": "FP8-E4M3-BLOCK128",
+      "recipe": "mistral-large3-fp8",
+      "reference_inputs": [
+        "text",
+        "image"
+      ],
+      "tags": [
+        "ring-loopback",
+        "storage-text",
+        "image",
+        "visual-processor",
+        "mistral3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "official",
+          "repository": "mistralai/Mistral-Large-3-675B-Instruct-2512",
+          "revision": "51330c9da67945183568346369a07be224e5e1b0",
+          "files": [
+            "params.json",
+            "consolidated.safetensors.index.json"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "mistral-large3-bf16-consolidated",
+      "family": "mistral3",
+      "profile": "mistral-large3-pixtral",
+      "format": "safetensors",
+      "quantization": "BF16",
+      "recipe": "mistral-large3-bf16",
+      "reference_inputs": [
+        "text",
+        "image"
+      ],
+      "tags": [
+        "ring-loopback",
+        "storage-text",
+        "image",
+        "visual-processor",
+        "mistral3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "official",
+          "repository": "mistralai/Mistral-Large-3-675B-Instruct-2512-BF16",
+          "revision": "d40f4a01762df1a55ad689849582b3a3d2b21a7b",
+          "files": [
+            "params.json",
+            "consolidated.safetensors.index.json"
+          ]
+        }
+      ]
+    },
+    {
       "id": "mistral-medium35-safetensors-fp8",
       "family": "mistral3",
       "profile": "mistral-medium35-pixtral",

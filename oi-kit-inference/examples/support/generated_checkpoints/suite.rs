@@ -634,8 +634,12 @@ impl Encoding {
             }
             Self::StaticFp8 { .. } => {
                 use oi_kit_inference_core::checkpoint::TensorDtype;
+                if let Some(tensor)=inspection.tensors().get("layers.0.attention.wq_a.qscale_act"){
+                    ensure!(tensor.dtype==TensorDtype::Bf16 && inspection.tensors().get("layers.0.experts.0.w3.qscale_weight").is_some_and(|t|t.dtype==TensorDtype::Bf16),"expected native static FP8 scales");
+                    return Ok(());
+                }
                 let prefix = ["language_model.model", "model.language_model", "model"].into_iter()
-                    .map(|root| format!("{root}.layers.0.self_attn.q_proj"))
+                    .flat_map(|root| ["q_proj","q_a_proj"].map(|proj| format!("{root}.layers.0.self_attn.{proj}")))
                     .find(|prefix| inspection.tensors().get(&format!("{prefix}.weight")).is_some())
                     .context("missing static FP8 projection")?;
                 let get=|field:&str|inspection.tensors().get(&format!("{prefix}.{field}")).map(|t|&t.dtype);
@@ -645,6 +649,10 @@ impl Encoding {
             }
             Self::BlockFp8 => {
                 use oi_kit_inference_core::checkpoint::TensorDtype;
+                if let Some(scale)=inspection.tensors().get("layers.0.attention.wq_b.weight_scale"){
+                    ensure!(scale.dtype==TensorDtype::Bf16 && matches!(inspection.tensors().get("layers.0.attention.wq_b.weight").map(|t|&t.dtype),Some(TensorDtype::Encoded(name)) if name=="F8_E4M3"),"expected native block FP8 codes and scales");
+                    return Ok(());
+                }
                 let prefix = "model.layers.0.self_attn.q_a_proj";
                 let weight = inspection.tensors().get(&format!("{prefix}.weight"));
                 let scale = inspection
@@ -2460,6 +2468,7 @@ fn exercise(args: &crate::Args) -> Result<()> {
     #[cfg(feature = "image")]
     if fixture.family == "inkling2_loop"
         || (fixture.family == "mistral3"
+            && fixture.format == ArtifactFormat::SafeTensors
             && !matches!(recipe, "mistral-small32-mlx-affine4" | "devstral2-fp8"))
         || (fixture.family == "inkling" && recipe != "inkling-small-text-bf16")
     {
