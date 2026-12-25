@@ -71,7 +71,8 @@ ROUTE_SYNC();
 if (lane < COUNT) {
     float v = values[ids[lane]];
     if (NORM) {
-        float denom = route_lane_sum(sums[0], sums[1], sums[2], sums[3], COUNT) + ROUTE_FLOAT(uint(EPS));
+        float sum = route_selected_sum(sums[0], sums[1], sums[2], sums[3], COUNT, !RANKED);
+        float denom = sum + ROUTE_FLOAT(uint(EPS));
         v = route_product(v, denom, true);
     }
     if (SCALE != 0x3f800000) v = route_product(v, ROUTE_FLOAT(uint(SCALE)), false);

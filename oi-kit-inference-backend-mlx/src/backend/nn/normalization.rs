@@ -626,15 +626,10 @@ pub(crate) fn f32_cascade_rms(
         let width = input.dim(-1);
         let rows = i32::try_from(input.size() / width as usize)
             .map_err(|_| Exception::custom("normalization row count overflow"))?;
-        let chunks = if rows <= 8 && lanes == 4 {
+        let chunks = if rows <= 8 {
             rms_cascade_chunks(width, lanes)
         } else {
             1
-        };
-        let grid = if lanes == 4 {
-            [32, rows, chunks]
-        } else {
-            [rows, 1, 1]
         };
         let epsilon = Array::from_slice(&[epsilon], &[1]);
         let config = CustomKernelConfig::new()
@@ -643,7 +638,7 @@ pub(crate) fn f32_cascade_rms(
             .with_template_arg_int("CHUNKS", chunks)
             .with_template_arg_dtype("Output", output)
             .with_template_arg_bool("WEIGHTED", gain.is_some())
-            .with_grid(grid)
+            .with_grid([32, rows, chunks])
             .with_thread_group([32, 1, chunks])
             .with_output_arg(input.shape(), output);
         KERNEL.with(|cell| {
@@ -894,6 +889,13 @@ pub(crate) fn eight_lane_rms(
     #[cfg(all(feature = "metal", not(feature = "cuda")))]
     if let Some(output) = fused_bf16_rms(input, weight, epsilon, 8, stream)? {
         return Ok(output);
+    }
+    // A gain can share the FP32 kernel when no narrower rounding boundary
+    // separates normalization from multiplication.
+    if input.dtype() == Dtype::Float32 {
+        if let Some(output) = f32_cascade_rms(input, weight, epsilon, 8, Dtype::Float32, stream)? {
+            return Ok(output);
+        }
     }
 
     let wide = input.as_dtype(Dtype::Float32, stream)?;

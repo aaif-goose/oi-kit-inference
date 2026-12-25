@@ -15,9 +15,13 @@ constexpr uint complete = WIDTH / block_width * block_width;
 float first = 0.0f;
 float second = 0.0f;
 if (column < COLUMNS) {
+    auto accumulate = [&](float sum, uint i) {
+        float a = float(input[x + i]), b = float(weight[w + i]);
+        return FUSED ? fma(a, b, sum) : sum + a * b;
+    };
     for (uint i = lane; i < complete; i += block_width) {
-        first += float(input[x + i]) * float(weight[w + i]);
-        if (wide) second += float(input[x + i + 32]) * float(weight[w + i + 32]);
+        first = accumulate(first, i);
+        if (wide) second = accumulate(second, i + 32);
     }
 }
 if (wide) {

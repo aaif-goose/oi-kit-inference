@@ -152,15 +152,22 @@ ROUTE_INLINE void route_rank(Scores scores, Ids ids, int width, int count,
     }
 }
 
+// A partitioned four-score row is normalized in selection order, distinct
+// from the four interleaved chains of the full softmax reduction.
+ROUTE_INLINE float route_selected_sum(float a, float b, float c, float d, int count, bool partition) {
+    if (count < 4) return route_add(route_add(a, b), c);
+    if (partition && count == 4) return route_add(route_add(route_add(a, b), c), d);
+    return route_add(route_add(a, c), route_add(b, d));
+}
+
 template <typename Scores, typename Output>
 ROUTE_INLINE void route_weights(Scores scores, Output weights, int count,
-                               bool normalize, float epsilon, float scale) {
+                               bool normalize, float epsilon, float scale, bool partition = false) {
     float denominator = 1.f;
     if (normalize) {
         float sums[4] = {};
         for (int i = 0; i < count; ++i) sums[i%4] = route_add(sums[i%4], scores[i]);
-        float sum = count < 4 ? route_add(route_add(sums[0], sums[1]), sums[2])
-                              : route_add(route_add(sums[0], sums[2]), route_add(sums[1], sums[3]));
+        float sum = route_selected_sum(sums[0], sums[1], sums[2], sums[3], count, partition);
         denominator = route_add(sum, epsilon);
     }
     for (int i = 0; i < count; ++i) {

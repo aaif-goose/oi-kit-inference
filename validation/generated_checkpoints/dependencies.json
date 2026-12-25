@@ -89,6 +89,22 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-backend-candle/src/block_projection.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-candle/src/checkpoint.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-candle/src/operators.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-candle/src/text.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-backend-candle/src/grouped.rs",
       "all": true
     },

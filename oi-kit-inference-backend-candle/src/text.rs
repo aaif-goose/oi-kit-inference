@@ -192,6 +192,7 @@ impl ReplicatedTextMechanismSupport for CandlePreparation {
                 )
                 | SourceTensorEncoding::RecipeOutput(
                     StoredDtype::F32
+                    | StoredDtype::U32
                     | StoredDtype::U8
                     | StoredDtype::F8E8M0
                     | StoredDtype::F16

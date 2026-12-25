@@ -303,7 +303,16 @@ pub fn write_selected_f32_weights(
         ));
     }
     let denominator = if spec.normalize_selected() {
-        crate::arithmetic::four_lane_sum(row) + spec.normalization_epsilon()
+        let sum = match row {
+            [a, b, c, d]
+                if spec.order() == crate::GroupSelectionOrder::Partition
+                    && spec.scoring() == crate::GroupScoring::Softmax =>
+            {
+                ((a + b) + c) + d
+            }
+            _ => crate::arithmetic::four_lane_sum(row),
+        };
+        sum + spec.normalization_epsilon()
     } else {
         1.
     };

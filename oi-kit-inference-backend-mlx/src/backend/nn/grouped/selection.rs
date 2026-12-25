@@ -526,6 +526,24 @@ impl TopKGroupSelector {
             )?
         } else if self.ordered_f32_routing {
             ordered_router_projection(&flat, self.weight.as_ref(), stream)?
+        } else if self.score_function == TopKGroupScoring::Softmax
+            && self.order == GroupSelectionOrder::Partition
+            && self.arithmetic.projection == RoutingPrecision::Float32
+        {
+            // Preserve eager FP32 dot order before the value-only partition.
+            // Single-vector products reduce independent chains, while a
+            // matrix projection accumulates features in order.
+            let input = flat.as_dtype(Dtype::Float32, stream)?;
+            let weight = self.weight.as_ref().as_dtype(Dtype::Float32, stream)?;
+            let projected = if input.dim(0) == 1 {
+                super::super::matrix::row_projection(&input, &weight, true, stream)?
+            } else {
+                super::super::ordered_f32::matrix_projection(&input, &weight, stream)?
+            };
+            match projected {
+                Some(logits) => logits,
+                None => float32_router_projection(&input, &weight, stream)?,
+            }
         } else if self.arithmetic.projection == RoutingPrecision::Float32 {
             float32_router_projection(&flat, self.weight.as_ref(), stream)?
         } else {

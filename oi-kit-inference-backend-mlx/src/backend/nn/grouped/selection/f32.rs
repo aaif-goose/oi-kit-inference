@@ -181,6 +181,10 @@ pub(super) fn weights(
     thread_local! { static KERNEL: RefCell<Option<Kernel>> = const { RefCell::new(None) }; }
     let config = config(scores.dim(0), scores.dim(1))
         .with_template_arg_bool("NORM", selector.norm_topk_prob)
+        .with_template_arg_bool(
+            "PARTITION",
+            selector.order == GroupSelectionOrder::Partition,
+        )
         .with_output_arg(scores.shape(), Dtype::Float32);
     let params = Array::from_slice(
         &[selector.normalization_epsilon, selector.coefficient_scale],
@@ -191,7 +195,7 @@ pub(super) fn weights(
         "routing_weights_f32",
         r#"
         size_t base = size_t(row) * WIDTH;
-        route_weights(x + base, out + base, WIDTH, NORM, params[0], params[1]);"#,
+        route_weights(x + base, out + base, WIDTH, NORM, params[0], params[1], PARTITION);"#,
         &[("x", scores), ("params", &params)],
         &config,
         stream,

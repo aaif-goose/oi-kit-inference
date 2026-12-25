@@ -501,6 +501,10 @@ mod linear_format {
             columns: i32,
             exponent_scales: bool,
         },
+        StaticE4M3 {
+            rows: i32,
+            columns: i32,
+        },
     }
     pub fn serialize<S: serde::Serializer>(
         format: &LinearFormat,
@@ -518,6 +522,14 @@ mod linear_format {
                     .weight_quantization()
                     .expect("matched quantized format"),
             },
+            LinearFormat::E4M3BlockFp8(v)
+                if v.scale_encoding == BlockFp8ScaleEncoding::StaticBf16Pair =>
+            {
+                Wire::StaticE4M3 {
+                    rows: v.block_rows,
+                    columns: v.block_columns,
+                }
+            }
             LinearFormat::E4M3BlockFp8(v) => Wire::E4M3BlockFp8 {
                 rows: v.block_rows,
                 columns: v.block_columns,
@@ -531,6 +543,11 @@ mod linear_format {
     ) -> Result<LinearFormat, D::Error> {
         let format = match Wire::deserialize(deserializer)? {
             Wire::Dense => LinearFormat::Dense,
+            Wire::StaticE4M3 { rows, columns } => LinearFormat::E4M3BlockFp8(BlockFp8Format {
+                block_rows: rows,
+                block_columns: columns,
+                scale_encoding: BlockFp8ScaleEncoding::StaticBf16Pair,
+            }),
             Wire::Quantized { quantization } => quantization.into(),
             Wire::E4M3BlockFp8 {
                 rows,

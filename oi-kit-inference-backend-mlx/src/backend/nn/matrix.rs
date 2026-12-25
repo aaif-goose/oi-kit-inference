@@ -53,6 +53,18 @@ pub(crate) fn independent_f32_projection(
     weight: &Array,
     stream: &Stream,
 ) -> Result<Option<Array>, Exception> {
+    row_projection(input, weight, false, stream)
+}
+
+/// Independent row projection with optional fused multiply-add on Metal.
+pub(crate) fn row_projection(
+    input: &Array,
+    weight: &Array,
+    fused: bool,
+    stream: &Stream,
+) -> Result<Option<Array>, Exception> {
+    #[cfg(not(all(feature = "metal", not(feature = "cuda"))))]
+    let _ = fused;
     if input.size() == 0 {
         return Ok(None);
     }
@@ -74,6 +86,7 @@ pub(crate) fn independent_f32_projection(
             .with_template_arg_int("WIDTH", width)
             .with_template_arg_int("COLUMNS", columns)
             .with_template_arg_int("LANES", lanes)
+            .with_template_arg_bool("FUSED", fused)
             .with_template_arg_int("THREADS", THREADS)
             .with_grid([THREADS, (columns - 1) / groups + 1, rows])
             .with_thread_group([THREADS, 1, 1])

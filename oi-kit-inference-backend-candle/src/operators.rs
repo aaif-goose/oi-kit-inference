@@ -133,15 +133,7 @@ impl CandleLinear {
         let weight = self.weight.as_ref();
         let bias = self.bias.as_ref().map(Parameter::as_ref);
         if self.arithmetic == LinearArithmetic::StaticE4M3 {
-            // Every U8 is a valid table index. Keep the matrix on device.
-            let decoded = CandleTensor::wrap((|| {
-                let table: [f32; 256] =
-                    std::array::from_fn(|i| oi_kit_inference_checkpoint::fp8::decode_e4m3(i as u8));
-                let table = NativeTensor::from_slice(&table, 256, weight.value.device())?;
-                let ids = weight.value.flatten_all()?.to_dtype(DType::U32)?;
-                table.index_select(&ids, 0)?.reshape(weight.value.shape())
-            })())?;
-            let y = oi_kit_inference_nn::block_fp8::project_blocks(input, &decoded, context)?;
+            let y = crate::block_projection::static_dot(input, &weight.value, context)?;
             return match bias {
                 Some(bias) => y.add(bias, context),
                 None => Ok(y),

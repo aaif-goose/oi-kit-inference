@@ -896,9 +896,131 @@ pub fn grouped_linear_with_row_layout(
     )
 }
 
-/// For a gate/up projection the route plan supplies one source token index per
-/// group ID. Metal can read the original token's quantized values and scales.
+/// Reference execution for devices or local widths without a fused Metal operator.
+/// Select before decoding so an invocation never expands the complete bank.
+fn grouped_static_reference(
+    input: &Array,
+    weight: &Array,
+    scale: &Array,
+    ids: &Array,
+    indices: Option<&Array>,
+    layout: oi_kit_inference_nn::LinearRowLayout,
+    stream: &Stream,
+) -> Result<Array, Exception> {
+    let ([tokens, k], [groups, n, width], [routes]) = (input.shape(), weight.shape(), ids.shape())
+    else {
+        return Err(Exception::custom("invalid static E4M3 group ranks"));
+    };
+    let (tokens, groups, n, routes) = (*tokens, *groups, *n, *routes);
+    let rows = layout
+        .rows_per_partition(n as usize)
+        .map_err(|e| Exception::custom(e.to_string()))? as i32;
+    if rows <= 0
+        || *width != *k
+        || routes <= 0
+        || indices.map_or(tokens != routes, |v| v.shape() != [routes])
+        || scale.shape() != [groups, n / rows, 1]
+        || scale.dtype() != Dtype::Uint32
+        || weight.dtype() != Dtype::Uint8
+    {
+        return Err(Exception::custom("invalid grouped static FP8 storage"));
+    }
+    let input = match indices {
+        Some(index) => input.take_axis(index, 0, stream)?,
+        None => input.clone(),
+    };
+    let ids = super::matrix::validate_projection_groups(
+        &ids.as_dtype(Dtype::Int32, stream)?,
+        routes,
+        groups,
+        stream,
+    )?;
+    let pairs = scale
+        .view_dtype(Dtype::Bfloat16, stream)?
+        .as_dtype(Dtype::Float32, stream)?;
+    eval([&ids])?;
+    let ids = ids.evaluated()?;
+    let mut output = Vec::with_capacity(routes as usize);
+    for (row, &expert) in ids.as_slice::<i32>().iter().enumerate() {
+        let x = crate::MlxTensor::from_array(
+            input.try_index_device(row as i32..row as i32 + 1, stream)?,
+        );
+        let mut parts = Vec::new();
+        for part in 0..n / rows {
+            let act = pairs.try_index_device((expert, part, 0), stream)?;
+            let multiplier = pairs.try_index_device((expert, part, 1), stream)?;
+            let codes = oi_kit_inference_nn::block_fp8::static_activation(
+                &x,
+                &crate::MlxTensor::from_array(act.clone()),
+                stream,
+            )
+            .map_err(Exception::from_source)?;
+            let matrix =
+                weight.try_index_device((expert, part * rows..(part + 1) * rows, ..), stream)?;
+            parts.push(static_projection(
+                codes.as_array(),
+                &matrix,
+                Some((&act, &multiplier)),
+                stream,
+            )?);
+        }
+        output.push(concatenate_axis(
+            &parts.iter().collect::<Vec<_>>(),
+            1,
+            stream,
+        )?);
+    }
+    concatenate_axis(&output.iter().collect::<Vec<_>>(), 0, stream)
+}
+
 #[allow(clippy::too_many_arguments)]
+pub(super) fn grouped_encoded_projection(
+    input: &Array,
+    weight: &Array,
+    scale: &Array,
+    group_ids: &Array,
+    token_indices: Option<&Array>,
+    layout: oi_kit_inference_nn::LinearRowLayout,
+    format: oi_kit_inference_checkpoint::BlockFp8Format,
+    preserve_fp32: bool,
+    stream: &Stream,
+) -> Result<Array, Exception> {
+    if format.scale_encoding == oi_kit_inference_checkpoint::BlockFp8ScaleEncoding::StaticBf16Pair {
+        #[cfg(not(feature = "cuda"))]
+        if !is_cpu_stream(stream)? && input.shape().last().is_some_and(|k| k % 128 == 0) {
+            return static_e4m3::grouped(
+                input,
+                weight,
+                scale,
+                group_ids,
+                token_indices,
+                layout,
+                stream,
+            );
+        }
+        return grouped_static_reference(
+            input,
+            weight,
+            scale,
+            group_ids,
+            token_indices,
+            layout,
+            stream,
+        );
+    }
+    grouped_projection(
+        input,
+        weight,
+        scale,
+        group_ids,
+        token_indices,
+        layout,
+        [format.block_rows, format.block_columns],
+        preserve_fp32,
+        stream,
+    )
+}
+
 pub(super) fn grouped_projection(
     input: &Array,
     weight: &Array,

@@ -114,6 +114,13 @@ impl WeightLoweringDescriptor {
                     Some(_) => false,
                     None => self.physical_shape() == self.logical_shape(),
                 }),
+            // A derived word can itself be the scalar payload, for example
+            // two BF16 calibration values read together by a grouped operator.
+            SourceTensorEncoding::RecipeOutput(StoredDtype::U32)
+                if self.executable() == LinearFormat::Dense && self.packed_axis().is_none() =>
+            {
+                self.physical_shape() == self.logical_shape()
+            }
             SourceTensorEncoding::Safetensors(StoredDtype::U32)
             | SourceTensorEncoding::RecipeOutput(StoredDtype::U32) => {
                 let Some(axis) = self.packed_axis() else {

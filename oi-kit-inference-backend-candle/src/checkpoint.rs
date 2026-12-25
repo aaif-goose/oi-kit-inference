@@ -175,9 +175,12 @@ pub(crate) fn preflight_recipe_catalog(
             // Native byte reinterprets have an exact input and output storage type.
             if let DerivedWeightRecipe::View { input, .. } = node {
                 let input = input.infer(catalog).map_err(Error::classified)?;
-                if !matches!(recipe_storage_dtype(input.dtype())?, DType::U8 | DType::U32) {
+                if !matches!(
+                    recipe_storage_dtype(input.dtype())?,
+                    DType::U8 | DType::U32 | DType::BF16
+                ) {
                     return Err(Error::backend(
-                        "byte reinterpretation requires U8 or U32 storage",
+                        "byte reinterpretation requires U8, U32 or BF16 storage",
                     ));
                 }
             }
@@ -256,6 +259,12 @@ fn reinterpret_bytes(
     let flat = input.flatten_all().map_err(Error::other_source)?;
     let bytes = match input.dtype() {
         DType::U8 => flat.to_vec1::<u8>().map_err(Error::other_source)?,
+        DType::BF16 => flat
+            .to_vec1::<half::bf16>()
+            .map_err(Error::other_source)?
+            .into_iter()
+            .flat_map(half::bf16::to_le_bytes)
+            .collect(),
         DType::U32 => flat
             .to_vec1::<u32>()
             .map_err(Error::other_source)?
@@ -264,7 +273,7 @@ fn reinterpret_bytes(
             .collect(),
         _ => {
             return Err(Error::backend(
-                "byte reinterpretation requires U8 or U32 storage",
+                "byte reinterpretation requires U8, U32 or BF16 storage",
             ))
         }
     };
