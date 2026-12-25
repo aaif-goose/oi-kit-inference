@@ -341,6 +341,7 @@ pub fn matrix_for_linear_format(
         scale_shape[row_axis] = rows.div_ceil(block_rows);
         scale_shape[column_axis] = columns.div_ceil(block_columns);
         let scale_dtype = match fp8.scale_encoding {
+            BlockFp8ScaleEncoding::StaticBf16Pair => StoredDtypeConstraint::Exact(StoredDtype::U32),
             BlockFp8ScaleEncoding::FloatingPoint => StoredDtypeConstraint::Floating,
             BlockFp8ScaleEncoding::Ue8m0 => StoredDtypeConstraint::Exact(StoredDtype::F8E8M0),
         };

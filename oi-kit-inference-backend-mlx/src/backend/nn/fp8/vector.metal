@@ -1,5 +1,5 @@
-// Four lanes own one output. Each keeps a four-wide partial for a pair
-// of 64-feature panels. Keep the two horizontal reductions left to right.
+// Four lanes own one output. Keep the reduction order of each FP32
+// matrix-vector panel before adding the next 128-feature partial.
 #pragma clang fp reassociate(off)
 uint tid = thread_position_in_threadgroup.x;
 uint col = threadgroup_position_in_grid.y * 32 + tid / 4;
@@ -17,6 +17,19 @@ auto product = [&](uint k) {
 float sum = 0.0f;
 for (uint base = 0; base < K; base += 128) {
     float4 v = 0;
+    // The short ARM FP32 projection uses sixteen chains through 721
+    // outputs for a 128-feature dot. The first column in each group of
+    // eight consumes the upper half of each 32-feature panel first.
+    if constexpr (N >= 32 && N <= 721) {
+        uint swap = col % 8 == 0 ? 16 : 0;
+        #pragma unroll
+        for (uint j = 0; j < 128; j += 16)
+            v += product(base + (j ^ swap) + lane * 4);
+        v += simd_shuffle_down(v, 2);
+        v += simd_shuffle_down(v, 1);
+        sum += (v.x + v.z) + (v.y + v.w);
+        continue;
+    }
     #pragma unroll
     for (uint j = 0; j < 64; j += 16) {
         uint k = base + j + lane * 4;

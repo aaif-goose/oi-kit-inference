@@ -67,6 +67,10 @@ pub(super) fn forward(
             .with_template_arg_int("DIMENSIONS", dimensions)
             .with_template_arg_bool("TRADITIONAL", traditional)
             .with_template_arg_bool("INPUT_TABLE", input_table)
+            .with_template_arg_bool(
+                "VECTOR_TABLE",
+                arithmetic == RotaryArithmetic::VectorInputProducts,
+            )
             .with_template_arg_dtype("T", input.dtype())
             .with_grid([work, length, planes])
             .with_thread_group([columns, length.min(128 / columns), 1])

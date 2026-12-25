@@ -399,6 +399,7 @@ impl PackedGatedProductGroups {
                 .map_err(|error| Exception::custom(error.to_string()))?;
         }
         let scale_dtype = |format: BlockFp8Format| match format.scale_encoding {
+            oi_kit_inference_checkpoint::BlockFp8ScaleEncoding::StaticBf16Pair => Dtype::Uint32,
             oi_kit_inference_checkpoint::BlockFp8ScaleEncoding::FloatingPoint => Dtype::Float32,
             oi_kit_inference_checkpoint::BlockFp8ScaleEncoding::Ue8m0 => Dtype::Uint8,
         };
@@ -515,7 +516,7 @@ impl PackedGatedProductGroups {
                 stream,
             )?
         } else if let Some([format, _]) = self.native_fp8 {
-            crate::backend::nn::fp8::grouped_projection(
+            crate::backend::nn::fp8::grouped_encoded_projection(
                 hidden_states,
                 self.gate_up_proj.as_ref(),
                 self.gate_up_proj_scales
@@ -525,7 +526,7 @@ impl PackedGatedProductGroups {
                 &plan.sorted_group_ids,
                 Some(&plan.token_indices),
                 self.gate_up_row_layout,
-                [format.block_rows, format.block_columns],
+                format,
                 self.preserve_fp32[0],
                 stream,
             )?
@@ -577,7 +578,20 @@ impl PackedGatedProductGroups {
             } else {
                 let gate = gate_up.try_index_device((.., ..self.intermediate_dim), stream)?;
                 let up = gate_up.try_index_device((.., self.intermediate_dim..), stream)?;
-                super::super::layers::gated_product(gate, up, self.policy, stream)?
+                use super::super::arithmetic::{f32_pointwise, Pointwise};
+                let eager = self.native_fp8.is_some_and(|[format, _]| {
+                    format.scale_encoding
+                        == oi_kit_inference_checkpoint::BlockFp8ScaleEncoding::StaticBf16Pair
+                }) && self.policy == GatedProductPolicy::ordinary_silu();
+                if let Some(value) = eager
+                    .then(|| f32_pointwise(&gate, Pointwise::EagerSilu, stream))
+                    .transpose()?
+                    .flatten()
+                {
+                    value.multiply(&up, stream)?
+                } else {
+                    super::super::layers::gated_product(gate, up, self.policy, stream)?
+                }
             };
             let activated = observe_units(
                 activated,
@@ -607,7 +621,7 @@ impl PackedGatedProductGroups {
                 }
                 output
             } else if let Some([_, format]) = self.native_fp8 {
-                crate::backend::nn::fp8::grouped_projection(
+                crate::backend::nn::fp8::grouped_encoded_projection(
                     &activated,
                     self.down_proj.as_ref(),
                     self.down_proj_scales
@@ -617,7 +631,7 @@ impl PackedGatedProductGroups {
                     &plan.sorted_group_ids,
                     None,
                     oi_kit_inference_nn::LinearRowLayout::Contiguous,
-                    [format.block_rows, format.block_columns],
+                    format,
                     self.preserve_fp32[1],
                     stream,
                 )?

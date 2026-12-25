@@ -118,3 +118,71 @@ pub(super) fn project(
             .apply_one_device([&flattened, weight, &a, &b], &config, stream)
     })
 }
+
+/// Evaluates selected rows in route order without expanding an expert bank.
+/// Each partition retains an independent BF16 activation/weight pair.
+pub(super) fn grouped(
+    input: &Array,
+    weight: &Array,
+    scale: &Array,
+    ids: &Array,
+    indices: Option<&Array>,
+    layout: oi_kit_inference_nn::LinearRowLayout,
+    stream: &Stream,
+) -> Result<Array, Exception> {
+    thread_local! {static GROUPED:RefCell<Option<MetalKernel>>=const{RefCell::new(None)};}
+    let ([tokens, k], [groups, n, width], [routes]) = (input.shape(), weight.shape(), ids.shape())
+    else {
+        return Err(Exception::custom("invalid static E4M3 group ranks"));
+    };
+    let (tokens, k, groups, n, routes) = (*tokens, *k, *groups, *n, *routes);
+    let rows = layout
+        .rows_per_partition(n as usize)
+        .map_err(|e| Exception::custom(e.to_string()))? as i32;
+    if tokens <= 0
+        || groups <= 0
+        || n <= 0
+        || rows <= 0
+        || k <= 0
+        || k % 128 != 0
+        || *width != k
+        || routes <= 0
+        || indices.map_or(tokens != routes, |v| v.shape() != [routes])
+        || scale.shape() != [groups, n / rows, 1]
+        || scale.dtype() != Dtype::Uint32
+        || weight.dtype() != Dtype::Uint8
+    {
+        return Err(Exception::custom("invalid static E4M3 grouped storage"));
+    }
+    let config = CustomKernelConfig::new()
+        .with_template_arg_int("K", k)
+        .with_template_arg_int("N", n)
+        .with_template_arg_int("GROUPS", groups)
+        .with_template_arg_int("TOKENS", tokens)
+        .with_template_arg_int("PART_ROWS", rows)
+        .with_template_arg_bool("GATHER", indices.is_some())
+        .with_grid([128, 1 + (n - 1) / 32, routes])
+        .with_thread_group([128, 1, 1])
+        .with_output_arg([routes, n], Dtype::Float32);
+    GROUPED.with(|cell| {
+        if cell.borrow().is_none() {
+            *cell.borrow_mut() = Some(MetalKernel::new(
+                "static_e4m3_grouped",
+                ["x", "weight", "scales", "experts", "indices"],
+                ["out"],
+                include_str!("grouped_static.metal"),
+                "",
+                true,
+                false,
+            )?);
+        }
+        cell.borrow()
+            .as_ref()
+            .expect("grouped static projection")
+            .apply_one_device(
+                [input, weight, scale, ids, indices.unwrap_or(ids)],
+                &config,
+                stream,
+            )
+    })
+}

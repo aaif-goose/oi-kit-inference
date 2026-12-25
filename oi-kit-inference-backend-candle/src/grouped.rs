@@ -591,6 +591,14 @@ impl GroupedProjection {
             .map(|value| slice(value.as_ref()))
             .transpose()?;
         if let Some(block) = &self.block {
+            if let Some(group) = group {
+                if let Some(output) = block.project_static_group(group, input, &weight, context)? {
+                    return match bias {
+                        Some(bias) => output.add(&bias, context),
+                        None => Ok(output),
+                    };
+                }
+            }
             let activation = if self.preserve_fp32 {
                 Some(input.cast_float(oi_kit_inference_nn::TensorElementType::F32, context)?)
             } else {

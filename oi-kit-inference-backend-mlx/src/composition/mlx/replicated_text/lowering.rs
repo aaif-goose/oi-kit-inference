@@ -15,6 +15,7 @@ pub(crate) fn supports_direct(descriptor: &WeightLoweringDescriptor) -> bool {
                 StoredDtype::F16
                 | StoredDtype::BF16
                 | StoredDtype::F32
+                | StoredDtype::U32
                 | StoredDtype::U8
                 | StoredDtype::I32
                 | StoredDtype::I64

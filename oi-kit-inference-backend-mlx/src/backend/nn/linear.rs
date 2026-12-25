@@ -388,6 +388,11 @@ impl PhysicalLinear {
                         ceil_div(input_dimensions, fp8.block_columns),
                     ],
                     match fp8.scale_encoding {
+                        BlockFp8ScaleEncoding::StaticBf16Pair => {
+                            return Err(Exception::custom(
+                                "static paired FP8 requires grouped projections",
+                            ))
+                        }
                         BlockFp8ScaleEncoding::FloatingPoint => Dtype::Float32,
                         BlockFp8ScaleEncoding::Ue8m0 => Dtype::Uint8,
                     },

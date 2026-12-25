@@ -14,6 +14,22 @@ use crate::{
     CandleContext, CandleTensor,
 };
 
+/// Project already rounded activation codes against E4M3 bytes, keeping
+/// the matrix on device and accumulating 128-feature partials in FP32.
+pub(crate) fn static_dot(
+    input: &CandleTensor,
+    weight: &NativeTensor,
+    context: &CandleContext,
+) -> Result<CandleTensor, Error> {
+    let decoded = CandleTensor::wrap((|| {
+        let table: [f32; 256] = std::array::from_fn(|i| fp8::decode_e4m3(i as u8));
+        let table = NativeTensor::from_slice(&table, 256, weight.device())?;
+        let ids = weight.flatten_all()?.to_dtype(DType::U32)?;
+        table.index_select(&ids, 0)?.reshape(weight.shape())
+    })())?;
+    oi_kit_inference_nn::block_fp8::project_blocks(input, &decoded, context)
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Encoding {
     Fp8(BlockFp8Format),
@@ -64,6 +80,16 @@ impl BlockProjection {
                     .scale_rows(rows, format.block_rows as usize)?;
                 let scale_columns = columns.div_ceil(format.block_columns as usize);
                 let dtype = match format.scale_encoding {
+                    BlockFp8ScaleEncoding::StaticBf16Pair
+                        if groups.is_some() && scale_rows == partitions && scale_columns == 1 =>
+                    {
+                        DType::U32
+                    }
+                    BlockFp8ScaleEncoding::StaticBf16Pair => {
+                        return Err(Error::backend(
+                            "static FP8 requires one scale pair per grouped projection partition",
+                        ))
+                    }
                     BlockFp8ScaleEncoding::FloatingPoint => DType::F32,
                     BlockFp8ScaleEncoding::Ue8m0 => DType::U8,
                 };
@@ -122,6 +148,62 @@ impl BlockProjection {
             columns,
             rows_per_partition,
         }))
+    }
+
+    /// Round the selected rows separately for each projection partition. The
+    /// BF16 pair scales the completed FP32 dot, never the individual weights.
+    pub(crate) fn project_static_group(
+        &self,
+        group: usize,
+        input: &CandleTensor,
+        weight: &CandleTensor,
+        context: &CandleContext,
+    ) -> Result<Option<CandleTensor>, Error> {
+        if !matches!(self.encoding, Encoding::Fp8(format)
+            if format.scale_encoding == BlockFp8ScaleEncoding::StaticBf16Pair)
+        {
+            return Ok(None);
+        }
+        let (scales, _) = self.companions(Some(group)).map_err(Error::other_source)?;
+        let scales = scales.ok_or_else(|| Error::backend("missing static FP8 scale pairs"))?;
+        let pairs = read_tile::<u32>(&scales).map_err(Error::other_source)?;
+        if pairs.len() != self.rows / self.rows_per_partition
+            || input.value.dims().last() != Some(&self.columns)
+        {
+            return Err(Error::backend("invalid static FP8 projection geometry"));
+        }
+        let mut parts = Vec::with_capacity(pairs.len());
+        for (partition, pair) in pairs.into_iter().enumerate() {
+            let activation = f32::from_bits(pair << 16);
+            let multiplier = f32::from_bits(pair & 0xffff_0000);
+            if !multiplier.is_finite() || multiplier <= 0. {
+                return Err(Error::backend("invalid static FP8 weight scale"));
+            }
+            let codes = input.quantize_static_fp8(activation, context)?;
+            let start = partition * self.rows_per_partition;
+            let part = quantized::project_row_tiles(
+                &codes.value,
+                self.rows_per_partition,
+                self.columns,
+                |flat, rows| {
+                    let tile = weight.value.narrow(0, start + rows.start, rows.len())?;
+                    let flat =
+                        CandleTensor::wrap(Ok(flat.clone())).map_err(candle_core::Error::wrap)?;
+                    let dot =
+                        static_dot(&flat, &tile, context).map_err(candle_core::Error::wrap)?;
+                    dot.value
+                        .affine(activation.into(), 0.)?
+                        .affine(multiplier.into(), 0.)
+                },
+            )
+            .map_err(Error::other_source)?;
+            parts.push(part);
+        }
+        CandleTensor::wrap(
+            NativeTensor::cat(&parts, candle_core::D::Minus1)
+                .and_then(|value| value.to_dtype(input.value.dtype())),
+        )
+        .map(Some)
     }
 
     pub(crate) fn input(
@@ -350,6 +432,9 @@ impl BlockProjection {
         let end = scale_index(rows.end - 1) + 1;
         let scale = scale.narrow(0, first, end - first)?;
         let scales = match format.scale_encoding {
+            BlockFp8ScaleEncoding::StaticBf16Pair => {
+                candle_core::bail!("static paired FP8 requires grouped projections")
+            }
             BlockFp8ScaleEncoding::FloatingPoint => read_tile::<f32>(&scale.to_dtype(DType::F32)?)?,
             BlockFp8ScaleEncoding::Ue8m0 => read_tile::<u8>(&scale)?
                 .into_iter()

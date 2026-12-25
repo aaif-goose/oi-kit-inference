@@ -1,4 +1,4 @@
-// Adapted from SLEEF xsinf_u1 and xcosf_u1, revision 5a1d179df9cf652951b59010a2d2075372d67f68.
+// Adapted from SLEEF xsinf, xcosf, xsinf_u1 and xcosf_u1, revision 5a1d179df9cf652951b59010a2d2075372d67f68.
 // Copyright Naoki Shibata and contributors 2010 - 2024.
 // https://github.com/shibatch/sleef/blob/5a1d179df9cf652951b59010a2d2075372d67f68/src/libm/sleefsimdsp.c
 //
@@ -47,7 +47,24 @@ if (column >= half_width) {
 float offset_position = position + float(token);
 float angle = offset_position * frequencies[column * frequencies_strides[0]];
 float cosine, sine;
-if (!INPUT_TABLE && abs(angle) < 256.0f) {
+if (VECTOR_TABLE && abs(angle) <= 15.0f) {
+    // Same range reduction and rounded final products as arithmetic::vector_sin_cos.
+    auto reduced_sine = [&](float quadrant) {
+        float t = fma(quadrant, -1.5707397f, angle);
+        t = fma(quadrant, -5.657971e-5f, t);
+        t = fma(quadrant, -9.920936e-10f, t);
+        float square = t * t;
+        float poly = fma(2.608316e-6f, square, -0.00019810691f);
+        poly = fma(poly, square, 0.008333079f);
+        poly = fma(poly, square, -0.1666666f);
+        return square * (poly * t) + t;
+    };
+    float half_turn = angle * M_1_PI_F;
+    int even = 2 * int(rint(half_turn));
+    int odd = 2 * int(rint(half_turn - 0.5f)) + 1;
+    sine = reduced_sine(float(even)) * ((even & 2) ? -amplitude : amplitude);
+    cosine = reduced_sine(float(odd)) * ((odd & 2) ? amplitude : -amplitude);
+} else if (!INPUT_TABLE && !VECTOR_TABLE && abs(angle) < 256.0f) {
     // Paired FP32 range reduction and polynomial as in arithmetic::sin_cos.
     auto reduced_sine = [&](float quadrant) {
         float2 t = pair_sum(float2(angle,0), float2(quadrant * -1.5707397f,0));

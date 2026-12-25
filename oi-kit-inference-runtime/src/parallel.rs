@@ -1122,8 +1122,15 @@ fn expand_block_fp8_parameter(
         .scale_rows(shape[row_axis], rows)
         .map_err(|error| invalid(error.to_string()))?;
     scale_shape[column_axis] = scale_shape[column_axis].div_ceil(columns);
-    let scale_sharding = remap_fp8_rows(source, declaration.row_layout(), rows)
-        .and_then(|value| remap_linear_segments(&value, column_axis, columns, name))?;
+    let scale_sharding = if fp8.scale_encoding
+        == oi_kit_inference_checkpoint::BlockFp8ScaleEncoding::StaticBf16Pair
+    {
+        // Scalar calibration applies to every shard of a gate, up or down matrix.
+        MemberSharding::Replicated
+    } else {
+        remap_fp8_rows(source, declaration.row_layout(), rows)
+            .and_then(|value| remap_linear_segments(&value, column_axis, columns, name))?
+    };
     Ok(vec![
         source
             .clone()

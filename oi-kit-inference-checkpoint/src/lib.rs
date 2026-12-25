@@ -253,6 +253,11 @@ impl PackedWordGeometry {
 /// Physical encoding of the scale companion for an E4M3 block-FP8 matrix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockFp8ScaleEncoding {
+    /// A native U32 with BF16 activation and weight multipliers in the low and high
+    /// halves respectively. Each grouped projection partition uses one pair.
+    /// Round the input divided by its multiplier to E4M3 before the dot, then
+    /// multiply the FP32 sum by the activation and weight multipliers in order.
+    StaticBf16Pair,
     /// Floating-point inverse scales (F16, BF16, or F32 in an artifact).
     FloatingPoint,
     /// Unsigned exponent-only E8M0 inverse scales.
