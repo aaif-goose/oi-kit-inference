@@ -789,7 +789,7 @@ fn main() -> Result<()> {
             decoded_greedy_tokens,
         },
         timings: TimingReport {
-            scope: "wall timings cover graph construction and exact model-submission completion; logit readback and serialization are excluded",
+            scope: "wall timings cover graph construction, submission and logit evaluation; host readback and serialization are excluded",
             load_wall_seconds: load_wall.as_secs_f64(),
             warmup_runs: args.warmup_runs,
             warmup_wall_seconds: warmup_wall.as_secs_f64(),
@@ -882,6 +882,7 @@ fn run_probe(
     } else {
         session.prefill(backend, prompt)?.wait()?
     };
+    evaluate_logits(&prefill)?;
     let prefill_wall = prefill_started.elapsed();
     let before_decode = replay_activity();
     let (prefill_logits, vocab_size) = copy_logits(session, backend, &prefill)?;
@@ -915,6 +916,7 @@ fn run_probe(
         } else {
             session.decode(backend, token)?.wait()?
         };
+        evaluate_logits(&logits)?;
         let wall_elapsed = wall_started.elapsed();
         let (values, step_vocab_size) = copy_logits(session, backend, &logits)?;
         ensure!(
@@ -943,6 +945,14 @@ fn run_probe(
             .map(|observer| observer.activations)
             .unwrap_or_default(),
     })
+}
+
+// A submission can publish a lazy score tensor. Force its evaluation inside
+// the timed region, before the observation path copies scores to the host.
+fn evaluate_logits(output: &oi_kit_inference_backend_mlx::native::MlxModelOutput) -> Result<()> {
+    let logits = output.logits().context("missing local logits")?;
+    safemlx::transforms::eval([logits.as_array()])?;
+    Ok(())
 }
 
 fn copy_logits(

@@ -350,6 +350,10 @@ def convert_weights(weights, config, quant, *, prediction=False):
 def mistral3_model(config, weights):
     import transformers
 
+    if "moe" in config and "vision_encoder" in config:
+        from mistral3_weights import native_model
+
+        return native_model(config, weights, bindings.load)
     if config["model_type"] == "ministral3":
         from mistral3_weights import apply_static_fp8
 
@@ -415,6 +419,12 @@ def construct(config):
     if kind in publisher_sources.SOURCES:
         return publisher_sources.construct(kind, config)
     cfg = AutoConfig.for_model(kind, **config)
+    if kind == "mistral4":
+        from transformers.models.mistral4.modeling_mistral4 import Mistral4ForCausalLM
+
+        cfg._attn_implementation = "eager"
+        cfg._experts_implementation = "eager"
+        return Mistral4ForCausalLM(cfg)
     return AutoModelForCausalLM.from_config(
         cfg, attn_implementation="eager", experts_implementation="eager", dtype=torch.float32
     )
@@ -935,13 +945,15 @@ def load_model(path, family):
         "lfm3",
         "deepseek_v3",
         "glm4_moe_lite",
+        "mistral3",
         "gpt_oss",
     }:
         import gguf_text
 
         reader, tensors = read_gguf(path, sparse_rows=family == "lfm3")
         factors = tensors.pop("rope_freqs.weight", None) if family == "llama" else None
-        config, weights = gguf_text.translate(reader, tensors, family)
+        decoder = "mistral4" if family == "mistral3" else family
+        config, weights = gguf_text.translate(reader, tensors, decoder)
         if family in {"muse_glimmer", "muse_spark"}:
             return muse(
                 {"model_type": family, "text_config": config, "out_hidden_size": config["hidden_size"]},

@@ -166,6 +166,12 @@ fn run() -> Result<()> {
                 | "devstral-small2-fp8"
                 | "devstral2-fp8"
                 | "mistral-medium35-fp8"
+                | "mistral-small4-fp8"
+                | "mistral-large3-fp8"
+                | "mistral-large3-bf16"
+                | "mistral-small4-native"
+                | "mistral-small4-gguf-ud-q4-k-m"
+                | "mistral-large3-gguf-q4-k-m"
         )
         || matches!(
             recipe,

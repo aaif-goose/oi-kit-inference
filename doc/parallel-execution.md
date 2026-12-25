@@ -29,6 +29,7 @@ quantization, and residency request must still pass `inspect_model`.
 | Family | Axes | Executable combinations | Artifact notes |
 | --- | --- | --- | --- |
 | Llama / Mistral | TP, PP | TP, PP, TP+PP | SafeTensors and canonical GGUF |
+| Mistral Small 4 / Large 3 | TP, PP | TP, PP, TP+PP | Latent attention, routed experts and Pixtral stages. [Local rank validation](mistral-mla.md#numerical-validation) |
 | Ministral 3 / Mistral Small 3.2 | TP, PP | TP, PP, TP+PP | Causal decoder and Pixtral stages. [Local rank validation](mistral3-validation.md#parallel-and-controlled-execution) |
 | Qwen2 / Qwen3 dense | TP, PP | TP, PP, TP+PP | SafeTensors and canonical Qwen GGUF |
 | Qwen3 MoE | TP, PP, EP | TP, PP, EP, TP+PP, TP+EP, PP+EP, TP+PP+EP | SafeTensors and `qwen3moe` GGUF |

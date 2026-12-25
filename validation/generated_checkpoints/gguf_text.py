@@ -203,7 +203,7 @@ def translate(reader, tensors, family):
                     "sliding_attention": {"rope_type": "default", "rope_theta": meta["rope.freq_base_swa"]},
                 },
             )
-    elif family in ("deepseek_v3", "glm4_moe_lite"):
+    elif family in ("deepseek_v3", "glm4_moe_lite", "mistral4"):
         rope = meta["rope.dimension_count"]
         config.update(
             num_key_value_heads=heads,
@@ -244,6 +244,8 @@ def translate(reader, tensors, family):
             ffn_up_shexp="mlp.shared_experts.up_proj",
             ffn_down_shexp="mlp.shared_experts.down_proj",
         )
+        if family == "mistral4":
+            config["rope_parameters"]["llama_4_scaling_beta"] = meta.get("attention.temperature_scale", 0.1)
     elif family == "nemotron_h":
         pattern = "".join(
             "M"

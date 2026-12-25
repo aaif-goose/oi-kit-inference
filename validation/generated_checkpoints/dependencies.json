@@ -1,6 +1,18 @@
 {
   "rules": [
     {
+      "prefix": "oi-kit-inference-architectures/src/latent_moe/",
+      "all": true
+    },
+    {
+      "prefix": "oi-kit-inference-architectures/src/mistral_moe/",
+      "tags": ["mistral3-checkpoint"]
+    },
+    {
+      "prefix": "oi-kit-inference-architectures/src/pixtral/",
+      "tags": ["mistral3-checkpoint", "nemotron-labs-diffusion-checkpoint"]
+    },
+    {
       "path": "oi-kit-inference-backend-mlx/src/tensor/fractional_causal.metal",
       "tags": ["metal-fractional-attention"]
     },
@@ -35,6 +47,10 @@
     {
       "path": "oi-kit-inference-architectures/src/composite_partitioned.rs",
       "all": true
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/discovery/pixtral.rs",
+      "tags": ["mistral3-checkpoint", "nemotron-labs-diffusion-checkpoint"]
     },
     {
       "path": "oi-kit-inference-architectures/src/discovery/nemotron_labs_diffusion.rs",
@@ -203,6 +219,10 @@
     {
       "path": "validation/generated_checkpoints/publisher.py",
       "all": true
+    },
+    {
+      "path": "validation/generated_checkpoints/gguf_text.py",
+      "tags": ["gguf", "gguf-target", "mistral3-checkpoint"]
     },
     {
       "path": "oi-kit-inference-evaluation/fixtures/voicechat/sources.json",
@@ -531,6 +551,14 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-nn/src/arithmetic/routing_f32.h",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-nn/src/routing_selection.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-nn/src/multimodal.rs",
       "all": true
     },
@@ -619,6 +647,10 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/rms_f32_cascade.metal",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-backend-mlx/src/backend/nn/ordered_f32_rms_multi.metal",
       "all": true
     },
@@ -655,6 +687,10 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/independent_f32_projection.metal",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-backend-mlx/src/backend/nn/bf16_dense_tile.metal",
       "all": true
     },
@@ -688,7 +724,7 @@
     },
     {
       "path": "validation/generated_checkpoints/mistral3_weights.py",
-      "tags": ["static-e4m3"]
+      "tags": ["static-e4m3", "mistral3-checkpoint"]
     },
     {
       "path": "validation/mistral3_fp8.py",
@@ -1017,6 +1053,10 @@
       ]
     },
     {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/mistral_moe_gguf_layouts.json",
+      "tags": ["mistral3-checkpoint"]
+    },
+    {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/deepseek_v3_gguf_layouts.json",
       "tags": [
         "deepseek-v3-checkpoint"
@@ -1333,24 +1373,6 @@
       "tags": [
         "deepseek-v3-checkpoint",
         "deepseek-v4-checkpoint"
-      ]
-    },
-    {
-      "path": "oi-kit-inference-architectures/src/deepseek/mla_moe.rs",
-      "tags": [
-        "deepseek-v3-checkpoint"
-      ]
-    },
-    {
-      "path": "oi-kit-inference-architectures/src/deepseek/mla_moe_declarations.rs",
-      "tags": [
-        "deepseek-v3-checkpoint"
-      ]
-    },
-    {
-      "path": "oi-kit-inference-architectures/src/deepseek/mla_moe_specs.rs",
-      "tags": [
-        "deepseek-v3-checkpoint"
       ]
     },
     {

@@ -49,6 +49,12 @@ def inputs(directory, images):
 
 
 def reference_config(checkpoint):
+    if not (checkpoint / "config.json").exists():
+        from generated_checkpoints.mistral3_weights import native_config
+
+        config = transformers.Mistral3Config(**native_config(json.loads((checkpoint / "params.json").read_text())))
+        config._attn_implementation = "eager"
+        return config, False
     metadata = json.loads((checkpoint / "config.json").read_text())
     standalone = metadata["model_type"] == "ministral3"
     cls = transformers.Ministral3Config if standalone else transformers.Mistral3Config
@@ -148,6 +154,65 @@ def encoded_model(checkpoint, *, language_only=False, stream=False):
     return model
 
 
+def native_checkpoint(checkpoint, params, *, stream=False):
+    from generated_checkpoints.mistral3_weights import native_model
+    from safetensors.torch import load_file
+
+    index = checkpoint / "consolidated.safetensors.index.json"
+    files = json.loads(index.read_text())["weight_map"] if index.exists() else None
+    state = {}
+    for filename in sorted(set(files.values())) if files else ["consolidated.safetensors"]:
+        for key, tensor in load_file(checkpoint / filename).items():
+            if key in state or (files and files.get(key) != filename):
+                raise ValueError(f"duplicate or misindexed tensor {key}")
+            state[key] = tensor
+    if files and files.keys() != state.keys():
+        raise ValueError("incomplete native checkpoint")
+    return native_model(params, state, stream=stream)
+
+
+def routed_gguf_text(reader, tensors):
+    # The shared converter restores absorbed KV projections and concatenates
+    # split expert banks in the publisher's gate/up order.
+    sys.path.insert(0, str(Path(__file__).parent / "generated_checkpoints"))
+    from gguf_text import translate
+
+    _, weights = translate(reader, tensors, "mistral4")
+    return {key.replace("model.", "model.language_model.", 1): value for key, value in weights.items()}
+
+
+def streamed_gguf_experts(tensors):
+    """Map fused or separate GGUF expert banks without expanding inactive experts."""
+    from generated_checkpoints.mistral3_weights import ExpertBank
+    from gguf_fp32_reference import decode_fp32
+
+    def decode(parts, index):
+        rows = []
+        for tensor in parts:
+            view = tensor._replace(shape=tensor.shape[:-1], data=tensor.data[index])
+            rows.append(torch.from_numpy(decode_fp32(view)))
+        return torch.cat(rows) if len(rows) > 1 else rows[0]
+
+    banks = {}
+    for key in list(tensors):
+        if not key.endswith(".ffn_down_exps.weight"):
+            continue
+        prefix, layer, _ = key.split(".", 2)
+        if prefix != "blk" or not layer.isdecimal():
+            raise ValueError(f"invalid GGUF expert key {key}")
+        source = f"blk.{layer}.ffn_"
+        gate = ["gate_up"] if source + "gate_up_exps.weight" in tensors else ["gate", "up"]
+        for field, names in [("gate_up_proj", gate), ("down_proj", ["down"])]:
+            parts = [tensors.pop(source + name + "_exps.weight") for name in names]
+            (width, height, count), = {tuple(map(int, t.shape)) for t in parts}
+            dest = f"model.language_model.layers.{layer}.mlp.experts.{field}"
+            banks[dest] = ExpertBank((count, height * len(parts), width),
+                                     lambda index, parts=parts: decode(parts, index))
+    if tensors:
+        raise ValueError(f"unbound GGUF expert tensors: {list(tensors)[:4]}")
+    return banks
+
+
 def converted_model(checkpoint, directory, *, stream=False):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "oi-kit-inference-evaluation/scripts"))
     from gguf_fp32_reference import decode_fp32, open_pinned_gguf
@@ -161,9 +226,23 @@ def converted_model(checkpoint, directory, *, stream=False):
     pins = json.loads(Path(__file__).with_name("mistral3_gguf.json").read_text())
     weights = {}
     release = next(pin for pin in pins.values() if all((directory / f).is_file() for f in pin["files"]))
+    routed = not standalone and config.text_config.model_type == "mistral4"
+    raw, experts, metadata_reader = {}, {}, None
     for filename, digest in release["files"].items():
         vision = filename.startswith("mmproj")
-        for tensor in open_pinned_gguf(directory / filename, digest).tensors:
+        reader = open_pinned_gguf(directory / filename, digest)
+        if routed and not vision:
+            if metadata_reader is None:
+                metadata_reader = reader
+            for tensor in reader.tensors:
+                if tensor.name in raw or tensor.name in experts:
+                    raise ValueError(f"duplicate tensor {tensor.name}")
+                if stream and tensor.name.endswith("_exps.weight"):
+                    experts[tensor.name] = tensor
+                else:
+                    raw[tensor.name] = torch.from_numpy(decode_fp32(tensor))
+            continue
+        for tensor in reader.tensors:
             if tensor.name == "v.token_embd.img_break":
                 continue  # redundant marker vector, looked up in token_embd
             source = source_name(tensor.name, vision)
@@ -183,9 +262,16 @@ def converted_model(checkpoint, directory, *, stream=False):
                 weights[key] = streamed_weight(model, key, decode)
             else:
                 weights[key] = decode()
+    if routed:
+        weights.update(routed_gguf_text(metadata_reader, raw))
     if not standalone and config.text_config.tie_word_embeddings and "lm_head.weight" not in weights:
         weights["lm_head.weight"] = weights["model.language_model.embed_tokens.weight"]
-    model.load_state_dict(weights, assign=True, strict=True)
+    if experts:
+        from generated_checkpoints.mistral3_weights import load_streamed
+
+        load_streamed(model, weights, streamed_gguf_experts(experts))
+    else:
+        model.load_state_dict(weights, assign=True, strict=True)
     # Nonpersistent rotary buffers must be initialized on CPU.
     for module in model.modules():
         if hasattr(module, "inv_freq") and module.inv_freq.is_meta:
@@ -193,7 +279,7 @@ def converted_model(checkpoint, directory, *, stream=False):
     return model
 
 
-def native_name(key):
+def native_name(key, *, routed=False):
     """Map a Transformers parameter to its publisher-native spelling."""
     names = {
         "embed_tokens.weight": "tok_embeddings.weight",
@@ -213,7 +299,38 @@ def native_name(key):
         "vision_tower": "vision_encoder",
     }
     path = key.removeprefix("model.").removeprefix("language_model.").removeprefix("model.")
+    if routed:
+        fields.update(q_a_proj="wq_a", q_b_proj="wq_b", kv_a_proj_with_mqa="wkv_a_with_mqa",
+                      kv_b_proj="wkv_b", q_a_layernorm="q_a_norm", kv_a_layernorm="kv_a_norm")
+        for group in ("shared_experts", "gate"):
+            path = path.replace(f".mlp.{group}.", f".{group}.")
     return names.get(path, ".".join(fields.get(part, part) for part in path.split(".")))
+
+
+def native_views(config, key, value):
+    """Expose native projection views of a Transformers weight or calibration tensor."""
+    text = config.get("text_config", config)
+    if ".mlp.experts." in key:
+        prefix, bank = key.split(".mlp.experts.")
+        root = prefix.removeprefix("language_model.model.") + ".experts"
+        suffix = "weight"
+        for ending, field in [("_activation_scale", "qscale_act"), ("_scale_inv", "qscale_weight")]:
+            if bank.endswith(ending):
+                bank, suffix = bank.removesuffix(ending), field
+                break
+        parts = {"gate_up_proj": ("w1", "w3"), "down_proj": ("w2",)}[bank]
+        if value.shape[0] != text["n_routed_experts"]:
+            raise ValueError(f"{key} has an unexpected number of experts")
+        for i, expert in enumerate(value):
+            views = expert.chunk(len(parts), 0) if suffix == "weight" else [expert.reshape(())] * len(parts)
+            for name, view in zip(parts, views, strict=True):
+                yield f"{root}.{i}.{name}.{suffix}", view
+        return
+    name = native_name(key, routed=text["model_type"] == "mistral4")
+    if key.endswith(("q_proj.weight", "k_proj.weight")):
+        head = (config["vision_config"] if name.startswith("vision_encoder.") else text)["head_dim"]
+        value = value.reshape(-1, 2, head // 2, value.shape[-1]).transpose(1, 2).reshape_as(value)
+    yield name, value
 
 
 def verify_native(checkpoint, directory):
@@ -237,16 +354,13 @@ def verify_native(checkpoint, directory):
     text = config.get("text_config", config)
     native = tensors(directory, "consolidated")
     hf = tensors(checkpoint, "model")
-    for key, target in hf.items():
-        source = native_name(key)
-        value = native.pop(source)
-        if key.endswith(("q_proj.weight", "k_proj.weight")):
-            head = (config["vision_config"] if source.startswith("vision_encoder.") else text)["head_dim"]
-            value = value.reshape(-1, head // 2, 2, value.shape[-1]).transpose(1, 2).reshape_as(target)
-        if value.shape != target.shape or value.dtype != target.dtype or not torch.equal(
-            value.contiguous().flatten().view(torch.uint8), target.flatten().view(torch.uint8)
-        ):
-            raise ValueError(f"{source} differs from {key}")
+    for key, tensor in hf.items():
+        for source, target in native_views(config, key, tensor):
+            value = native.pop(source)
+            if value.shape != target.shape or value.dtype != target.dtype or not torch.equal(
+                value.flatten().view(torch.uint8), target.contiguous().flatten().view(torch.uint8)
+            ):
+                raise ValueError(f"{source} differs from {key}")
     calibration = {
         f"layers.{i}.attention.{field}_fake_quantizer.qscale_act"
         for i in range(text["num_hidden_layers"]) for field in "qkv"
@@ -302,12 +416,13 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--gguf", type=Path)
     parser.add_argument("--stream-fp8", action="store_true", help="widen one static FP8 projection at a time")
-    parser.add_argument("--stream-packed", action="store_true", help="decode one GGUF or affine MLX projection at a time")
+    parser.add_argument("--stream-packed", action="store_true", help="decode selected native or GGUF experts, or one dense GGUF or MLX projection at a time")
     parser.add_argument("--compare", type=Path, help="directory containing both checkpoint_probe runs")
     parser.add_argument("--native", type=Path, help="verify the equivalent native export")
     args = parser.parse_args()
-    metadata = json.loads((args.checkpoint / "config.json").read_text())
-    language_only = metadata.get("vision_config") is None
+    native = not (args.checkpoint / "config.json").exists()
+    metadata = json.loads((args.checkpoint / ("params.json" if native else "config.json")).read_text())
+    language_only = not native and metadata.get("vision_config") is None
     cases = ("text",) if language_only else ("text", "images")
     if args.native:
         verify_native(args.checkpoint, args.native)
@@ -318,10 +433,12 @@ def main():
     quant = metadata.get("quantization_config") or {}
     if args.stream_fp8 and (args.gguf or quant.get("quant_method") != "fp8" or quant.get("dequantize")):
         parser.error("--stream-fp8 requires a static FP8 checkpoint")
-    if args.stream_packed and not (args.gguf or "quantization" in metadata):
-        parser.error("--stream-packed requires GGUF or affine MLX weights")
+    if args.stream_packed and not (args.gguf or native or "quantization" in metadata):
+        parser.error("--stream-packed requires GGUF, native or affine MLX weights")
     if args.gguf:
         model = converted_model(args.checkpoint, args.gguf, stream=args.stream_packed)
+    elif native:
+        model = native_checkpoint(args.checkpoint, metadata, stream=args.stream_packed)
     elif "quantization_config" in metadata or "quantization" in metadata:
         model = encoded_model(args.checkpoint, language_only=language_only, stream=args.stream_fp8 or args.stream_packed)
     else:

@@ -69,6 +69,7 @@ inputs for a run.
 | --- | --- | :---: | :---: | --- |
 | Llama / Mistral | text | yes | yes | full or sliding attention, tied or untied head |
 | Ministral 3 (3B, 8B, 14B), Devstral Small 2 (24B), Mistral Medium 3.5 (128B) | text, images | `mistral3` or consolidated | `mistral3` with matching Pixtral projector for images | causal YaRN decoder, static FP8 and interleaved images. [Validation by release](mistral3-validation.md) |
+| Mistral Small 4 119B, Large 3 675B | text, images | Small 4 Transformers and consolidated, Large 3 consolidated | `mistral4` or Large 3 Tekken `deepseek2` with matching Pixtral projector for images | softmax-routed MLA, static and block FP8. [Formats and validation](mistral-mla.md) |
 | Mistral Small 3.1 Base and Instruct, Small 3.2, Magistral Small 2509 (24B) | text, images | `mistral3` or consolidated | Tekken `llama` with matching Pixtral projector for images | ordinary RoPE, raw completion on Base and release-specific chat. [Validation by release](mistral3-validation.md) |
 | Devstral 2 (123B) | text | standalone `ministral3` or consolidated | Tekken `llama` | causal YaRN decoder with no image encoder or projector. [Validation by release](mistral3-validation.md) |
 | Phi-4 (original 14B) | text | `phi3` | `phi3` | fused QKV and gate/up projections, full-head RoPE; [validation](phi4-validation.md) |
@@ -104,12 +105,12 @@ inputs for a run.
 | PersonaPlex | realtime speech tokens | yes | no | transformed model layout, voice and text conditioning |
 | NemotronLabs VoiceChat | realtime PCM speech, text, transcription, tools | yes | `nemotron_voicechat`; explicit split component bundle and companion | single-device controlled/iterator session; [validation](voicechat-validation.md) |
 
-DeepSeek-V3/R1 and GLM-4.7-Flash share a retained MLA/MoE declaration for construction through
+DeepSeek-V3/R1, GLM-4.7-Flash, Mistral Small 4 and Large 3 share a retained MLA/MoE declaration for construction through
 `MlaMoeKernel::from_definition`, `from_parallel_definition` or
 `from_partition_definition`. `MlaMoeUnitFactory::from_definition` validates independent
 target/MTP unit construction without pinned target resources; complete kernels
 and external prediction preparation use its shared unit construction.
-`deepseek::mla_moe::project_parameters` selects physical formats while retaining logical
+`latent_moe::mla_moe::project_parameters` selects physical formats while retaining logical
 consumers, observation seams and target/MTP state identities. Prediction-extension
 plans retain their complete validated declaration before target projection.
 

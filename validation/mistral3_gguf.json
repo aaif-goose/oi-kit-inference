@@ -56,5 +56,31 @@
       "Q4_K_M/Mistral-Medium-3.5-128B-Q4_K_M-00003-of-00003.gguf": "3f4ddc0284d522e6f1a020eaa731eaf851d6708a26431773de7bba504227c2e5",
       "mmproj-F16.gguf": "494e993f80330f170ca6dd436db7a8f64cbc5617fcccf3e7d12564667114b272"
     }
+  },
+  "Mistral-Large-3-675B-Instruct-2512": {
+    "repo": "unsloth/Mistral-Large-3-675B-Instruct-2512-GGUF",
+    "revision": "922217b859d90a8d94088a1c900fdf03f8fd078e",
+    "files": {
+      "Q4_K_M/Mistral-Large-3-675B-Instruct-2512-Q4_K_M-00001-of-00009.gguf": "ea254f2894dcf155404ef3b4007b5e71153be48c400564e4e47450cd21f8402c",
+      "Q4_K_M/Mistral-Large-3-675B-Instruct-2512-Q4_K_M-00002-of-00009.gguf": "2e519a3abc4de1c1c65a626aca44ebb1ba6c321822d1b8400cca0627295f1b65",
+      "Q4_K_M/Mistral-Large-3-675B-Instruct-2512-Q4_K_M-00003-of-00009.gguf": "ed86b48f96602037d75f23a2482ad501bb7828e2c6557f29238509921e8e2f57",
+      "Q4_K_M/Mistral-Large-3-675B-Instruct-2512-Q4_K_M-00004-of-00009.gguf": "fce9874590baf7588e8e0ca39e97a237ce278450cff6ad91671493ea05051113",
+      "Q4_K_M/Mistral-Large-3-675B-Instruct-2512-Q4_K_M-00005-of-00009.gguf": "ff6a970c9b7e245105e686d0dcee6699b25555992d3176a11b672882fdf9923b",
+      "Q4_K_M/Mistral-Large-3-675B-Instruct-2512-Q4_K_M-00006-of-00009.gguf": "a5b3839cf5ec1d51386dbff2075fb26dae89afa5eaacc78802e438b30e060c9e",
+      "Q4_K_M/Mistral-Large-3-675B-Instruct-2512-Q4_K_M-00007-of-00009.gguf": "d5b47b3c0e7e4e5b5c2c278af24bb6a49aa2305ea90f15265b6167851ed0f860",
+      "Q4_K_M/Mistral-Large-3-675B-Instruct-2512-Q4_K_M-00008-of-00009.gguf": "52f745e70d42885edfbf26f27af424d10937e5bfdce274989c3fc440ccdb626c",
+      "Q4_K_M/Mistral-Large-3-675B-Instruct-2512-Q4_K_M-00009-of-00009.gguf": "7adc0f05a49fa22b20798dcb44d9d9fd5fbd8696afb3cc1c77f64bf5a2a89b9e",
+      "mmproj-F16.gguf": "c52de3112524eef4f254ca73df21ad0e61aed2e772f4322f657d296b7e040c50"
+    }
+  },
+  "Mistral-Small-4-119B-2603": {
+    "repo": "unsloth/Mistral-Small-4-119B-2603-GGUF",
+    "revision": "bd93c721735aa32c035c0f19e738cb3371fd56ff",
+    "files": {
+      "UD-Q4_K_M/Mistral-Small-4-119B-2603-UD-Q4_K_M-00001-of-00003.gguf": "fd3cc46082e4e64eb623eea4611b02583d1de4c20a59411bf1820925d5117dfe",
+      "UD-Q4_K_M/Mistral-Small-4-119B-2603-UD-Q4_K_M-00002-of-00003.gguf": "f357d8dc029824fa4515ae60d7a8b7e108546763614f16c00a1b4ea0cd94145c",
+      "UD-Q4_K_M/Mistral-Small-4-119B-2603-UD-Q4_K_M-00003-of-00003.gguf": "9dc960d67fb1ef23029d24878b4cf6c63b743ab26cf9137402549591bd770c50",
+      "mmproj-F16.gguf": "8afb53096537664e248a0b4a9240c25677bb0f8a8cb5a5aad3cd1d608776a4e7"
+    }
   }
 }

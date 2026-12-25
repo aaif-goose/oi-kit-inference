@@ -131,6 +131,18 @@ pub(super) fn fixture_pattern(index: usize, tensor_index: usize) -> u32 {
     mixed ^ (mixed >> 16)
 }
 
+pub(super) fn mistral_controls(tokens: &mut [String]) {
+    for (i, s) in [
+        (1, "<s>"),
+        (2, "</s>"),
+        (10, "[IMG]"),
+        (12, "[IMG_BREAK]"),
+        (13, "[IMG_END]"),
+    ] {
+        tokens[i] = s.into();
+    }
+}
+
 pub(super) fn vocabulary() -> Vec<String> {
     ["<unk>", "<s>", "</s>"]
         .into_iter()
@@ -385,16 +397,12 @@ pub(super) fn write_safetensors_groups(
     fs::create_dir(directory)?;
     fs::write(directory.join("config.json"), serde_json::to_vec(config)?)?;
     let mut tokens = vocabulary();
-    if matches!(config["model_type"].as_str(), Some("mistral3" | "ministral3")) {
-        for (i, s) in [
-            (1, "<s>"),
-            (2, "</s>"),
-            (10, "[IMG]"),
-            (12, "[IMG_BREAK]"),
-            (13, "[IMG_END]"),
-        ] {
-            tokens[i] = s.into();
-        }
+    if matches!(
+        config["model_type"].as_str(),
+        Some("mistral3" | "ministral3")
+    ) || config["vision_encoder"]["mm_projector_id"] == "patch_merge"
+    {
+        mistral_controls(&mut tokens);
     }
     write_fixture_tokenizer(directory, tokens)?;
 
