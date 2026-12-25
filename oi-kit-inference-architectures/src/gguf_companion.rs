@@ -13,6 +13,13 @@ use crate::configuration::{GgufArchitecturePlan, GgufModelConfig};
 /// Typed family geometry retained for one admitted media-projector companion.
 #[derive(Debug, Clone)]
 pub enum GgufMediaProjectorConfig {
+    /// Pixtral tower and routed decoder with independent source receipts.
+    MistralMoe {
+        /// Geometry of the combined model.
+        config: crate::latent_moe::MlaMoeArgs,
+        /// Exact Pixtral companion source.
+        vision: crate::pixtral::gguf::VisionGgufPlan,
+    },
     /// Content-backed Pixtral/projector companion over the same admitted text source.
     NemotronLabsDiffusion {
         /// Exact image and shared text equations.
@@ -272,6 +279,18 @@ pub(crate) fn resolve_media_projector(
     primary: &Checkpoint,
     projector: &Checkpoint,
 ) -> Result<GgufMediaProjectorPlan, String> {
+    if let GgufModelConfig::MlaMoe(args) = primary_plan.model() {
+        if args.layout == crate::latent_moe::config::MlaLayout::Mistral4 {
+            let (config, vision) = crate::mistral_moe::with_companion(args, primary, projector)?;
+            return Ok(GgufMediaProjectorPlan {
+                qwen_vision: None,
+                checkpoint: vision.checkpoint().clone(),
+                primary_tensor_mapping: primary_plan.tensor_mapping().to_vec(),
+                tensor_mapping: vision.mapping().to_vec(),
+                model: GgufMediaProjectorConfig::MistralMoe { config, vision },
+            });
+        }
+    }
     if let GgufModelConfig::NemotronLabsDiffusion(text) = primary_plan.model() {
         if text.config().is_causal() {
             let name = |c: &Checkpoint| {
@@ -468,6 +487,9 @@ fn canonical_projector_mapping(
     let mapping = match model {
         GgufMediaProjectorConfig::Lfm3Vl { projector, .. } => {
             projector.translated_outputs(str::to_owned)
+        }
+        GgufMediaProjectorConfig::MistralMoe { vision, .. } => {
+            return Ok(vision.mapping().to_vec())
         }
         GgufMediaProjectorConfig::NemotronLabsDiffusion { vision, .. } => {
             return Ok(vision.mapping().to_vec());

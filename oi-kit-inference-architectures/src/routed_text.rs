@@ -1206,7 +1206,7 @@ fn prepare_mla_moe_routed_text_architecture<B, S>(
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
 ) -> Result<
-    PreparedRoutedTextArchitecture<crate::deepseek::mla_moe::Model<B>>,
+    PreparedRoutedTextArchitecture<crate::latent_moe::mla_moe::Model<B>>,
     PreparedExecutionError,
 >
 where
@@ -1280,8 +1280,8 @@ where
     let source_architecture = text
         .uses_weight_transform()
         .then(|| {
-            let definition = crate::deepseek::mla_moe::project_parameters(args, &retained)?;
-            crate::deepseek::mla_moe::MlaMoeKernel::<B>::from_definition(
+            let definition = crate::latent_moe::mla_moe::project_parameters(args, &retained)?;
+            crate::latent_moe::mla_moe::MlaMoeKernel::<B>::from_definition(
                 args.clone(),
                 definition,
                 context,
@@ -1293,10 +1293,10 @@ where
     let selected_args = crate::replicated_text::selected_mla_moe_args(args, &text)
         .map_err(PreparedExecutionError::architecture)?;
     let prompt_cache_architecture_identity =
-        crate::deepseek::mla_moe_architecture_fingerprint(&selected_args);
+        crate::latent_moe::mla_moe_architecture_fingerprint(&selected_args);
     let definition = crate::replicated_text::executable_component(&text)
         .map_err(PreparedExecutionError::architecture)?;
-    let architecture = crate::deepseek::mla_moe::MlaMoeKernel::<B>::from_definition(
+    let architecture = crate::latent_moe::mla_moe::MlaMoeKernel::<B>::from_definition(
         selected_args,
         definition,
         context,
@@ -3042,7 +3042,7 @@ fn derive_routed_text_requirements(
         Lfm2(&'a crate::lfm2::ModelArgs),
         KimiLinear(&'a crate::kimi_linear::ModelArgs),
         QwenHybrid(&'a crate::qwen::hybrid::HybridConfig),
-        MlaMoe(&'a crate::deepseek::MlaMoeArgs),
+        MlaMoe(&'a crate::latent_moe::MlaMoeArgs),
         DeepSeekV4(&'a crate::deepseek::V4Args),
     }
     let family = match (
@@ -3176,7 +3176,7 @@ fn derive_routed_text_requirements(
             .map_err(oi_kit_inference_nn::Error::backend),
         Family::QwenHybrid(args) => crate::qwen::hybrid::block::expert_bank_specs(args)
             .map(|banks| banks.into_keys().collect::<Vec<_>>()),
-        Family::MlaMoe(args) => crate::deepseek::mla_moe::expert_bank_specs(args)
+        Family::MlaMoe(args) => crate::latent_moe::mla_moe::expert_bank_specs(args)
             .map(|banks| banks.into_keys().collect::<Vec<_>>()),
         Family::DeepSeekV4(args) => crate::deepseek::v4::expert_bank_specs(args)
             .map(|banks| banks.into_keys().collect::<Vec<_>>()),
@@ -3329,7 +3329,7 @@ fn derive_routed_text_requirements(
         ),
         Family::MlaMoe(args) => (
             crate::replicated_text::mla_moe_replicated_text_requirements(inspection, args),
-            crate::deepseek::mla_moe_expert_realization_plan(args, None, replicated_rank)
+            crate::latent_moe::mla_moe_expert_realization_plan(args, None, replicated_rank)
                 .map_err(|error| RoutedTextRequirementsError::Invalid(error.to_string()))
                 .and_then(|plan| {
                     plan.ok_or_else(|| {
@@ -3338,8 +3338,12 @@ fn derive_routed_text_requirements(
                         )
                     })
                 }),
-            crate::deepseek::mla_moe_expert_residency_catalog(recipe_source.as_ref(), args, None)
-                .map_err(RoutedTextRequirementsError::Invalid),
+            crate::latent_moe::checkpoint::mla_moe_expert_residency_catalog(
+                recipe_source.as_ref(),
+                args,
+                None,
+            )
+            .map_err(RoutedTextRequirementsError::Invalid),
         ),
         Family::DeepSeekV4(args) => (
             crate::replicated_text::deepseek_v4_replicated_text_requirements(inspection, args),

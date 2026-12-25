@@ -1,6 +1,5 @@
 //! Portable image sizing, normalization, patch packing, and token placement policy.
-use super::FamilyConfig;
-use crate::decoder::Config;
+use super::ImageConfiguration;
 use oi_kit_inference_media::{
     image::{
         normalize_rgb8, resize_and_normalize_rgb8_cubic, resize_rgb8_antialiased_bicubic,
@@ -115,20 +114,20 @@ impl ImageProcessor {
     }
     /// Checks the optional Pixtral processor against the selected tower and marker policy.
     pub(crate) fn from_sidecar(
-        config: &FamilyConfig,
+        config: &impl ImageConfiguration,
         sidecar: Option<&[u8]>,
         preprocessor: Option<&[u8]>,
     ) -> Result<Self, ImagePreparationError> {
-        let vision = config
-            .vision
-            .as_ref()
-            .ok_or_else(|| ImagePreparationError::invalid("missing Pixtral geometry"))?;
+        let config = config
+            .image_config()
+            .map_err(|e| ImagePreparationError::invalid(e.to_string()))?;
+        let vision = &config.vision;
         let limit = vision.image_size as u32;
-        if !config.is_causal() {
-            return Self::new(config, 1400.min(limit));
+        if !config.causal {
+            return Self::new(&config, 1400.min(limit));
         }
         let Some(bytes) = sidecar else {
-            return Self::new(config, limit);
+            return Self::new(&config, limit);
         };
         let metadata: serde_json::Value = serde_json::from_slice(bytes)
             .map_err(|e| ImagePreparationError::invalid(e.to_string()))?;
@@ -163,16 +162,17 @@ impl ImageProcessor {
         {
             return Err(invalid());
         }
-        Self::new(config, edge)
+        Self::new(&config, edge)
     }
     /// Selects an explicit processor extent bounded by the rotary table.
-    pub fn new(config: &FamilyConfig, longest_edge: u32) -> Result<Self, ImagePreparationError> {
-        config
-            .validate_config()
+    pub fn new(
+        config: &impl ImageConfiguration,
+        longest_edge: u32,
+    ) -> Result<Self, ImagePreparationError> {
+        let config = config
+            .image_config()
             .map_err(|e| ImagePreparationError::invalid(e.to_string()))?;
-        let vision = config.vision.as_ref().ok_or_else(|| {
-            ImagePreparationError::invalid("text artifact has no image processor")
-        })?;
+        let vision = &config.vision;
         if vision.num_channels != 3 || longest_edge == 0 || longest_edge > vision.image_size as u32
         {
             return Err(ImagePreparationError::invalid(
@@ -183,7 +183,7 @@ impl ImageProcessor {
             patch: vision.patch_size as u32,
             merge: config.spatial_merge_size,
             longest_edge,
-            causal: config.is_causal(),
+            causal: config.causal,
             tower_extent: vision.image_size as u32,
         })
     }

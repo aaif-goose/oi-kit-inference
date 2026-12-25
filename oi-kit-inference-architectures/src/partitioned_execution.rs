@@ -680,6 +680,14 @@ fn composite_partitioned_state_layout(
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "composite artifact has no normalized family configuration".to_owned())?;
     match config {
+        crate::replicated_text::CompositeConfig::MistralMoe(args) => {
+            let parameters =
+                crate::mistral_moe::composite::parameters(args).map_err(|e| e.to_string())?;
+            let layout = derive_partitioned_local_layout(&parameters, rank)?;
+            let geometry = crate::latent_moe::parallel::mla_moe_local_geometry(args, &layout)
+                .map_err(|e| e.to_string())?;
+            Ok(geometry.state_layout().clone())
+        }
         crate::replicated_text::CompositeConfig::NemotronLabsDiffusion(args) => {
             let parameters =
                 crate::nemotron_labs_diffusion::parallel::composite_parameter_description(args)
@@ -982,10 +990,10 @@ fn direct_partitioned_state_layout(
         }
         (Some(crate::configuration::SafetensorsModelConfig::MlaMoe(args)), None)
         | (None, Some(crate::configuration::GgufModelConfig::MlaMoe(args))) => {
-            let parameters = crate::deepseek::parallel::mla_moe_parameter_description(args)
+            let parameters = crate::latent_moe::parallel::mla_moe_parameter_description(args)
                 .map_err(|error| error.to_string())?;
             let layout = derive_partitioned_local_layout(&parameters, rank)?;
-            crate::deepseek::parallel::mla_moe_local_geometry(args, &layout)
+            crate::latent_moe::parallel::mla_moe_local_geometry(args, &layout)
                 .map(|geometry| Some(geometry.state_layout().clone()))
                 .map_err(|error| error.to_string())
         }
@@ -5056,7 +5064,7 @@ where
         );
     }
 
-    let extension = <crate::deepseek::mla_moe::Model<B> as crate::prediction_extension::MaterializedPredictionTarget<B>>::pair_prediction_extension(extension)
+    let extension = <crate::latent_moe::mla_moe::Model<B> as crate::prediction_extension::MaterializedPredictionTarget<B>>::pair_prediction_extension(extension)
         .map_err(PreparedExecutionError::architecture)?;
     let expected = crate::routed_text::routed_text_requirements(inspection)
         .map_err(PreparedExecutionError::architecture)?;
@@ -5099,7 +5107,7 @@ where
         selected,
         store,
         context,
-        PredictionFamilyRoutedPartitionVisitor::<B, crate::deepseek::mla_moe::Model<B>, M, _> {
+        PredictionFamilyRoutedPartitionVisitor::<B, crate::latent_moe::mla_moe::Model<B>, M, _> {
             extension,
             visitor,
             marker: PhantomData,
@@ -5933,7 +5941,7 @@ where
 #[allow(clippy::too_many_arguments)]
 fn prepare_mla_moe_routed_partition<B, S, V>(
     effective_model_type: String,
-    selected_args: crate::deepseek::MlaMoeArgs,
+    selected_args: crate::latent_moe::MlaMoeArgs,
     selected: SelectedPartitionedAdmission<SelectedRoutedTextRealization, RoutedTextRequirements>,
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
@@ -5947,7 +5955,7 @@ where
     S: oi_kit_inference_runtime::LayerRuntimeState<B>,
     S::LayerState: oi_kit_inference_nn::CompressedAttentionCache<B::Tensor>
         + oi_kit_inference_runtime::RuntimeStateComponents<B>,
-    V: FamilyRoutedPartitionVisitor<B, S, crate::deepseek::mla_moe::Model<B>>,
+    V: FamilyRoutedPartitionVisitor<B, S, crate::latent_moe::mla_moe::Model<B>>,
 {
     if selected_args.num_nextn_predict_layers != 0 || !selected_args.has_sparse_moe_layers() {
         return Err(PreparedExecutionError::Architecture(
@@ -5992,14 +6000,15 @@ where
             "MLA/MoE admission names a different execution group".into(),
         ));
     }
-    let local = crate::deepseek::parallel::mla_moe_local_geometry(&selected_args, &layout)
+    let local = crate::latent_moe::parallel::mla_moe_local_geometry(&selected_args, &layout)
         .map_err(PreparedExecutionError::architecture)?;
-    let plan = crate::deepseek::mla_moe_expert_realization_plan(&selected_args, Some(&local), rank)
-        .map_err(PreparedExecutionError::mechanism)?
-        .ok_or_else(|| {
-            PreparedExecutionError::Architecture("MLA/MoE partition has no routed units".into())
-        })?;
-    let geometry = crate::deepseek::mla_moe_partition_local_geometry(
+    let plan =
+        crate::latent_moe::mla_moe_expert_realization_plan(&selected_args, Some(&local), rank)
+            .map_err(PreparedExecutionError::mechanism)?
+            .ok_or_else(|| {
+                PreparedExecutionError::Architecture("MLA/MoE partition has no routed units".into())
+            })?;
+    let geometry = crate::latent_moe::parallel::mla_moe_partition_local_geometry(
         &selected_args,
         &layout,
         [(owned.group().as_str(), owned.units())],
@@ -6017,31 +6026,34 @@ where
             &complete_state,
             &state_plan,
             geometry,
-            crate::deepseek::mla_moe::TargetBoundarySchema::from_args(&selected_args),
+            crate::latent_moe::mla_moe::TargetBoundarySchema::from_args(&selected_args),
         )
         .map_err(PreparedExecutionError::architecture)?;
-    crate::deepseek::MlaMoePartitionLocalFoundation::from_partition(&selected_args, &partition)
-        .map_err(PreparedExecutionError::architecture)?;
+    crate::latent_moe::parallel::MlaMoePartitionLocalFoundation::from_partition(
+        &selected_args,
+        &partition,
+    )
+    .map_err(PreparedExecutionError::architecture)?;
     let source_architecture = if selected.base().text().uses_weight_transform() {
         let source_args =
             crate::replicated_text::source_mla_moe_args(&selected_args, selected.base().text())
                 .map_err(PreparedExecutionError::architecture)?;
         let source_definition =
-            crate::deepseek::mla_moe::project_parameters(&source_args, &retained)
+            crate::latent_moe::mla_moe::project_parameters(&source_args, &retained)
                 .map_err(PreparedExecutionError::architecture)?;
         let source_parameters = source_definition.parameters().clone();
         let source_layout =
             derive_partitioned_transform_source_layout(&source_parameters, &parameters, rank)
                 .map_err(PreparedExecutionError::architecture)?;
         let source_local =
-            crate::deepseek::parallel::mla_moe_local_geometry(&source_args, &source_layout)
+            crate::latent_moe::parallel::mla_moe_local_geometry(&source_args, &source_layout)
                 .map_err(PreparedExecutionError::architecture)?;
         if source_local.state_layout() != &complete_state {
             return Err(PreparedExecutionError::architecture(
                 "routed MLA/MoE transform source changed local state geometry",
             ));
         }
-        let source_plan = crate::deepseek::mla_moe_expert_realization_plan(
+        let source_plan = crate::latent_moe::mla_moe_expert_realization_plan(
             &source_args,
             Some(&source_local),
             rank,
@@ -6050,7 +6062,7 @@ where
         .ok_or_else(|| {
             PreparedExecutionError::architecture("MLA/MoE source partition has no routed units")
         })?;
-        let source_geometry = crate::deepseek::mla_moe_partition_local_geometry(
+        let source_geometry = crate::latent_moe::parallel::mla_moe_partition_local_geometry(
             &source_args,
             &source_layout,
             [(owned.group().as_str(), owned.units())],
@@ -6066,15 +6078,15 @@ where
                 &complete_state,
                 &state_plan,
                 source_geometry,
-                crate::deepseek::mla_moe::TargetBoundarySchema::from_args(&source_args),
+                crate::latent_moe::mla_moe::TargetBoundarySchema::from_args(&source_args),
             )
             .map_err(PreparedExecutionError::architecture)?;
-        crate::deepseek::MlaMoePartitionLocalFoundation::from_partition(
+        crate::latent_moe::parallel::MlaMoePartitionLocalFoundation::from_partition(
             &source_args,
             &source_partition,
         )
         .map_err(PreparedExecutionError::architecture)?;
-        let mut source = crate::deepseek::mla_moe::MlaMoeKernel::<B>::from_partition_definition(
+        let mut source = crate::latent_moe::mla_moe::MlaMoeKernel::<B>::from_partition_definition(
             source_args,
             source_definition,
             source_local,
@@ -6087,14 +6099,15 @@ where
     } else {
         None
     };
-    let mut architecture = crate::deepseek::mla_moe::MlaMoeKernel::<B>::from_partition_definition(
-        selected_args,
-        definition,
-        local,
-        &partition,
-        context,
-    )
-    .map_err(PreparedExecutionError::mechanism)?;
+    let mut architecture =
+        crate::latent_moe::mla_moe::MlaMoeKernel::<B>::from_partition_definition(
+            selected_args,
+            definition,
+            local,
+            &partition,
+            context,
+        )
+        .map_err(PreparedExecutionError::mechanism)?;
     architecture
         .kernel_mut()
         .install_expert_realization(plan.clone());

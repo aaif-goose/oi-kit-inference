@@ -54,6 +54,7 @@ pub struct RoutedPlusShared<B: GroupedNeuralBackend + oi_kit_inference_nn::Distr
     expert_count: i32,
     pub router: B::Selector,
     pub experts: B::GatedProductGroups,
+    scales: Option<Box<crate::decoder::MlpFp8Scales<B::Tensor>>>,
     shared_gate: B::Linear,
     shared_up: B::Linear,
     shared_down: B::Linear,
@@ -74,6 +75,20 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Ro
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<Self, Error> {
         spec.logical_parameters()?;
+        let scales = if spec.shared.gate.format.arithmetic()
+            == oi_kit_inference_nn::LinearArithmetic::StaticE4M3
+        {
+            let [_, _, _, _, _, gate, up, down] = super::scales::names(layer);
+            let [gate, up, down] =
+                [gate, up, down].map(|pair| crate::decoder::StaticFp8Scales::new(pair, context));
+            Some(Box::new(crate::decoder::MlpFp8Scales {
+                gate: gate?,
+                up: up?,
+                down: down?,
+            }))
+        } else {
+            None
+        };
         let expert_count = spec.parameters.selector.selection().group_count();
         let router = B::top_k_group_selector(spec.parameters.selector, context)?;
         let experts = B::grouped_gated_product(spec.parameters.experts, context)?;
@@ -82,6 +97,7 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Ro
             expert_count,
             router,
             experts,
+            scales,
             shared_gate: B::linear(spec.shared.gate, context)?,
             shared_up: B::linear(spec.shared.up, context)?,
             shared_down: B::linear(spec.shared.down, context)?,
@@ -425,11 +441,34 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Ro
         instrumentation: &mut crate::decoder::ComponentInstrumentation<'_, B::Tensor>,
     ) -> Result<B::Tensor, Error> {
         let input = instrumentation.apply("input", input.clone())?;
-        let gate = self.shared_gate.forward(&input, context)?;
-        let up = self.shared_up.forward(&input, context)?;
-        let units = B::gated_product(gate, up, self.shared_policy, context)?;
+        let (gate, up) = if let Some(scales) = &self.scales {
+            (
+                scales
+                    .gate
+                    .project(&mut self.shared_gate, &input, context)?,
+                scales.up.project(&mut self.shared_up, &input, context)?,
+            )
+        } else {
+            (
+                self.shared_gate.forward(&input, context)?,
+                self.shared_up.forward(&input, context)?,
+            )
+        };
+        let units =
+            if self.scales.is_some() && self.shared_policy == GatedProductPolicy::ordinary_silu() {
+                B::eager_f32_silu(gate, context)?.multiply(&up, context)?
+            } else {
+                B::gated_product(gate, up, self.shared_policy, context)?
+            };
         let units = instrumentation.apply("units", units)?;
-        instrumentation.project::<B>("write_input", &mut self.shared_down, &units, None, context)
+        instrumentation.project_scaled::<B>(
+            "write_input",
+            &mut self.shared_down,
+            &units,
+            self.scales.as_ref().map(|s| &s.down),
+            None,
+            context,
+        )
     }
 }
 

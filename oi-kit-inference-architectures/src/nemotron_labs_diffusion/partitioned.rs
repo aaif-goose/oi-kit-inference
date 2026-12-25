@@ -105,28 +105,7 @@ fn decode<T: Tensor>(
     Ok((invocation, values[1], precision_from_code(values[2])?))
 }
 
-pub(crate) fn precision_code<T: Tensor>(tensor: &T) -> Result<i32, Error> {
-    match tensor.element_type() {
-        Some(oi_kit_inference_nn::TensorElementType::F32) => Ok(0),
-        Some(oi_kit_inference_nn::TensorElementType::F16) => Ok(1),
-        Some(oi_kit_inference_nn::TensorElementType::Bf16) => Ok(2),
-        _ => Err(Error::backend(
-            "unsupported shared-backbone activation precision",
-        )),
-    }
-}
-pub(crate) fn precision_from_code(
-    code: i32,
-) -> Result<oi_kit_inference_nn::TensorElementType, Error> {
-    match code {
-        0 => Ok(oi_kit_inference_nn::TensorElementType::F32),
-        1 => Ok(oi_kit_inference_nn::TensorElementType::F16),
-        2 => Ok(oi_kit_inference_nn::TensorElementType::Bf16),
-        _ => Err(Error::backend(
-            "invalid shared-backbone activation precision",
-        )),
-    }
-}
+use crate::transport::{precision_code, precision_from_code};
 /// Prepared residual ingress and request-local visibility.
 pub struct PreparedPartitionInvocation<T: 'static> {
     /// Owned residual ingress, ready for the ordinary partition driver.

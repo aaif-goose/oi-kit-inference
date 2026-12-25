@@ -13,9 +13,9 @@ pub mod input;
 pub mod model;
 pub mod parallel;
 pub mod partitioned;
-pub mod processing;
+pub use crate::pixtral::processing;
 pub mod tokenizer;
-pub mod vision;
+pub use crate::pixtral::vision;
 pub mod vision_gguf;
 
 pub use checkpoint::{canonical_parameter_name, safetensors_plan, source_recipes};

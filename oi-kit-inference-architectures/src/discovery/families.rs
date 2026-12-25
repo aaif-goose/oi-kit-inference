@@ -11,6 +11,7 @@ pub(super) fn gguf_composite(
 ) {
     use crate::gguf_companion::GgufMediaProjectorConfig as C;
     match config {
+        C::MistralMoe { config, .. } => mla_moe(g, config),
         C::NemotronLabsDiffusion { config, .. } => {
             super::nemotron_labs_diffusion::describe(g, config)
         }
@@ -1240,7 +1241,7 @@ pub(super) fn nemotron(g: &mut Builder, declaration: &crate::nemotron_h::Declara
     }
 }
 
-fn mla_moe(g: &mut Builder, c: &crate::deepseek::MlaMoeArgs) {
+fn mla_moe(g: &mut Builder, c: &crate::latent_moe::MlaMoeArgs) {
     let statics = &c.parameters().statics;
     let width = statics.embedding_spec().dimensions as usize;
     let mut previous = declared_static_input(g, statics);
@@ -1251,6 +1252,9 @@ fn mla_moe(g: &mut Builder, c: &crate::deepseek::MlaMoeArgs) {
     }
     declared_static_output(g, &previous, statics);
     super::components::mla_moe::readout(g, c);
+    if let Some(image) = &c.image {
+        super::pixtral::describe(g, &image.vision, &image.projector);
+    }
     if c.num_nextn_predict_layers > 0 {
         super::components::mla_moe::prediction_scopes(g, c, &previous);
     }
@@ -1258,7 +1262,7 @@ fn mla_moe(g: &mut Builder, c: &crate::deepseek::MlaMoeArgs) {
 
 pub(super) fn mla_moe_unit(
     g: &mut Builder,
-    c: &crate::deepseek::MlaMoeArgs,
+    c: &crate::latent_moe::MlaMoeArgs,
     i: usize,
     path: &str,
     block: &str,
@@ -1273,7 +1277,7 @@ pub(super) fn mla_moe_unit(
         width,
         ArchitectureNodeKind::Attention,
     );
-    let spec = crate::deepseek::mla_moe_specs::attention_spec(c, &format!("{path}.self_attn"))
+    let spec = crate::latent_moe::specs::attention_spec(c, &format!("{path}.self_attn"))
         .expect("admitted MLA declaration");
     g.get_mut(&op).attention = Some(AttentionAttributes {
         mechanism: Some(AttentionMechanism::Latent),
@@ -1296,7 +1300,7 @@ pub(super) fn mla_moe_unit(
         ArchitectureNodeKind::FeedForward,
     );
     super::components::mla_moe::unit(g, c, i, path, &op, &ff);
-    if c.layer_schedule.get(i) != Some(&crate::deepseek::LayerPolicy::DenseMlp) {
+    if c.layer_schedule.get(i) != Some(&crate::latent_moe::LayerPolicy::DenseMlp) {
         let attrs = moe(
             c.n_routed_experts,
             c.num_experts_per_tok,
@@ -1325,7 +1329,7 @@ pub(super) fn mla_moe_unit(
                 )),
                 residual_scale: Some(ComponentScalar::new(1.0)),
             },
-            crate::deepseek::mla_moe::expert_bank_spec(c, i),
+            crate::latent_moe::mla_moe::expert_bank_spec(c, i),
         );
         super::components::mla_moe::shared_units(g, c, i, path, &ff);
     }

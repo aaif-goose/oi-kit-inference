@@ -154,7 +154,7 @@ impl crate::SelectedPreparation {
                 ));
             };
             let local =
-                crate::deepseek::parallel::mla_moe_local_geometry(args, parameters.layout())
+                crate::latent_moe::parallel::mla_moe_local_geometry(args, parameters.layout())
                     .map_err(|error| invalid(error.to_string()))?;
             let args = local.args();
             (

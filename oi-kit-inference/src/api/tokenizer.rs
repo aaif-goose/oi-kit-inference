@@ -96,11 +96,17 @@ pub(crate) fn load_tokenizer_for_model_type(
                 oi_kit_inference_text::tiktoken::load_tekken(model_dir)?
             };
             let path = oi_kit_inference_checkpoint::safetensors::configuration_path(model_dir);
-            use oi_kit_inference_architectures::nemotron_labs_diffusion::{tokenizer, FamilyConfig};
-            let config = FamilyConfig::from_hf_json(&std::fs::read(path)?)
+            use oi_kit_inference_architectures::configuration::{resolve_model_config,SafetensorsModelConfig};
+            use oi_kit_inference_architectures::decoder::Config;
+            let resolved=resolve_model_config(&serde_json::from_slice(&std::fs::read(path)?)?)
                 .map_err(|error| TextMetadataError::TokenizerConfiguration(error.to_string()))?;
+            let size=match resolved.architecture.model(){
+                SafetensorsModelConfig::MlaMoe(args)=>args.vocab_size,
+                SafetensorsModelConfig::NemotronLabsDiffusion(config)=>config.vocabulary_size(),
+                _=>return Err(TextMetadataError::TokenizerConfiguration("mismatched Mistral tokenizer family".into())),
+            };
             let vocabulary = oi_kit_inference_text::tokenizer::token_id_vocabulary(&tokenizer);
-            tokenizer::validate_vocabulary(&config, &vocabulary)
+            oi_kit_inference_architectures::pixtral::tokenizer::validate_mistral(size as u64,&vocabulary)
                 .map_err(|error| TextMetadataError::TokenizerConfiguration(error.to_string()))?;
             Ok(tokenizer)
         }

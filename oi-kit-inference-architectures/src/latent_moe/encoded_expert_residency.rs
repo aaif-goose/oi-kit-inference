@@ -1,7 +1,7 @@
 //! Complete encoded expert units, including matching scale and bias selections.
 use oi_kit_inference_checkpoint::{recipe::RecipeCatalog, store::TensorSelection, LinearFormat};
 
-pub(super) fn unit_parameters<C: RecipeCatalog + ?Sized>(
+pub(crate) fn unit_parameters<C: RecipeCatalog + ?Sized>(
     catalog: &C,
     bank: &oi_kit_inference_checkpoint::expert::GatedProductExpertRecipes,
     outputs: &oi_kit_inference_runtime::ParameterBankRecipes,
@@ -72,9 +72,14 @@ pub(super) fn unit_parameters<C: RecipeCatalog + ?Sized>(
                 continue;
             };
             let mut recipe = recipe.clone();
-            if let Some(range) = intermediate.as_ref().filter(|_| suffix != "_global_scale") {
+            let static_pair = matches!(source_format,LinearFormat::E4M3BlockFp8(fp8) if fp8.scale_encoding==oi_kit_inference_checkpoint::BlockFp8ScaleEncoding::StaticBf16Pair);
+            if let Some(range) = intermediate
+                .as_ref()
+                .filter(|_| suffix != "_global_scale" && !(static_pair && suffix == "_scales"))
+            {
                 let companion = !suffix.is_empty();
                 let block = match source_format {
+                    LinearFormat::E4M3BlockFp8(_) if static_pair => 1,
                     LinearFormat::E4M3BlockFp8(fp8) => fp8.block_columns as usize,
                     LinearFormat::Affine(quant) => quant.group_size as usize,
                     LinearFormat::MxFp4 | LinearFormat::MxFp8 => 32,

@@ -57,3 +57,23 @@ pub(crate) fn prediction() -> ArchitectureGroupTransport {
         request_optional: false,
     }
 }
+
+use oi_kit_inference_nn::{Error, Tensor};
+pub(crate) fn precision_code<T: Tensor>(tensor: &T) -> Result<i32, Error> {
+    match tensor.element_type() {
+        Some(oi_kit_inference_nn::TensorElementType::F32) => Ok(0),
+        Some(oi_kit_inference_nn::TensorElementType::F16) => Ok(1),
+        Some(oi_kit_inference_nn::TensorElementType::Bf16) => Ok(2),
+        _ => Err(Error::backend("unsupported activation precision")),
+    }
+}
+pub(crate) fn precision_from_code(
+    code: i32,
+) -> Result<oi_kit_inference_nn::TensorElementType, Error> {
+    match code {
+        0 => Ok(oi_kit_inference_nn::TensorElementType::F32),
+        1 => Ok(oi_kit_inference_nn::TensorElementType::F16),
+        2 => Ok(oi_kit_inference_nn::TensorElementType::Bf16),
+        _ => Err(Error::backend("invalid activation precision")),
+    }
+}

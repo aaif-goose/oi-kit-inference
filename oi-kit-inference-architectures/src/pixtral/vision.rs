@@ -1,6 +1,6 @@
 //! Pixtral image blocks and the released spatial projector.
-use super::{FamilyConfig, PixtralConfig};
-use crate::decoder::{ComponentInstrumentation, Config};
+use super::{ImageConfig, ImageConfiguration, PixtralConfig};
+use crate::decoder::ComponentInstrumentation;
 use oi_kit_inference_nn::{
     Error, Index, LinearOperator, NeuralBackend, NormalizationOperator, Parameter, Parameterized,
     Tensor,
@@ -35,17 +35,15 @@ impl<T> ImageState<T> {
 impl<T: Tensor> ImageState<T> {
     /// Constructs parameter-free geometry for a downstream pipeline image owner.
     pub fn prepare(
-        config: &FamilyConfig,
+        config: &impl ImageConfiguration,
         grids: &[(i32, i32)],
         context: &T::Context,
     ) -> Result<ImageState<T>, Error> {
-        config.validate_config()?;
-        let eager_f32 = config.static_activations();
+        let config = config.image_config()?;
+        let arithmetic = config.vision.tower.arithmetic;
+        let eager_f32 = arithmetic.is_some();
         let merge = i32::try_from(config.spatial_merge_size).map_err(Error::backend)?;
-        let config = config
-            .vision
-            .as_ref()
-            .ok_or_else(|| Error::backend("text artifact has no Pixtral tower"))?;
+        let config = config.vision;
         if grids.is_empty()
             || grids.iter().any(|&(h, w)| {
                 h <= 0
@@ -100,10 +98,14 @@ impl<T: Tensor> ImageState<T> {
                         .collect();
                     for _ in 0..2 {
                         for &phase in &phases {
-                            let (sin, cos) = if eager_f32 {
-                                oi_kit_inference_nn::arithmetic::sin_cos(phase)
-                            } else {
-                                (phase.sin(), phase.cos())
+                            let (sin, cos) = match arithmetic {
+                                Some(specs::EagerF32::Vector) => {
+                                    oi_kit_inference_nn::arithmetic::vector_sin_cos(phase)
+                                }
+                                Some(specs::EagerF32::Paired) => {
+                                    oi_kit_inference_nn::arithmetic::sin_cos(phase)
+                                }
+                                None => (phase.sin(), phase.cos()),
                             };
                             cosine.push(cos);
                             sine.push(sin);
@@ -130,22 +132,16 @@ pub struct ImageEmbedding<B: NeuralBackend> {
     /// RMS normalization before image attention.
     pub ln_pre: B::Normalization,
     #[parameter(skip)]
-    config: FamilyConfig,
+    config: ImageConfig,
 }
 impl<B: NeuralBackend> ImageEmbedding<B> {
     /// Declares only the image ingress parameters.
     pub fn new(
-        config: &FamilyConfig,
+        config: &impl ImageConfiguration,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<Self, Error> {
-        config.validate_config()?;
-        let spec = config
-            .vision
-            .as_ref()
-            .ok_or_else(|| Error::backend("text artifact has no Pixtral tower"))?
-            .tower()
-            .embedding
-            .clone();
+        let config = config.image_config()?;
+        let spec = config.vision.tower().embedding.clone();
         Ok(Self {
             patch_weight: Parameter::unloaded(spec.weight, &spec.shape, context)?,
             ln_pre: B::normalization(spec.norm, context)?,
@@ -162,11 +158,7 @@ impl<B: NeuralBackend> ImageEmbedding<B> {
         if input.patches.dim(0) != state.cosine.dim(2) {
             return Err(Error::backend("Pixtral grids and packed patches disagree"));
         }
-        let vision = self
-            .config
-            .vision
-            .as_ref()
-            .expect("validated image embedding");
+        let vision = &self.config.vision;
         let element = self
             .patch_weight
             .as_ref()
@@ -217,25 +209,17 @@ pub struct ImageProjector<B: NeuralBackend> {
 impl<B: NeuralBackend> ImageProjector<B> {
     /// Declares only the terminal image projection parameters.
     pub fn new(
-        config: &FamilyConfig,
+        config: &impl ImageConfiguration,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<Self, Error> {
-        config.validate_config()?;
-        let spec = config
-            .projector()
-            .ok_or_else(|| Error::backend("text artifact has no spatial projector"))?
-            .as_ref()
-            .clone();
+        let config = config.image_config()?;
+        let spec = config.projector.as_ref().clone();
         Ok(Self {
             projector_norm: B::normalization(spec.norm, context)?,
             merger: B::linear(spec.merger, context)?,
             linear_1: B::linear(spec.first, context)?,
             linear_2: B::linear(spec.second, context)?,
-            config: config
-                .vision
-                .as_ref()
-                .expect("validated image projector")
-                .clone(),
+            config: config.vision.clone(),
             merge: spec.merge,
         })
     }

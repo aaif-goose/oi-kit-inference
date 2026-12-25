@@ -155,7 +155,7 @@ pub const fn gguf_composite_artifact_plan(
     use GgufMediaProjectorRequirement::{NotApplicable, Optional, Required};
 
     let (model_modalities, projector_modalities, projector_requirement) = match architecture {
-        GgufArchitecture::NemotronLabsDiffusion => (
+        GgufArchitecture::Mistral4 | GgufArchitecture::NemotronLabsDiffusion => (
             InputModalities::TEXT,
             Some(InputModalities {
                 text: true,
@@ -607,6 +607,7 @@ pub fn prepared_safetensors_capabilities(
             ),
             SafetensorsModelConfig::MlaMoe(args) => {
                 let mut capabilities = routed_text(args.has_sparse_moe_layers());
+                capabilities.2.image = args.image.is_some();
                 capabilities.3 = usize::try_from(args.num_nextn_predict_layers).map_err(invalid)?;
                 capabilities
             }
@@ -706,6 +707,7 @@ pub fn prepared_safetensors_capabilities(
             }
             SafetensorsModelConfig::NemotronH(args) => {
                 let mut capabilities = routed_text(args.has_sparse_moe_layers());
+
                 capabilities.3 = usize::try_from(args.num_nextn_predict_layers).map_err(invalid)?;
                 capabilities
             }

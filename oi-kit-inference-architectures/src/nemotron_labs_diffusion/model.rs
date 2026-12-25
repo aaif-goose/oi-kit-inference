@@ -261,17 +261,8 @@ where
     ) -> Result<TextLayer<B>, Error> {
         let mut base = self.base.construct_block(index, context)?;
         if self.config().static_activations() {
-            let [query, key, value, output, gate, up, down] = scale_names(index).map(|pair| {
-                let [activation, weight] = pair.map(|name| {
-                    let spec = oi_kit_inference_nn::ParameterSpec::trainable(name)
-                        .map_err(Error::backend)?;
-                    oi_kit_inference_nn::Parameter::unloaded(spec, &[1], context)
-                });
-                Ok::<_, Error>(decoder::StaticFp8Scales {
-                    activation: activation?,
-                    weight: weight?,
-                })
-            });
+            let [query, key, value, output, gate, up, down] =
+                scale_names(index).map(|pair| decoder::StaticFp8Scales::new(pair, context));
             base.body.self_attention.fp8_scales = Some(Box::new(decoder::AttentionFp8Scales {
                 query: query?,
                 key: key?,

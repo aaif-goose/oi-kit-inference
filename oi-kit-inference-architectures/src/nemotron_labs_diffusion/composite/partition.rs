@@ -563,7 +563,7 @@ where
         continuation: Option<(i32, i32)>,
     ) -> Result<Option<oi_kit_inference_runtime::ResolvedBoundaryWireSchema>, Error> {
         resolve_group_boundary(
-            &self.config,
+            &self.config.request_geometry(),
             source,
             destination,
             selected,

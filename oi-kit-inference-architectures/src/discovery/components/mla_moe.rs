@@ -6,7 +6,7 @@ mod prediction;
 pub(in crate::discovery) use prediction::declare as prediction_scopes;
 
 fn norm(c: &MlaMoeArgs, gain: String) -> ComponentNormalization {
-    let spec = crate::deepseek::mla_moe_specs::normalization_spec(c, &gain, c.hidden_size)
+    let spec = crate::latent_moe::specs::normalization_spec(c, &gain, c.hidden_size)
         .expect("admitted MLA/MoE normalization declaration");
     declared_normalization(&spec)
 }
@@ -21,8 +21,8 @@ pub(in crate::discovery) fn unit(
 ) {
     let width = c.hidden_size as usize;
     let prefix = format!("{path}.self_attn");
-    let spec = crate::deepseek::mla_moe_specs::attention_spec(c, &prefix)
-        .expect("admitted MLA declaration");
+    let spec =
+        crate::latent_moe::specs::attention_spec(c, &prefix).expect("admitted MLA declaration");
     let heads = spec.geometry.heads() as usize;
     let value = spec.geometry.value_dimensions() as usize;
     let nope = spec.geometry.non_positional_dimensions() as usize;
@@ -53,7 +53,7 @@ pub(in crate::discovery) fn unit(
         read_head_stride: stride,
     };
     let (query, query_input, query_rank) = match &spec.query {
-        crate::deepseek::mla_moe_specs::QuerySpec::LowRank(query) => (
+        crate::latent_moe::specs::QuerySpec::LowRank(query) => (
             &query.second,
             vec![stage(
                 query
@@ -65,7 +65,7 @@ pub(in crate::discovery) fn unit(
             )],
             Some(query.normalization.dimensions as usize),
         ),
-        crate::deepseek::mla_moe_specs::QuerySpec::Direct(query) => (query, vec![], None),
+        crate::latent_moe::specs::QuerySpec::Direct(query) => (query, vec![], None),
     };
     let kv_stage = stage(&spec.kv_a, &spec.kv_norm, "key_value.latent");
     let mut reads = vec![
@@ -84,7 +84,7 @@ pub(in crate::discovery) fn unit(
         ),
     ];
     match &spec.kv_b {
-        crate::deepseek::mla_moe_specs::LatentProjectionSpec::Reconstruct(kv) => {
+        crate::latent_moe::specs::LatentProjectionSpec::Reconstruct(kv) => {
             let stride = spec
                 .geometry
                 .reconstruction_head_dimensions()
@@ -106,7 +106,7 @@ pub(in crate::discovery) fn unit(
                 vec![kv_stage],
             ));
         }
-        crate::deepseek::mla_moe_specs::LatentProjectionSpec::Absorbed { query, value } => {
+        crate::latent_moe::specs::LatentProjectionSpec::Absorbed { query, value } => {
             reads.push(read(
                 query,
                 ComponentReadRole::Query,
@@ -197,9 +197,8 @@ pub(in crate::discovery) fn unit(
         );
     }
     if c.layer_schedule.get(layer) == Some(&LayerPolicy::DenseMlp) {
-        let projections =
-            crate::deepseek::mla_moe_specs::dense_parameters(c, &format!("{path}.mlp"))
-                .expect("admitted MLA/MoE dense declaration");
+        let projections = crate::latent_moe::specs::dense_parameters(c, &format!("{path}.mlp"))
+            .expect("admitted MLA/MoE dense declaration");
         gated_units(
             g,
             ffn,
@@ -235,7 +234,7 @@ pub(in crate::discovery) fn shared_units(
         "Normalized shared-expert input",
         axes(c.hidden_size as usize),
     );
-    let declaration = crate::deepseek::mla_moe::routed_spec(c, layer, None)
+    let declaration = crate::latent_moe::mla_moe::routed_spec(c, layer, None)
         .expect("admitted MLA/MoE routed/shared declaration");
     let projections = &declaration.shared;
     gated_units(

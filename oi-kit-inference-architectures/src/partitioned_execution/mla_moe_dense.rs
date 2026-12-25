@@ -2,7 +2,7 @@
 use super::*;
 
 pub(super) fn prepare<B, S, V>(
-    args: &crate::deepseek::MlaMoeArgs,
+    args: &crate::latent_moe::MlaMoeArgs,
     selected: SelectedPartitionedAdmission<
         oi_kit_inference_runtime::SelectedReplicatedTextRealization,
         oi_kit_inference_runtime::ReplicatedTextRequirements,
@@ -50,7 +50,7 @@ where
             "dense MLA/MoE admission names another execution group",
         ));
     }
-    let geometry = crate::deepseek::parallel::mla_moe_local_geometry(&selected_args, &layout)
+    let geometry = crate::latent_moe::parallel::mla_moe_local_geometry(&selected_args, &layout)
         .map_err(PreparedExecutionError::architecture)?;
     let complete_state = geometry.state_layout().clone();
     let state_plan = crate::transport::pipeline_state(0, &complete_state);
@@ -61,7 +61,7 @@ where
             &complete_state,
             &state_plan,
             geometry.clone(),
-            crate::deepseek::mla_moe::TargetBoundarySchema::from_args(&selected_args),
+            crate::latent_moe::mla_moe::TargetBoundarySchema::from_args(&selected_args),
         )
         .map_err(PreparedExecutionError::architecture)?;
     let tasks = oi_kit_inference_runtime::partition_selected_replicated_text_materialization_tasks(
@@ -74,14 +74,14 @@ where
         let source_args = crate::replicated_text::source_mla_moe_args(args, selected.base())
             .map_err(PreparedExecutionError::architecture)?;
         let source_definition =
-            crate::deepseek::mla_moe::project_parameters(&source_args, &retained)
+            crate::latent_moe::mla_moe::project_parameters(&source_args, &retained)
                 .map_err(PreparedExecutionError::architecture)?;
         let source_parameters = source_definition.parameters().clone();
         let source_layout =
             derive_partitioned_transform_source_layout(&source_parameters, &parameters, rank)
                 .map_err(PreparedExecutionError::architecture)?;
         let source_geometry =
-            crate::deepseek::parallel::mla_moe_local_geometry(&source_args, &source_layout)
+            crate::latent_moe::parallel::mla_moe_local_geometry(&source_args, &source_layout)
                 .map_err(PreparedExecutionError::architecture)?;
         if source_geometry.state_layout() != &complete_state {
             return Err(PreparedExecutionError::architecture(
@@ -95,10 +95,10 @@ where
                 &complete_state,
                 &state_plan,
                 source_geometry.clone(),
-                crate::deepseek::mla_moe::TargetBoundarySchema::from_args(&source_args),
+                crate::latent_moe::mla_moe::TargetBoundarySchema::from_args(&source_args),
             )
             .map_err(PreparedExecutionError::architecture)?;
-        let model = crate::deepseek::mla_moe::MlaMoeKernel::<B>::from_partition_definition(
+        let model = crate::latent_moe::mla_moe::MlaMoeKernel::<B>::from_partition_definition(
             source_args,
             source_definition,
             source_geometry,
@@ -113,7 +113,7 @@ where
     let capability_estimate =
         crate::capability::mla_moe(&selected_args).map_err(PreparedExecutionError::architecture)?;
     let effective_model_type = selected_args.model_type.clone();
-    let model = crate::deepseek::mla_moe::MlaMoeKernel::<B>::from_partition_definition(
+    let model = crate::latent_moe::mla_moe::MlaMoeKernel::<B>::from_partition_definition(
         selected_args,
         definition,
         geometry,

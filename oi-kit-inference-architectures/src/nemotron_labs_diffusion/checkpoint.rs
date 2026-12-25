@@ -5,85 +5,7 @@ use oi_kit_inference_checkpoint::StoredDtype;
 
 use super::FamilyConfig;
 
-// Publisher-native and Transformers spellings of the same logical parameters.
-// The inverse map supplies exact aliases to the schema before reading tensors.
-fn consolidated_name(key: &str, to_logical: bool) -> Option<String> {
-    let roots = [
-        ("tok_embeddings.", "model.embed_tokens."),
-        ("norm.", "model.norm."),
-        ("output.", "lm_head."),
-        ("layers.", "model.layers."),
-        ("vision_encoder.", "model.vision_tower."),
-        (
-            "vision_language_adapter.w_in.",
-            "model.multi_modal_projector.linear_1.",
-        ),
-        (
-            "vision_language_adapter.w_out.",
-            "model.multi_modal_projector.linear_2.",
-        ),
-        (
-            "pre_mm_projector_norm.",
-            "model.multi_modal_projector.norm.",
-        ),
-        ("patch_merger.", "model.multi_modal_projector.patch_merger."),
-    ];
-    let (native, logical, suffix) = roots.iter().find_map(|&(native, logical)| {
-        key.strip_prefix(if to_logical { native } else { logical })
-            .map(|s| (native, logical, s))
-    })?;
-    let text = native == "layers.";
-    let suffix = suffix
-        .split('.')
-        .map(|component| {
-            let names = [
-                ("wq", "q_proj"),
-                ("wk", "k_proj"),
-                ("wv", "v_proj"),
-                ("wo", "o_proj"),
-                ("w1", "gate_proj"),
-                ("w2", "down_proj"),
-                ("w3", "up_proj"),
-                ("qscale_act", "activation_scale"),
-                ("qscale_weight", "weight_scale_inv"),
-                ("attention", if text { "self_attn" } else { "attention" }),
-                ("feed_forward", if text { "mlp" } else { "feed_forward" }),
-                (
-                    "attention_norm",
-                    if text {
-                        "input_layernorm"
-                    } else {
-                        "attention_norm"
-                    },
-                ),
-                (
-                    "ffn_norm",
-                    if text {
-                        "post_attention_layernorm"
-                    } else {
-                        "ffn_norm"
-                    },
-                ),
-            ];
-            names
-                .into_iter()
-                .find_map(|(a, b)| {
-                    if to_logical {
-                        (component == a).then_some(b)
-                    } else {
-                        (component == b).then_some(a)
-                    }
-                })
-                .unwrap_or(component)
-        })
-        .collect::<Vec<_>>()
-        .join(".");
-    Some(format!(
-        "{}{suffix}",
-        if to_logical { logical } else { native }
-    ))
-}
-
+use crate::pixtral::names::consolidated_name;
 /// Normalizes only the family's exact published shared-backbone namespaces.
 pub fn canonical_parameter_name(source: &str) -> String {
     if let Some(name) = consolidated_name(source, true) {
@@ -147,30 +69,7 @@ pub fn source_recipes(
 // Keep Q/K contractions in the same channel order across exports. In
 // particular, permuting a dot product after rounding can change the next
 // static FP8 code even when both sets of weights are identical.
-fn split_rotary_pairs(
-    input: oi_kit_inference_checkpoint::recipe::DerivedWeightRecipe,
-    head_dim: usize,
-    shape: &[usize],
-) -> Result<oi_kit_inference_checkpoint::recipe::DerivedWeightRecipe, String> {
-    use oi_kit_inference_checkpoint::recipe::DerivedWeightRecipe as Recipe;
-    let &[rows, columns] = shape else {
-        return Err("rotary projection must be a matrix".into());
-    };
-    if head_dim == 0 || !head_dim.is_multiple_of(2) || !rows.is_multiple_of(head_dim) {
-        return Err("rotary projection must contain complete paired heads".into());
-    }
-    Ok(Recipe::Reshape {
-        input: Box::new(Recipe::Transpose {
-            input: Box::new(Recipe::Reshape {
-                input: Box::new(input),
-                shape: vec![rows / head_dim, head_dim / 2, 2, columns],
-            }),
-            axes: vec![0, 2, 1, 3],
-        }),
-        shape: shape.to_vec(),
-    })
-}
-
+use crate::pixtral::checkpoint::split_rotary_pairs;
 fn source_recipes_for(
     config: &FamilyConfig,
     source: &(impl oi_kit_inference_checkpoint::recipe::ArtifactCatalog + ?Sized),
@@ -271,8 +170,6 @@ fn source_recipes_for(
         } else if (key.starts_with("nemotron.gguf.pixtral.layers.") && canonical != key)
             || (config.consolidated && super::vision_gguf::vision_pair(&canonical).is_some())
         {
-            use oi_kit_inference_checkpoint::recipe::{DerivedWeightRecipe as Recipe, RecipeDtype};
-            use oi_kit_inference_nn::DeclareLogicalParameters;
             // Native sources carry their own validated Pixtral geometry.
             // External companions additionally require a pinned GGUF profile.
             let vision = if config.consolidated {
@@ -283,51 +180,8 @@ fn source_recipes_for(
             } else {
                 super::vision_gguf::companion_geometry(config).map_err(|error| error.to_string())?
             };
-            let (index, field) = super::vision_gguf::vision_pair(&canonical)
-                .ok_or("unresolved Pixtral projection reference")?;
-            let index = index.parse::<usize>().map_err(|error| error.to_string())?;
-            if index >= vision.num_hidden_layers as usize {
-                return Err(format!(
-                    "Pixtral projection {canonical} is outside the declared tower"
-                ));
-            }
-            let layer = vision
-                .tower()
-                .layer(index)
-                .map_err(|error| error.to_string())?;
-            let projection = match field {
-                "q_proj" => &layer.attention.query,
-                "k_proj" => &layer.attention.key,
-                _ => return Err("unresolved Pixtral projection".into()),
-            };
-            let parameter = projection
-                .logical_parameters()
-                .map_err(|error| error.to_string())?
-                .into_iter()
-                .find(|p| p.parameter.id.as_str() == canonical)
-                .ok_or("Pixtral source does not reference a declared projection")?;
-            let metadata = source.source_metadata(&key).map_err(|e| e.to_string())?;
-            if !matches!(
-                metadata.stored_dtype,
-                StoredDtype::F16 | StoredDtype::BF16 | StoredDtype::F32
-            ) || metadata.logical_shape != parameter.shape
-            {
-                return Err(
-                    "Pixtral Q/K differs from admitted half-head conversion geometry".into(),
-                );
-            }
-            let recipe = split_rotary_pairs(
-                Recipe::Cast {
-                    input: Box::new(Recipe::source(
-                        &key,
-                        oi_kit_inference_checkpoint::store::TensorSelection::Full,
-                    )),
-                    dtype: RecipeDtype::F32,
-                },
-                layer.attention.geometry.key_dimensions() as usize,
-                &parameter.shape,
-            )?;
-            recipe.infer(source).map_err(|e| e.to_string())?;
+            let recipe =
+                crate::pixtral::checkpoint::rotary_recipe(vision, &canonical, &key, source)?;
             recipes.insert(canonical, recipe);
         } else if source
             .source_metadata(&key)

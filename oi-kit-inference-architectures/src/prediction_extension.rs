@@ -63,7 +63,7 @@ use oi_kit_inference_runtime::{
 use crate::configuration::{
     PredictionExtensionKind, PredictionExtensionPlan, SafetensorsModelConfig,
 };
-use crate::deepseek::config::MlaLayout;
+use crate::latent_moe::config::MlaLayout;
 
 /// Construction-time neutral identities and bounds for one embedded prediction realization.
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -218,6 +218,11 @@ fn embedded_family_contract(
             let hidden = positive(args.hidden_size, "hidden size")?;
             EmbeddedFamilyContract {
                 family: match args.layout {
+                    MlaLayout::Mistral4 => {
+                        return Err(invalid(
+                            "Mistral latent-attention checkpoints do not contain prediction layers",
+                        ))
+                    }
                     MlaLayout::DeepSeekV3 => "deepseek-v3-mtp",
                     MlaLayout::GlmSafeTensors | MlaLayout::GlmGguf | MlaLayout::GlmMlx => {
                         "glm4-moe-lite-mtp"
@@ -656,7 +661,7 @@ where
         /// Global declaration used by the same placement compiler.
         parameters: std::sync::Arc<oi_kit_inference_runtime::ArchitectureParameterDescription>,
         /// Ordered checkpoint-global/rank-local unit pairs.
-        units: Vec<PreparedPredictionUnit<crate::deepseek::mla_moe::Unit<B>>>,
+        units: Vec<PreparedPredictionUnit<crate::latent_moe::mla_moe::Unit<B>>>,
         /// Exact prediction-only local state geometry retained before binding.
         state: StateLayout,
     },
@@ -742,7 +747,7 @@ where
     /// MLA/MoE sequential MTP units.
     MlaMoe {
         /// Units in proposal order.
-        units: Vec<PredictionModule<B, M, crate::deepseek::mla_moe::Unit<B>>>,
+        units: Vec<PredictionModule<B, M, crate::latent_moe::mla_moe::Unit<B>>>,
     },
     /// DeepSeek-V4 sequential MTP units.
     DeepSeekV4 {
@@ -802,7 +807,7 @@ where
     M: PredictionExtensionMaterializer<B>,
 {
     /// Units in proposal order.
-    pub units: Vec<PredictionModule<B, M, crate::deepseek::mla_moe::Unit<B>>>,
+    pub units: Vec<PredictionModule<B, M, crate::latent_moe::mla_moe::Unit<B>>>,
 }
 
 /// Materialized DeepSeek-V4 prediction execution paired with its exact target.
@@ -1120,7 +1125,7 @@ where
         + HyperNeuralBackend,
     M: PredictionExtensionMaterializer<B>,
 {
-    unit: &'a mut PredictionModule<B, M, crate::deepseek::mla_moe::Unit<B>>,
+    unit: &'a mut PredictionModule<B, M, crate::latent_moe::mla_moe::Unit<B>>,
     hidden: &'a B::Tensor,
     tokens: &'a B::Tensor,
     cache: &'a mut SequentialPredictionCache<B, M>,
@@ -1135,7 +1140,7 @@ where
 }
 
 impl<B, S, M>
-    oi_kit_inference_runtime::PredictionTargetOperation<crate::deepseek::mla_moe::Model<B>, B, S>
+    oi_kit_inference_runtime::PredictionTargetOperation<crate::latent_moe::mla_moe::Model<B>, B, S>
     for MlaMoePredictionOperation<'_, '_, B, M>
 where
     B: BlockwiseAttentionBackend
@@ -1143,7 +1148,7 @@ where
         + GroupedNeuralBackend
         + HyperNeuralBackend,
     S: oi_kit_inference_runtime::RuntimeState<B>,
-    crate::deepseek::mla_moe::Model<B>:
+    crate::latent_moe::mla_moe::Model<B>:
         oi_kit_inference_runtime::LayeredArchitecture<B, S, Error = oi_kit_inference_nn::Error>,
     M: PredictionExtensionMaterializer<B>,
 {
@@ -1151,7 +1156,7 @@ where
 
     fn apply(
         self,
-        architecture: &mut crate::deepseek::mla_moe::Model<B>,
+        architecture: &mut crate::latent_moe::mla_moe::Model<B>,
         _state: &mut S,
         parallel: Option<&B::ParallelContext>,
         context: &<B::Tensor as Tensor>::Context,
@@ -1927,7 +1932,7 @@ where
     }
 }
 
-impl<B, M> MaterializedPredictionExecutor<crate::deepseek::mla_moe::Model<B>, B, M>
+impl<B, M> MaterializedPredictionExecutor<crate::latent_moe::mla_moe::Model<B>, B, M>
     for MaterializedMlaMoePrediction<B, M>
 where
     B: BlockwiseAttentionBackend
@@ -1943,7 +1948,7 @@ where
         &mut self,
         visitor: &mut V,
     ) -> Result<(), V::Error> {
-        visitor.visit_units::<crate::deepseek::mla_moe::Unit<B>>(0, self.units.iter_mut())
+        visitor.visit_units::<crate::latent_moe::mla_moe::Unit<B>>(0, self.units.iter_mut())
     }
 
     fn supports_internal_observations(&self) -> bool {
@@ -1976,9 +1981,9 @@ where
     ) -> Result<(), I::Error>
     where
         S: oi_kit_inference_runtime::RuntimeState<B>,
-        crate::deepseek::mla_moe::Model<B>:
+        crate::latent_moe::mla_moe::Model<B>:
             oi_kit_inference_runtime::LayeredArchitecture<B, S, Error = oi_kit_inference_nn::Error>,
-        I: PredictionOperationInvoker<crate::deepseek::mla_moe::Model<B>, B, S>,
+        I: PredictionOperationInvoker<crate::latent_moe::mla_moe::Model<B>, B, S>,
     {
         if self.units.len() != lane.len() {
             return Err(I::invalid(
@@ -2021,9 +2026,9 @@ where
     ) -> Result<(B::Tensor, B::Tensor), I::Error>
     where
         S: oi_kit_inference_runtime::RuntimeState<B>,
-        crate::deepseek::mla_moe::Model<B>:
+        crate::latent_moe::mla_moe::Model<B>:
             oi_kit_inference_runtime::LayeredArchitecture<B, S, Error = oi_kit_inference_nn::Error>,
-        I: PredictionOperationInvoker<crate::deepseek::mla_moe::Model<B>, B, S>,
+        I: PredictionOperationInvoker<crate::latent_moe::mla_moe::Model<B>, B, S>,
     {
         let count = self.units.len();
         let unit = self.units.get_mut(draft_index).ok_or_else(|| {
@@ -2953,7 +2958,7 @@ macro_rules! prediction_pairing {
 
 prediction_pairing!(
     B; M;
-    crate::deepseek::mla_moe::MlaMoeKernel<B> => crate::deepseek::mla_moe::Model<B>;
+    crate::latent_moe::mla_moe::MlaMoeKernel<B> => crate::latent_moe::mla_moe::Model<B>;
     MaterializedMlaMoePrediction<B, M>; GroupedNeuralBackend;
     "materialized prediction extension does not match the MLA/MoE target"
 );
@@ -3160,7 +3165,7 @@ where
     ) -> Result<MaterializedPredictionExtension<B, M>, M::Error>
     where
         M: PredictionExtensionMaterializer<B>,
-        crate::deepseek::mla_moe::Unit<B>: Parameterized<B::Tensor>,
+        crate::latent_moe::mla_moe::Unit<B>: Parameterized<B::Tensor>,
         crate::deepseek::v4::Unit<B>: Parameterized<B::Tensor>,
         crate::deepseek::v4::DsparkStatic<B>: Parameterized<B::Tensor>,
         crate::inkling::MtpDepth<B>: Parameterized<B::Tensor>,
@@ -3425,7 +3430,7 @@ where
 
     fn mla_moe(
         &mut self,
-        args: &crate::deepseek::MlaMoeArgs,
+        args: &crate::latent_moe::MlaMoeArgs,
     ) -> Result<PreparedPredictionExtension<B>, PreparedExecutionError> {
         let SafetensorsModelConfig::MlaMoe(target_args) = &self.selected.model else {
             return Err(PreparedExecutionError::architecture(
@@ -3433,20 +3438,22 @@ where
             ));
         };
         let extension = &self.selected.extension;
-        let geometry =
-            crate::deepseek::parallel::mla_moe_local_geometry(target_args, self.selected.layout())
-                .map_err(PreparedExecutionError::architecture)?;
+        let geometry = crate::latent_moe::parallel::mla_moe_local_geometry(
+            target_args,
+            self.selected.layout(),
+        )
+        .map_err(PreparedExecutionError::architecture)?;
         let source_layout = self.source_layout()?;
         let tensor_parallel = self.selected.rank.tensor_parallel_size() > 1;
         let source_geometry = source_layout
             .as_ref()
             .filter(|_| tensor_parallel)
             .map(|layout| {
-                crate::deepseek::parallel::mla_moe_local_geometry(args, layout)
+                crate::latent_moe::parallel::mla_moe_local_geometry(args, layout)
                     .map_err(PreparedExecutionError::architecture)
             })
             .transpose()?;
-        let source = crate::deepseek::mla_moe::MlaMoeUnitFactory::from_definition(
+        let source = crate::latent_moe::mla_moe::MlaMoeUnitFactory::from_definition(
             args.clone(),
             extension.definition().clone(),
             source_geometry,
@@ -3458,7 +3465,7 @@ where
             .state_layout()
             .slice(target_layers..target_layers + extension.depth())
             .map_err(PreparedExecutionError::architecture)?;
-        let local = crate::deepseek::mla_moe::MlaMoeUnitFactory::from_definition(
+        let local = crate::latent_moe::mla_moe::MlaMoeUnitFactory::from_definition(
             target_args.clone(),
             self.selected.definition().clone(),
             tensor_parallel.then_some(geometry),
@@ -3473,8 +3480,8 @@ where
             let mut local_unit = local
                 .construct_unit::<B>(depth + 1, 0, self.execution_context)
                 .map_err(PreparedExecutionError::mechanism)?;
-            if let crate::deepseek::mla_moe::Unit::Prediction(prediction) = &mut local_unit {
-                if let crate::deepseek::block::MlaMoeFeedForward::Routed(moe) =
+            if let crate::latent_moe::mla_moe::Unit::Prediction(prediction) = &mut local_unit {
+                if let crate::latent_moe::block::MlaMoeFeedForward::Routed(moe) =
                     &mut prediction.decoder.feed_forward
                 {
                     let scope = descriptor.component_scopes.iter()

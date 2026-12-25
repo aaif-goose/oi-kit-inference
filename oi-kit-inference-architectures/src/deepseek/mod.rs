@@ -1,9 +1,8 @@
-//! Decoder policy for DeepSeek-V3/R1, GLM-4.7-Flash, and DeepSeek-V4.
-
-/// Stable segment identity for target decoder state.
-pub const TARGET_STATE_SEGMENT: &str = "target";
-/// Stable segment identity for checkpoint-embedded prediction state.
-pub const PREDICTION_STATE_SEGMENT: &str = "prediction";
+use crate::latent_moe::{declared_expert_realization, expert_unit_owner};
+pub use crate::latent_moe::{
+    mla_moe_expert_realization_plan, PREDICTION_STATE_SEGMENT, TARGET_STATE_SEGMENT,
+};
+// Decoder policy for DeepSeek-V3/R1, GLM-4.7-Flash, and DeepSeek-V4.
 
 /// Family-specific compressed-attention equations.
 pub mod attention;
@@ -11,19 +10,17 @@ pub mod attention;
 pub mod block;
 /// Pure SafeTensors/GGUF schemas and canonical name translation.
 pub mod checkpoint;
-mod component;
+pub(crate) use crate::latent_moe::component;
 /// Strict MLA/MoE and V4 configuration normalization.
 pub mod config;
 pub mod draft_gguf;
 pub(crate) mod draft_safetensors;
 
-mod encoded_expert_residency;
 /// Thin MLA/MoE architecture policy.
-pub mod mla_moe;
-mod mla_moe_declarations;
-pub(crate) mod mla_moe_specs;
+pub use crate::latent_moe::mla_moe;
+
 /// Shared routed-plus-shared expert block.
-pub mod moe;
+pub use crate::latent_moe::moe;
 /// Shared embedded-prediction layers and outputs.
 pub mod mtp;
 /// Semantic tensor/expert/hyper-stream placement plans.
@@ -54,41 +51,6 @@ pub use parallel::{
     V4PartitionLocalGeometry,
 };
 
-/// Derives complete MLA/MoE expert ownership from declarations and optional admitted local geometry.
-pub fn mla_moe_expert_realization_plan(
-    args: &MlaMoeArgs,
-    geometry: Option<&parallel::MlaMoeLocalGeometry>,
-    topology: oi_kit_inference_core::ParallelRankTopology,
-) -> Result<
-    Option<crate::ExpertRealizationPlan<oi_kit_inference_nn::GroupedGatedProductSpec>>,
-    oi_kit_inference_nn::Error,
-> {
-    args.validate()
-        .map_err(oi_kit_inference_nn::Error::invalid_input_source)?;
-    if let Some(geometry) = geometry {
-        geometry
-            .validate_for(args)
-            .map_err(oi_kit_inference_nn::Error::invalid_input_source)?;
-    }
-    let banks = mla_moe::expert_bank_specs(args)?;
-    if banks.is_empty() {
-        return Ok(None);
-    }
-    let (_, layout) = parallel::execution_layout(
-        usize::try_from(args.num_hidden_layers).map_err(oi_kit_inference_nn::Error::backend)?,
-        usize::try_from(args.num_nextn_predict_layers)
-            .map_err(oi_kit_inference_nn::Error::backend)?,
-    )
-    .map_err(oi_kit_inference_nn::Error::invalid_input_source)?;
-    declared_expert_realization(
-        banks,
-        &layout,
-        geometry.map(|geometry| geometry.args().moe_intermediate_size),
-        topology,
-    )
-    .map(Some)
-}
-
 /// Derives complete V4 expert ownership from declarations and optional admitted local geometry.
 pub fn v4_expert_realization_plan(
     args: &V4Args,
@@ -117,66 +79,4 @@ pub fn v4_expert_realization_plan(
         geometry.map(|geometry| geometry.args().moe_intermediate_size),
         topology,
     )
-}
-
-/// Maps a storage-layer identity to its independent execution invocation.
-fn expert_unit_owner(
-    layout: &oi_kit_inference_runtime::ExecutionUnitLayout,
-    layer: usize,
-) -> Result<(oi_kit_inference_runtime::ExecutionGroupId, usize), oi_kit_inference_nn::Error> {
-    let address = layout
-        .address(layer)
-        .ok_or_else(|| oi_kit_inference_nn::Error::backend("unresolved expert invocation"))?;
-    let owner = layout
-        .group_id(address.group())
-        .ok_or_else(|| oi_kit_inference_nn::Error::backend("unresolved expert owner"))?;
-    Ok((owner.clone(), address.index()))
-}
-
-/// Localizes construction-owned banks while retaining identities, formats and invocation owners.
-fn declared_expert_realization(
-    banks: std::collections::BTreeMap<usize, oi_kit_inference_nn::GroupedGatedProductSpec>,
-    layout: &oi_kit_inference_runtime::ExecutionUnitLayout,
-    intermediate: Option<i32>,
-    topology: oi_kit_inference_core::ParallelRankTopology,
-) -> Result<
-    crate::ExpertRealizationPlan<oi_kit_inference_nn::GroupedGatedProductSpec>,
-    oi_kit_inference_nn::Error,
-> {
-    let global_experts = banks
-        .values()
-        .next()
-        .ok_or_else(|| oi_kit_inference_nn::Error::backend("no declared routed expert banks"))?
-        .group_count();
-    if banks
-        .values()
-        .any(|bank| bank.group_count() != global_experts)
-    {
-        return Err(oi_kit_inference_nn::Error::backend(
-            "routed expert banks have incompatible group counts",
-        ));
-    }
-    let global_experts =
-        usize::try_from(global_experts).map_err(oi_kit_inference_nn::Error::backend)?;
-    let local_experts = i32::try_from(
-        oi_kit_inference_core::balanced_contiguous_range(
-            global_experts,
-            topology.expert_parallel_size(),
-            topology.expert_parallel_rank(),
-            false,
-        )
-        .map_err(oi_kit_inference_nn::Error::backend)?
-        .len(),
-    )
-    .map_err(oi_kit_inference_nn::Error::backend)?;
-    let specs = banks
-        .into_iter()
-        .map(|(layer, bank)| {
-            let owner = expert_unit_owner(layout, layer)?;
-            let width = intermediate.unwrap_or(bank.intermediate_dimensions());
-            Ok((owner, bank.with_group_geometry(local_experts, width)?))
-        })
-        .collect::<Result<_, oi_kit_inference_nn::Error>>()?;
-    crate::ExpertRealizationPlan::balanced(global_experts, topology, specs)
-        .map_err(oi_kit_inference_nn::Error::backend)
 }

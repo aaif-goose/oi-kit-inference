@@ -150,6 +150,7 @@ where
         + 'static,
     S: LayerRuntimeState<B>,
     S::LayerState: oi_kit_inference_nn::ReadOnlyAttentionCache<B::Tensor>
+        + oi_kit_inference_nn::CompressedAttentionCache<B::Tensor>
         + oi_kit_inference_runtime::RuntimeStateComponents<B>
         + oi_kit_inference_runtime::RuntimeAppendStreams<B>
         + oi_kit_inference_nn::AuxiliaryConvolutionState<B::Tensor>,

@@ -305,7 +305,7 @@ impl<T: Tensor> ComponentInstrumentation<'_, T> {
     }
     // Channel interventions operate on real values. The projection observer
     // sees the actual dot operands. Row-parallel reduction precedes both scales.
-    fn project_scaled<B: NeuralBackend<Tensor = T>>(
+    pub(crate) fn project_scaled<B: NeuralBackend<Tensor = T>>(
         &mut self,
         boundary: &str,
         projection: &mut B::Linear,
@@ -1597,7 +1597,18 @@ pub(crate) struct StaticFp8Scales<T: Tensor> {
 }
 
 impl<T: Tensor> StaticFp8Scales<T> {
-    fn project(
+    pub(crate) fn new(pair: [String; 2], context: &T::Context) -> Result<Self, Error> {
+        let [activation, weight] = pair.map(|name| {
+            let spec =
+                oi_kit_inference_nn::ParameterSpec::trainable(name).map_err(Error::backend)?;
+            Parameter::unloaded(spec, &[1], context)
+        });
+        Ok(Self {
+            activation: activation?,
+            weight: weight?,
+        })
+    }
+    pub(crate) fn project(
         &self,
         linear: &mut impl LinearOperator<T>,
         input: &T,
@@ -1759,7 +1770,7 @@ impl PositionQueryScaling {
         Ok(1.0 + self.beta * (1.0 + (position / self.original_max_positions) as f32).ln())
     }
 
-    fn apply<T: Tensor>(
+    pub(crate) fn apply<T: Tensor>(
         self,
         queries: T,
         offset: i32,

@@ -1,6 +1,6 @@
 //! Pixtral parameter ownership shared by source admission, construction and placement.
-use super::super::{FamilyConfig, PixtralConfig, PixtralPolicy};
-use crate::decoder::Config;
+use super::super::{ImageConfiguration, PixtralConfig, PixtralPolicy};
+
 use oi_kit_inference_nn::{
     DeclareLogicalParameters, Error, LinearSpec, LogicalParameterDeclaration, LogicalParameterRole,
     NormalizationConstructionSpec, NormalizationScale, ParameterSpec,
@@ -23,6 +23,25 @@ fn linear(root: &str, input: i32, output: i32) -> Result<LinearSpec, Error> {
         )?,
     })
 }
+/// FP32 reduction and trigonometric table policy shared by tower and projector.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum EagerF32 {
+    Paired,
+    Vector,
+}
+
+impl EagerF32 {
+    fn normalization(self, spec: &mut NormalizationConstructionSpec) {
+        match self {
+            Self::Paired => spec.groups = Some(1),
+            Self::Vector => {
+                spec.reduction =
+                    oi_kit_inference_nn::NormalizationReduction::EightLaneInputPrecision
+            }
+        }
+    }
+}
+
 fn eager_projection(spec: &mut LinearSpec) -> Result<(), Error> {
     spec.format =
         spec.format
@@ -45,13 +64,6 @@ fn validate(spec: &impl DeclareLogicalParameters) -> Result<(), Error> {
     oi_kit_inference_nn::validate_logical_parameter_topology(&spec.logical_parameters()?)
         .map_err(Error::from)?;
     Ok(())
-}
-fn vision(config: &FamilyConfig) -> Result<&PixtralConfig, Error> {
-    config.validate_config()?;
-    config
-        .vision
-        .as_ref()
-        .ok_or_else(|| Error::backend("text artifact has no Pixtral tower"))
 }
 /// Canonical OIHW patch kernel and pre-attention normalization.
 #[derive(Debug, Clone)]
@@ -93,15 +105,15 @@ pub struct ProjectorSpec {
     pub(crate) merge: i32,
 }
 impl ProjectorSpec {
-    pub(in crate::nemotron_labs_diffusion) fn eager_f32(&mut self) -> Result<(), Error> {
-        self.norm.groups = Some(1);
+    pub(crate) fn eager_f32(&mut self, policy: EagerF32) -> Result<(), Error> {
+        policy.normalization(&mut self.norm);
         for spec in [&mut self.merger, &mut self.first, &mut self.second] {
             eager_projection(spec)?;
         }
         Ok(())
     }
     /// Declares exact channel-major spatial unfolding and text-width affines.
-    pub(in crate::nemotron_labs_diffusion) fn new(
+    pub(crate) fn new(
         v: &PixtralConfig,
         merge: u32,
         hidden: i32,
@@ -312,15 +324,17 @@ impl DeclareLogicalParameters for LayerSpec {
 /// Retained patch ingress and independently acquired Pixtral blocks.
 #[derive(Debug, Clone)]
 pub struct TowerSpec {
+    pub(crate) arithmetic: Option<EagerF32>,
     pub(crate) embedding: EmbeddingSpec,
     pub(crate) layers: std::sync::Arc<[LayerSpec]>,
 }
 impl TowerSpec {
-    pub(in crate::nemotron_labs_diffusion) fn eager_f32(&mut self) -> Result<(), Error> {
-        self.embedding.norm.groups = Some(1);
+    pub(crate) fn eager_f32(&mut self, policy: EagerF32) -> Result<(), Error> {
+        self.arithmetic = Some(policy);
+        policy.normalization(&mut self.embedding.norm);
         for layer in std::sync::Arc::make_mut(&mut self.layers) {
-            layer.attention_norm.groups = Some(1);
-            layer.ffn_norm.groups = Some(1);
+            policy.normalization(&mut layer.attention_norm);
+            policy.normalization(&mut layer.ffn_norm);
             let att = &mut layer.attention;
             let ff = &mut layer.feed_forward;
             for spec in [
@@ -337,8 +351,9 @@ impl TowerSpec {
         }
         Ok(())
     }
-    pub(in crate::nemotron_labs_diffusion) fn new(policy: &PixtralPolicy) -> Result<Self, Error> {
+    pub(crate) fn new(policy: &PixtralPolicy) -> Result<Self, Error> {
         let tower = Self {
+            arithmetic: None,
             embedding: EmbeddingSpec::new(policy)?,
             layers: (0..policy.num_hidden_layers as usize)
                 .map(|i| LayerSpec::new(policy, i))
@@ -380,15 +395,12 @@ pub struct VisionSpec {
 }
 impl VisionSpec {
     /// Declares the complete image component without backend storage or invocation state.
-    pub fn new(config: &FamilyConfig) -> Result<Self, Error> {
-        let v = vision(config)?;
+    pub fn new(config: &impl ImageConfiguration) -> Result<Self, Error> {
+        let config = config.image_config()?;
+        let v = &config.vision;
         let spec = Self {
             embedding: v.tower().embedding.clone(),
-            projector: config
-                .projector()
-                .ok_or_else(|| Error::backend("text artifact has no spatial projector"))?
-                .as_ref()
-                .clone(),
+            projector: config.projector.as_ref().clone(),
             layers: std::sync::Arc::clone(&v.tower().layers),
         };
         validate(&spec)?;
