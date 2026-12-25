@@ -7,6 +7,7 @@ import hashlib
 import json
 import platform
 import sys
+import time
 import types
 from pathlib import Path
 from urllib.request import urlopen
@@ -261,9 +262,12 @@ if __name__ == "__main__":
             try:
                 with urlopen(url, timeout=60) as response:
                     data = response.read(2**21)
-                verify(name, data, digest)
-                dest.write_bytes(data)
                 break
-            except OSError:
+            except OSError as exc:
                 if attempt == 2:
                     raise
+                delay = 2 ** (attempt + 1)
+                print(f"Download of {name} failed ({exc}). Retrying in {delay}s.", file=sys.stderr, flush=True)
+                time.sleep(delay)
+        verify(name, data, digest)
+        dest.write_bytes(data)
