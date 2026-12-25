@@ -52,6 +52,7 @@ pub use external_draft::{
 pub use oi_kit_inference_runtime::expert_residency;
 mod gguf_admission;
 mod gguf_catalog;
+pub use gguf_admission::parse_mla_moe_gguf;
 pub use gguf_catalog::GgufTensorCatalog;
 pub mod artifact_preparation;
 mod format_references;
@@ -156,6 +157,10 @@ pub mod deepseek;
 pub mod gemma2;
 /// Neutral Gemma 4 family implementation.
 pub mod gemma4;
+/// Reusable latent attention, routed expert and decoder block declarations.
+pub mod latent_moe;
+mod mistral_moe;
+pub mod pixtral;
 
 /// OpenAI GPT-OSS sparse causal decoder architecture.
 pub mod gpt_oss;

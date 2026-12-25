@@ -1,31 +1,20 @@
 use std::collections::{BTreeMap, HashMap};
 
+use crate::latent_moe::gguf::*;
 use oi_kit_inference_checkpoint::{
     BlockFp8Format, BlockFp8ScaleEncoding, LinearFormat, WeightQuantization,
 };
 use oi_kit_inference_core::LayerSchedule;
-use oi_kit_inference_gguf::{MetadataArray, MetadataValue};
-use oi_kit_inference_nn::RotaryAlgorithm;
+use oi_kit_inference_gguf::MetadataValue;
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::GgufTensorCatalog;
 
-/// Invalid or unsupported decoder configuration.
-#[derive(Debug, thiserror::Error)]
-pub enum ConfigError {
-    /// Configuration JSON could not be decoded.
-    #[error("invalid decoder configuration: {0}")]
-    Json(#[from] serde_json::Error),
-    /// Configuration changes unsupported execution semantics or has invalid geometry.
-    #[error("{0}")]
-    Invalid(String),
-}
-
-fn invalid(message: impl Into<String>) -> ConfigError {
-    ConfigError::Invalid(message.into())
-}
-
+use crate::latent_moe::config::invalid;
+pub use crate::latent_moe::config::{
+    ConfigError, LayerPolicy, MlaLayout, MlaMoeArgs, MlaMoePolicy, YarnConfig,
+};
 fn default_model_type() -> String {
     "deepseek_v3".into()
 }
@@ -52,67 +41,6 @@ fn default_scoring_func() -> String {
 }
 fn default_float_one() -> f32 {
     1.0
-}
-fn default_beta_fast() -> f32 {
-    32.0
-}
-fn default_beta_slow() -> f32 {
-    1.0
-}
-
-/// DeepSeek YaRN configuration used by released V3/R1 checkpoints.
-#[derive(Debug, Clone, Deserialize, PartialEq)]
-pub struct YarnConfig {
-    /// Scaling type; released checkpoints use `yarn`.
-    #[serde(alias = "rope_type")]
-    pub r#type: String,
-    /// Context extension factor.
-    pub factor: f32,
-    /// Original trained context length.
-    pub original_max_position_embeddings: i32,
-    /// YaRN fast correction rotations.
-    #[serde(default = "default_beta_fast")]
-    pub beta_fast: f32,
-    /// YaRN slow correction rotations.
-    #[serde(default = "default_beta_slow")]
-    pub beta_slow: f32,
-    /// Rotary concentration coefficient.
-    #[serde(default = "default_float_one")]
-    pub mscale: f32,
-    /// Attention-scale coefficient.
-    #[serde(default)]
-    pub mscale_all_dim: f32,
-}
-
-impl YarnConfig {
-    /// Returns the complete backend-neutral rotary algorithm.
-    pub fn rotary_algorithm(&self) -> RotaryAlgorithm {
-        let scale = |coefficient: f32| {
-            if self.factor <= 1.0 {
-                1.0
-            } else {
-                1.0 + 0.1 * coefficient * self.factor.ln()
-            }
-        };
-        RotaryAlgorithm::Yarn {
-            factor: self.factor,
-            original_max_positions: self.original_max_position_embeddings,
-            beta_fast: self.beta_fast,
-            beta_slow: self.beta_slow,
-            amplitude: scale(self.mscale) / scale(self.mscale_all_dim),
-            truncate: true,
-        }
-    }
-
-    /// Returns DeepSeek's YaRN attention-score multiplier.
-    pub fn attention_multiplier(&self) -> f32 {
-        if self.mscale_all_dim == 0.0 || self.factor <= 1.0 {
-            1.0
-        } else {
-            let scale = 0.1 * self.mscale_all_dim * self.factor.ln() + 1.0;
-            scale * scale
-        }
-    }
 }
 
 /// Published block-FP8 metadata.
@@ -164,15 +92,6 @@ pub enum MlaMoeQuantizationConfig {
     Fp8(Fp8QuantizationConfig),
     /// General affine, MXFP4, or GGUF quantization metadata.
     Packed(WeightQuantization),
-}
-
-/// Feed-forward operator for one latent-attention decoder layer.
-#[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
-pub enum LayerPolicy {
-    /// Dense SwiGLU feed-forward block.
-    DenseMlp,
-    /// Routed and shared expert feed-forward block.
-    SparseMoe,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -227,110 +146,6 @@ struct MlaMoeSource {
     tie_word_embeddings: bool,
 }
 
-/// Source semantics for the shared latent-attention decoder.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum MlaLayout {
-    /// DeepSeek-V3/R1 architecture.
-    DeepSeekV3,
-    /// GLM model published as Transformers weights.
-    GlmSafeTensors,
-    /// GLM conversion with GGUF normalization metadata and split KV weights.
-    GlmGguf,
-    /// GLM conversion with absorbed MLX-LM head banks and stacked experts.
-    GlmMlx,
-}
-
-impl MlaLayout {
-    pub(crate) const fn family(self) -> crate::ModelKind {
-        match self {
-            Self::DeepSeekV3 => crate::ModelKind::DeepSeekV3,
-            Self::GlmSafeTensors | Self::GlmGguf | Self::GlmMlx => crate::ModelKind::Glm4MoeLite,
-        }
-    }
-}
-
-/// Geometry, equations and storage policy for the latent-attention decoder.
-#[derive(Debug, Clone)]
-pub struct MlaMoePolicy {
-    /// Source-specific equations and canonical family identity.
-    pub layout: MlaLayout,
-    /// Per-head query absorption and value projection stored in separate GGUF banks.
-    pub split_kv: bool,
-    /// Canonical model type.
-    pub model_type: String,
-    /// Model hidden width.
-    pub hidden_size: i32,
-    /// Dense SwiGLU width.
-    pub intermediate_size: i32,
-    /// Routed-expert SwiGLU width.
-    pub moe_intermediate_size: i32,
-    /// Target decoder layer count.
-    pub num_hidden_layers: i32,
-    /// MLA query head count.
-    pub num_attention_heads: i32,
-    /// Token vocabulary size.
-    pub vocab_size: i32,
-    /// RMS normalization epsilon.
-    pub rms_norm_eps: f32,
-    /// Maximum configured positions.
-    pub max_position_embeddings: i32,
-    /// Rotary base frequency.
-    pub rope_theta: f32,
-    /// Pair adjacent rotary coordinates when true, or corresponding coordinates in each half.
-    pub rope_interleave: bool,
-    /// Optional YaRN extension.
-    pub rope_scaling: Option<YarnConfig>,
-    /// Optional query LoRA rank.
-    pub q_lora_rank: Option<i32>,
-    /// Compressed latent width.
-    pub kv_lora_rank: i32,
-    /// Non-rotary query/key width per head.
-    pub qk_nope_head_dim: i32,
-    /// Rotary query/key width per head.
-    pub qk_rope_head_dim: i32,
-    /// Value width per head.
-    pub v_head_dim: i32,
-    /// Exact dense/MoE layer schedule.
-    pub layer_schedule: LayerSchedule<LayerPolicy>,
-    /// Routed expert count.
-    pub n_routed_experts: i32,
-    /// Shared expert count.
-    pub n_shared_experts: i32,
-    /// Selected experts per token.
-    pub num_experts_per_tok: i32,
-    /// Router group count.
-    pub n_group: i32,
-    /// Selected router groups.
-    pub topk_group: i32,
-    /// Whether selected routes are normalized.
-    pub norm_topk_prob: bool,
-    /// Final routed contribution multiplier.
-    pub routed_scaling_factor: f32,
-    /// Embedded MTP layer count.
-    pub num_nextn_predict_layers: i32,
-    /// Model-wide physical linear encoding.
-    pub linear_format: LinearFormat,
-    /// Canonical per-parameter overrides used by mixed physical checkpoints.
-    pub linear_formats: BTreeMap<String, LinearFormat>,
-    /// Whether embedding and output weights are tied.
-    pub tie_word_embeddings: bool,
-}
-
-/// Validated MLA/MoE policy and its immutable typed parameter authority.
-#[derive(Debug, Clone)]
-pub struct MlaMoeArgs {
-    policy: MlaMoePolicy,
-    pub(crate) mlx_switch_mlp: bool,
-    pub(crate) compressed_glm: bool,
-    parameters: Option<std::sync::Arc<super::mla_moe_declarations::Parameters>>,
-}
-impl std::ops::Deref for MlaMoeArgs {
-    type Target = MlaMoePolicy;
-    fn deref(&self) -> &MlaMoePolicy {
-        &self.policy
-    }
-}
-
 impl MlaMoeSource {
     fn normalize(self, layout: MlaLayout, split_kv: bool) -> Result<MlaMoeArgs, ConfigError> {
         let layer_count = usize::try_from(self.num_hidden_layers)
@@ -379,6 +194,9 @@ impl MlaMoeSource {
             (None, None) => LinearFormat::Dense,
         };
         let policy = MlaMoePolicy {
+            static_fp8: false,
+            routing: crate::latent_moe::config::Routing::CorrectedSigmoid,
+            query_scaling: None,
             layout,
             split_kv,
             model_type: self.model_type,
@@ -411,263 +229,19 @@ impl MlaMoeSource {
             linear_formats: BTreeMap::new(),
             tie_word_embeddings: self.tie_word_embeddings,
         };
-        let mut args = MlaMoeArgs {
-            policy,
-            mlx_switch_mlp: false,
-            compressed_glm: false,
-            parameters: None,
-        };
-        args.validate()?;
         if self.topk_method != "noaux_tc" || self.scoring_func != "sigmoid" {
             return Err(invalid(
                 "requires topk_method=noaux_tc and scoring_func=sigmoid",
             ));
         }
-        args.parameters = Some(std::sync::Arc::new(
-            super::mla_moe_declarations::Parameters::declare(&args)
-                .map_err(|error| invalid(error.to_string()))?,
-        ));
-        Ok(args)
+        MlaMoeArgs::new(policy)
     }
 }
-
-impl MlaMoeArgs {
-    pub(super) fn set_glm_compressed_formats(
-        &mut self,
-        formats: BTreeMap<String, LinearFormat>,
-    ) -> Result<(), String> {
-        self.policy.linear_formats = formats;
-        self.parameters = Some(std::sync::Arc::new(
-            super::mla_moe_declarations::Parameters::declare(self)
-                .map_err(|error| error.to_string())?,
-        ));
-        Ok(())
-    }
-
-    /// Selects the target-only GLM layout emitted by MLX-LM SafeTensors conversion.
-    pub fn glm_mlx_target(&self) -> Result<Self, ConfigError> {
-        if self.layout != MlaLayout::GlmSafeTensors {
-            return Err(invalid(
-                "MLX GLM layout requires a GLM SafeTensors configuration",
-            ));
-        }
-        let mut target = self.clone();
-        target.policy.layout = MlaLayout::GlmMlx;
-        target.policy.split_kv = true;
-        target.policy.num_nextn_predict_layers = 0;
-        target.mlx_switch_mlp = true;
-        let format = target.linear_format;
-        for key in ["model.embed_tokens.weight", "lm_head.weight"] {
-            target.policy.linear_formats.insert(key.into(), format);
-        }
-        target.validate()?;
-        target.parameters = Some(std::sync::Arc::new(
-            super::mla_moe_declarations::Parameters::declare(&target)
-                .map_err(|error| invalid(error.to_string()))?,
-        ));
-        Ok(target)
-    }
-
-    pub(crate) fn parameters(&self) -> &super::mla_moe_declarations::Parameters {
-        self.parameters
-            .as_deref()
-            .expect("MLA/MoE source boundary retains parameter scopes")
-    }
-    pub(crate) fn with_formats(
-        &self,
-        default: LinearFormat,
-        formats: BTreeMap<String, LinearFormat>,
-    ) -> Result<Self, ConfigError> {
-        if default == self.linear_format && formats == self.linear_formats {
-            return Ok(self.clone());
-        }
-        let mut selected = self.clone();
-        selected.policy.linear_format = default;
-        selected.policy.linear_formats = formats;
-        selected.validate()?;
-        selected.parameters = Some(std::sync::Arc::new(
-            self.parameters()
-                .with_formats(&selected)
-                .map_err(|e| invalid(e.to_string()))?,
-        ));
-        super::checkpoint::validate_mla_moe_format_references(&selected)
-            .map_err(|e| invalid(e.to_string()))?;
-        Ok(selected)
-    }
-    pub(crate) fn with_local_geometry(
-        &self,
-        heads: i32,
-        dense: i32,
-        routed: i32,
-    ) -> Result<Self, ConfigError> {
-        if heads <= 0
-            || heads > self.num_attention_heads
-            || dense <= 0
-            || dense > self.intermediate_size
-            || routed <= 0
-            || routed > self.moe_intermediate_size
-        {
-            return Err(invalid("selected local geometry exceeds retained source"));
-        }
-        if heads == self.num_attention_heads
-            && dense == self.intermediate_size
-            && routed == self.moe_intermediate_size
-        {
-            return Ok(self.clone());
-        }
-        let mut local = self.clone();
-        local.policy.num_attention_heads = heads;
-        local.policy.intermediate_size = dense;
-        local.policy.moe_intermediate_size = routed;
-        local.validate()?;
-        local.parameters = Some(std::sync::Arc::new(
-            self.parameters()
-                .with_geometry(heads, dense, routed)
-                .map_err(|e| invalid(e.to_string()))?,
-        ));
-        Ok(local)
-    }
-
-    /// Projects a complete checkpoint configuration onto its ordinary target decoder.
-    ///
-    /// The returned value deliberately excludes embedded prediction units while
-    /// retaining every target-layer geometry and physical-format decision.  It
-    /// is used only after the complete artifact has passed admission; prediction
-    /// parameters remain owned by the separately typed prediction extension.
-    pub fn prediction_target(&self) -> Result<Self, ConfigError> {
-        if self.num_nextn_predict_layers == 0 {
-            return Ok(self.clone());
-        }
-        let mut target = self.clone();
-        target.policy.num_nextn_predict_layers = 0;
-        target.parameters = Some(std::sync::Arc::new(self.parameters().target_only()));
-        target.validate()?;
-        Ok(target)
-    }
-
-    /// Returns whether any normalized decoder layer uses routed experts.
-    pub fn has_sparse_moe_layers(&self) -> bool {
-        self.num_nextn_predict_layers > 0
-            || self
-                .layer_schedule
-                .iter()
-                .any(|policy| *policy == LayerPolicy::SparseMoe)
-    }
-
-    /// Resolves a canonical matrix, preserving the published dense embedding,
-    /// readout and router unless an admitted per-parameter transform overrides it.
-    pub fn linear_format_for(&self, name: &str) -> LinearFormat {
-        self.linear_formats
-            .get(name)
-            .copied()
-            .or_else(|| {
-                if !self.compressed_glm {
-                    return None;
-                }
-                let (root, path) = name.split_once(".experts.")?;
-                let (index, projection) = path.split_once('.')?;
-                index.parse::<usize>().ok()?;
-                let bank = match projection {
-                    "gate_proj.weight" | "up_proj.weight" => "gate_up_proj",
-                    "down_proj.weight" => "down_proj",
-                    _ => return None,
-                };
-                self.linear_formats
-                    .get(&format!("{root}.experts.{bank}"))
-                    .copied()
-            })
-            .unwrap_or_else(|| {
-                if matches!(name, "model.embed_tokens.weight" | "lm_head.weight")
-                    || name.ends_with(".mlp.gate.weight")
-                {
-                    LinearFormat::Dense
-                } else {
-                    self.linear_format
-                }
-            })
-    }
-
-    /// Validates all derived geometry and execution policies.
-    pub fn validate(&self) -> Result<(), ConfigError> {
-        if self.model_type != self.layout.family().canonical_name() {
-            return Err(invalid(format!(
-                "unsupported model_type {:?}",
-                self.model_type
-            )));
-        }
-        for (name, value) in [
-            ("hidden_size", self.hidden_size),
-            ("intermediate_size", self.intermediate_size),
-            ("moe_intermediate_size", self.moe_intermediate_size),
-            ("num_hidden_layers", self.num_hidden_layers),
-            ("num_attention_heads", self.num_attention_heads),
-            ("vocab_size", self.vocab_size),
-            ("max_position_embeddings", self.max_position_embeddings),
-            ("kv_lora_rank", self.kv_lora_rank),
-            ("qk_nope_head_dim", self.qk_nope_head_dim),
-            ("qk_rope_head_dim", self.qk_rope_head_dim),
-            ("v_head_dim", self.v_head_dim),
-        ] {
-            if value <= 0 {
-                return Err(invalid(format!("{name} must be positive, got {value}")));
-            }
-        }
-        if self.layer_schedule.len() != self.num_hidden_layers as usize {
-            return Err(invalid(
-                "MLA/MoE target schedule length differs from num_hidden_layers",
-            ));
-        }
-        if self.layout.family() == crate::ModelKind::Glm4MoeLite && self.q_lora_rank.is_none() {
-            return Err(invalid("GLM requires a positive query LoRA rank"));
-        }
-        if self.qk_rope_head_dim % 2 != 0
-            || self.q_lora_rank.is_some_and(|rank| rank <= 0)
-            || !self.rms_norm_eps.is_finite()
-            || self.rms_norm_eps <= 0.0
-            || !self.rope_theta.is_finite()
-            || self.rope_theta <= 0.0
-            || !self.routed_scaling_factor.is_finite()
-            || self.routed_scaling_factor <= 0.0
-        {
-            return Err(invalid(
-                "invalid rotary, normalization, or low-rank geometry",
-            ));
-        }
-        let group_capacity = self.n_routed_experts.checked_div(self.n_group.max(1));
-        if self.n_routed_experts <= 0
-            || self.n_shared_experts <= 0
-            || self.num_experts_per_tok <= 0
-            || self.num_experts_per_tok > self.n_routed_experts
-            || self.n_group <= 0
-            || self.n_routed_experts % self.n_group != 0
-            || self.topk_group <= 0
-            || self.topk_group > self.n_group
-            || group_capacity
-                .is_none_or(|capacity| self.num_experts_per_tok > self.topk_group * capacity)
-        {
-            return Err(invalid("invalid routed-expert group geometry"));
-        }
-        if self.tie_word_embeddings || self.num_nextn_predict_layers < 0 {
-            return Err(invalid(
-                "MLA/MoE requires untied embeddings and nonnegative MTP layers",
-            ));
-        }
-        if let Some(yarn) = &self.rope_scaling {
-            if yarn.r#type != "yarn" || yarn.rotary_algorithm().validate().is_err() {
-                return Err(invalid("invalid YaRN configuration"));
-            }
-        }
-        self.linear_format
-            .validate()
-            .map_err(|error| invalid(error.to_string()))
-    }
-}
-
 /// Parses DeepSeek-V3/R1 and GLM-4.7-Flash configurations.
 pub fn parse_mla_moe_config(value: &Value) -> Result<MlaMoeArgs, ConfigError> {
     let mut fields = value.clone();
-    let compressed_glm = super::checkpoint::compressed_glm::is_declared(value);
-    if compressed_glm {
+    let compressed_tensors = super::checkpoint::compressed_glm::is_declared(value);
+    if compressed_tensors {
         super::checkpoint::compressed_glm::validate(value).map_err(invalid)?;
         fields
             .as_object_mut()
@@ -694,7 +268,7 @@ pub fn parse_mla_moe_config(value: &Value) -> Result<MlaMoeArgs, ConfigError> {
         }
     };
     let mut args = source.normalize(layout, false)?;
-    args.compressed_glm = compressed_glm;
+    args.compressed_tensors = compressed_tensors;
     if value
         .get("architectures")
         .and_then(Value::as_array)
@@ -1448,12 +1022,7 @@ pub fn parse_v4_config(value: &Value) -> Result<V4Args, ConfigError> {
     serde_json::from_value::<V4Source>(value.clone())?.normalize()
 }
 
-/// Returns whether a DeepSeek2 catalog stores the MLA B projection as
-/// separate key and value tensors rather than one fused tensor.
-pub fn mla_moe_uses_split_kv(catalog: &impl GgufTensorCatalog) -> bool {
-    catalog.contains("blk.0.attn_k_b.weight")
-}
-
+pub use crate::latent_moe::gguf::mla_moe_uses_split_kv;
 /// Recognizes the model basename or lineage, independently of the conversion's display name.
 fn mla_gguf_model_identity(
     key: &str,
@@ -1549,98 +1118,13 @@ pub fn parse_mla_moe_gguf(
         )));
     }
     let layout = mla_moe_gguf_layout(metadata)?;
-    let key = |suffix: &str| format!("deepseek2.{suffix}");
-    let rope = gguf_i32(metadata, &key("rope.dimension_count"))?;
-    let split = mla_moe_uses_split_kv(catalog);
-    let fused = catalog.contains("blk.0.attn_kv_b.weight");
-    if split == fused {
-        return Err(invalid(
-            "GGUF catalog must contain exactly one fused or split MLA KV-B layout",
-        ));
-    }
-    // Fused files predating the dedicated MLA keys publish the uncompressed
-    // head widths in the ordinary attention keys.
-    let width = |ordinary, mla| {
-        let field = if fused && !metadata.contains_key(&key(mla)) {
-            ordinary
-        } else {
-            mla
-        };
-        gguf_i32(metadata, &key(field))
-    };
-    let key_width = width("attention.key_length", "attention.key_length_mla")?;
-    let groups = match (
-        metadata.contains_key(&key("expert_group_count")),
-        metadata.contains_key(&key("expert_group_used_count")),
-    ) {
-        (true, true) => (
-            gguf_i32(metadata, &key("expert_group_count"))?,
-            gguf_i32(metadata, &key("expert_group_used_count"))?,
-        ),
-        (false, false) => (1, 1),
-        _ => {
-            return Err(invalid(
-                "GGUF expert group counts must be declared together",
-            ))
-        }
-    };
-    let nope = key_width
-        .checked_sub(rope)
-        .ok_or_else(|| invalid("GGUF MLA key length is smaller than its rotary length"))?;
-    let query_rank = gguf_optional_i64(metadata, &key("attention.q_lora_rank"))?
-        .map(i32::try_from)
-        .transpose()
-        .map_err(|_| invalid("GGUF query LoRA rank exceeds i32"))?
-        .filter(|rank| *rank > 0);
-    let rope_scaling = parse_gguf_yarn(metadata, "deepseek2", true)?;
-    let gating = gguf_optional_i64(metadata, &key("expert_gating_func"))?.unwrap_or(2);
-    if gating != 2 {
-        return Err(invalid(format!(
-            "GGUF expert_gating_func {gating} is not sigmoid (2)"
-        )));
-    }
-    let args = MlaMoeSource {
-        model_type: layout.family().canonical_name().into(),
-        hidden_size: gguf_i32(metadata, &key("embedding_length"))?,
-        intermediate_size: gguf_i32(metadata, &key("feed_forward_length"))?,
-        moe_intermediate_size: gguf_i32(metadata, &key("expert_feed_forward_length"))?,
-        num_hidden_layers: gguf_i32(metadata, &key("block_count"))?,
-        num_attention_heads: gguf_i32(metadata, &key("attention.head_count"))?,
-        vocab_size: gguf_vocab_size(metadata, "deepseek2")?,
-        rms_norm_eps: gguf_f32(metadata, &key("attention.layer_norm_rms_epsilon"))?,
-        max_position_embeddings: gguf_i32(metadata, &key("context_length"))?,
-        rope_theta: gguf_optional_f32(metadata, &key("rope.freq_base"))?
-            .unwrap_or_else(default_rope_theta),
-        rope_interleave: true,
-        rope_scaling,
-        q_lora_rank: query_rank,
-        kv_lora_rank: gguf_i32(metadata, &key("attention.kv_lora_rank"))?,
-        qk_nope_head_dim: nope,
-        qk_rope_head_dim: rope,
-        v_head_dim: width("attention.value_length", "attention.value_length_mla")?,
-        first_k_dense_replace: gguf_i32(metadata, &key("leading_dense_block_count"))?,
-        moe_layer_freq: 1,
-        n_routed_experts: gguf_i32(metadata, &key("expert_count"))?,
-        n_shared_experts: gguf_optional_i64(metadata, &key("expert_shared_count"))?
-            .map(i32::try_from)
-            .transpose()
-            .map_err(|_| invalid("GGUF shared expert count exceeds i32"))?
-            .unwrap_or(1),
-        num_experts_per_tok: gguf_i32(metadata, &key("expert_used_count"))?,
-        n_group: groups.0,
-        topk_group: groups.1,
-        topk_method: "noaux_tc".into(),
-        scoring_func: "sigmoid".into(),
-        norm_topk_prob: gguf_optional_bool(metadata, &key("expert_weights_norm"))?.unwrap_or(true),
-        routed_scaling_factor: gguf_optional_f32(metadata, &key("expert_weights_scale"))?
-            .unwrap_or(1.0),
-        num_nextn_predict_layers: 0,
-        quantization_config: None,
-        quantization: None,
-        tie_word_embeddings: false,
-    }
-    .normalize(layout, split)?;
-    Ok(args)
+    crate::latent_moe::gguf::parse(
+        catalog,
+        metadata,
+        layout,
+        crate::latent_moe::config::Routing::CorrectedSigmoid,
+        None,
+    )
 }
 
 /// Parses strict llama.cpp `deepseek4` base-model GGUF metadata into neutral
@@ -1735,192 +1219,7 @@ pub fn parse_v4_gguf(metadata: &HashMap<String, MetadataValue>) -> Result<V4Args
     .normalize()
 }
 
-fn parse_gguf_yarn(
-    metadata: &HashMap<String, MetadataValue>,
-    architecture: &str,
-    deepseek2_log_multiplier: bool,
-) -> Result<Option<YarnConfig>, ConfigError> {
-    let key = |suffix: &str| format!("{architecture}.{suffix}");
-    match gguf_optional_string(metadata, &key("rope.scaling.type"))? {
-        None => Ok(None),
-        Some(kind) if matches!(kind.as_str(), "none" | "default") => Ok(None),
-        Some(kind) if kind == "yarn" => Ok(Some(YarnConfig {
-            r#type: kind,
-            factor: gguf_f32(metadata, &key("rope.scaling.factor"))?,
-            original_max_position_embeddings: gguf_i32(
-                metadata,
-                &key("rope.scaling.original_context_length"),
-            )?,
-            beta_fast: gguf_optional_f32(metadata, &key("rope.scaling.yarn_beta_fast"))?
-                .unwrap_or_else(default_beta_fast),
-            beta_slow: gguf_optional_f32(metadata, &key("rope.scaling.yarn_beta_slow"))?
-                .unwrap_or_else(default_beta_slow),
-            mscale: 1.0,
-            mscale_all_dim: if deepseek2_log_multiplier {
-                gguf_optional_f32(metadata, &key("rope.scaling.yarn_log_multiplier"))?
-                    .map(|value| value / 0.1)
-                    .unwrap_or(1.0)
-            } else {
-                0.0
-            },
-        })),
-        Some(kind) => Err(ConfigError::Invalid(format!(
-            "{architecture} GGUF RoPE scaling {kind:?} is unsupported"
-        ))),
-    }
-}
-
-fn gguf_vocab_size(
-    metadata: &HashMap<String, MetadataValue>,
-    architecture: &str,
-) -> Result<i32, ConfigError> {
-    gguf_i32(metadata, &format!("{architecture}.vocab_size"))
-}
-
-fn gguf_string(
-    metadata: &HashMap<String, MetadataValue>,
-    key: &str,
-) -> Result<String, ConfigError> {
-    gguf_optional_string(metadata, key)?.ok_or_else(|| gguf_missing(key))
-}
-
-fn gguf_optional_string(
-    metadata: &HashMap<String, MetadataValue>,
-    key: &str,
-) -> Result<Option<String>, ConfigError> {
-    match metadata.get(key) {
-        Some(MetadataValue::String(value)) => Ok(Some(value.clone())),
-        Some(_) => Err(gguf_wrong_type(key)),
-        None => Ok(None),
-    }
-}
-
-fn gguf_i32(metadata: &HashMap<String, MetadataValue>, key: &str) -> Result<i32, ConfigError> {
-    let value = gguf_optional_i64(metadata, key)?.ok_or_else(|| gguf_missing(key))?;
-    i32::try_from(value)
-        .map_err(|_| ConfigError::Invalid(format!("GGUF metadata value {key:?} exceeds i32")))
-}
-
-fn gguf_optional_i64(
-    metadata: &HashMap<String, MetadataValue>,
-    key: &str,
-) -> Result<Option<i64>, ConfigError> {
-    match metadata.get(key) {
-        Some(value) => value.as_i64().map(Some).ok_or_else(|| gguf_wrong_type(key)),
-        None => Ok(None),
-    }
-}
-
-fn gguf_f32(metadata: &HashMap<String, MetadataValue>, key: &str) -> Result<f32, ConfigError> {
-    gguf_optional_f32(metadata, key)?.ok_or_else(|| gguf_missing(key))
-}
-
-fn gguf_optional_f32(
-    metadata: &HashMap<String, MetadataValue>,
-    key: &str,
-) -> Result<Option<f32>, ConfigError> {
-    match metadata.get(key) {
-        Some(value) => value.as_f32().map(Some).ok_or_else(|| gguf_wrong_type(key)),
-        None => Ok(None),
-    }
-}
-
-fn gguf_optional_bool(
-    metadata: &HashMap<String, MetadataValue>,
-    key: &str,
-) -> Result<Option<bool>, ConfigError> {
-    match metadata.get(key) {
-        Some(MetadataValue::Bool(value)) => Ok(Some(*value)),
-        Some(value) => value
-            .as_i64()
-            .map(|value| Some(value != 0))
-            .ok_or_else(|| gguf_wrong_type(key)),
-        None => Ok(None),
-    }
-}
-
-fn gguf_bool(metadata: &HashMap<String, MetadataValue>, key: &str) -> Result<bool, ConfigError> {
-    gguf_optional_bool(metadata, key)?.ok_or_else(|| gguf_missing(key))
-}
-
-fn gguf_i32_array(
-    metadata: &HashMap<String, MetadataValue>,
-    key: &str,
-) -> Result<Vec<i32>, ConfigError> {
-    metadata
-        .get(key)
-        .and_then(MetadataValue::to_i64_vec)
-        .ok_or_else(|| gguf_wrong_type(key))?
-        .into_iter()
-        .map(|value| {
-            i32::try_from(value).map_err(|_| {
-                ConfigError::Invalid(format!("GGUF metadata array {key:?} exceeds i32"))
-            })
-        })
-        .collect()
-}
-
-fn gguf_uniform_f32_array(
-    metadata: &HashMap<String, MetadataValue>,
-    key: &str,
-    expected: i32,
-) -> Result<f32, ConfigError> {
-    let values = match metadata.get(key) {
-        Some(MetadataValue::Array(MetadataArray::Float32(values))) => values.clone(),
-        Some(MetadataValue::Array(MetadataArray::Float64(values))) => {
-            values.iter().map(|value| *value as f32).collect()
-        }
-        _ => return Err(gguf_wrong_type(key)),
-    };
-    let expected = usize::try_from(expected)
-        .map_err(|_| ConfigError::Invalid("GGUF array length is negative".into()))?;
-    if values.len() != expected || values.is_empty() {
-        return Err(ConfigError::Invalid(format!(
-            "GGUF metadata array {key:?} has {} values, expected {expected}",
-            values.len()
-        )));
-    }
-    let first = values[0];
-    if values
-        .iter()
-        .any(|value| value.to_bits() != first.to_bits())
-    {
-        return Err(ConfigError::Invalid(format!(
-            "GGUF metadata array {key:?} must be uniform"
-        )));
-    }
-    Ok(first)
-}
-
-fn gguf_missing(key: &str) -> ConfigError {
-    ConfigError::Invalid(format!("GGUF metadata is missing required key {key:?}"))
-}
-
-fn gguf_wrong_type(key: &str) -> ConfigError {
-    ConfigError::Invalid(format!("GGUF metadata key {key:?} has the wrong type"))
-}
-
-/// Derives the canonical MLA/MoE cache-relevant architecture fingerprint.
-pub fn mla_moe_architecture_fingerprint(args: &MlaMoeArgs) -> String {
-    oi_kit_inference_core::cache::derive_prompt_cache_architecture_fingerprint(
-        args.layout.family().canonical_name(),
-        [
-            ("mla_equation_revision", "2".to_owned()),
-            ("model_type", args.model_type.clone()),
-            ("source_layout", format!("{:?}", args.layout)),
-            ("absorbed_projections", args.split_kv.to_string()),
-            ("rope_interleave", args.rope_interleave.to_string()),
-            ("hidden_size", args.hidden_size.to_string()),
-            ("num_hidden_layers", args.num_hidden_layers.to_string()),
-            ("num_attention_heads", args.num_attention_heads.to_string()),
-            ("kv_lora_rank", args.kv_lora_rank.to_string()),
-            ("qk_rope_head_dim", args.qk_rope_head_dim.to_string()),
-            ("layer_schedule", format!("{:?}", args.layer_schedule)),
-            ("linear_format", format!("{:?}", args.linear_format)),
-        ],
-    )
-}
-
+pub use crate::latent_moe::mla_moe_architecture_fingerprint;
 /// Derives the canonical V4 cache-relevant architecture fingerprint.
 pub fn v4_architecture_fingerprint(args: &V4Args) -> String {
     oi_kit_inference_core::cache::derive_prompt_cache_architecture_fingerprint(

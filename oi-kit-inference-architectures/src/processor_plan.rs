@@ -585,7 +585,7 @@ enum ArtifactFamilyPlan {
 
 #[derive(Debug, Clone)]
 enum NormalizedProcessorPlan {
-    NemotronLabsDiffusion(crate::nemotron_labs_diffusion::processing::ImageProcessor),
+    NemotronLabsDiffusion(crate::pixtral::processing::ImageProcessor),
     Gemma4(Gemma4ProcessorPlan),
     Inkling(InklingProcessorPlan),
     Inkling2(crate::inkling2_loop::Inkling2ProcessorPlan),
@@ -1160,18 +1160,26 @@ impl ArtifactArchitecturePlan {
                 Some(NormalizedProcessorPlan::Qwen(declaration.processor(bytes)?))
             }
             ModelKind::Mistral3 | ModelKind::NemotronLabsDiffusion => {
-                let crate::configuration::SafetensorsModelConfig::NemotronLabsDiffusion(config) =
-                    architecture.model()
-                else {
-                    return Err(invalid(
-                        "Pixtral processor requires its admitted configuration",
-                    ));
+                use crate::configuration::SafetensorsModelConfig;
+                use crate::pixtral::ImageConfiguration;
+                let components = match architecture.model() {
+                    SafetensorsModelConfig::NemotronLabsDiffusion(config) => config
+                        .vision
+                        .as_ref()
+                        .map(|_| config.image_config())
+                        .transpose()
+                        .map_err(|e| invalid(e.to_string()))?,
+                    SafetensorsModelConfig::MlaMoe(args) => args.image.clone(),
+                    _ => {
+                        return Err(invalid(
+                            "Pixtral processor requires its admitted configuration",
+                        ))
+                    }
                 };
-                config
-                    .vision
+                components
                     .as_ref()
-                    .map(|_| {
-                        crate::nemotron_labs_diffusion::processing::ImageProcessor::from_sidecar(
+                    .map(|config| {
+                        crate::pixtral::processing::ImageProcessor::from_sidecar(
                             config, combined, image,
                         )
                         .map(NormalizedProcessorPlan::NemotronLabsDiffusion)
@@ -1240,6 +1248,27 @@ impl ArtifactArchitecturePlan {
                 .collect::<HashMap<_, _>>()
         };
         let processor = match architecture {
+            GgufArchitecture::Mistral4 => self
+                .media_projector
+                .as_ref()
+                .map(|plan| {
+                    let crate::gguf_companion::GgufMediaProjectorConfig::MistralMoe {
+                        config, ..
+                    } = plan.model()
+                    else {
+                        return Err(invalid("expected a Pixtral companion"));
+                    };
+                    crate::pixtral::processing::ImageProcessor::new(
+                        config
+                            .image
+                            .as_ref()
+                            .ok_or_else(|| invalid("missing Pixtral geometry"))?,
+                        1540,
+                    )
+                    .map(NormalizedProcessorPlan::NemotronLabsDiffusion)
+                    .map_err(|e| invalid(e.to_string()))
+                })
+                .transpose()?,
             GgufArchitecture::NemotronLabsDiffusion => self
                 .media_projector
                 .as_ref()
@@ -1251,7 +1280,7 @@ impl ArtifactArchitecturePlan {
                     else {
                         return Err(invalid("Pixtral processor requires its admitted companion"));
                     };
-                    crate::nemotron_labs_diffusion::processing::ImageProcessor::new(
+                    crate::pixtral::processing::ImageProcessor::new(
                         config,
                         if config.is_causal() { 1540 } else { 1400 },
                     )
@@ -1485,7 +1514,7 @@ impl ArtifactArchitecturePlan {
     /// Returns the admitted Pixtral pixel, patch and marker policy.
     pub const fn nemotron_labs_diffusion(
         &self,
-    ) -> Option<&crate::nemotron_labs_diffusion::processing::ImageProcessor> {
+    ) -> Option<&crate::pixtral::processing::ImageProcessor> {
         match &self.processor {
             Some(NormalizedProcessorPlan::NemotronLabsDiffusion(plan)) => Some(plan),
             _ => None,

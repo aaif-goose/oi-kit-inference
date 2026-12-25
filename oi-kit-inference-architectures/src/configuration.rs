@@ -80,7 +80,9 @@ impl ModelConfigurationResolver for ModelConfigurations {
             )
             .map(|requirement| vec![requirement]);
         }
-        if crate::nemotron_labs_diffusion::gguf::is_causal_pixtral(checkpoint) {
+        if crate::nemotron_labs_diffusion::gguf::is_causal_pixtral(checkpoint)
+            || crate::mistral_moe::is_gguf(checkpoint)
+        {
             return GgufCompanionRequirement::new(
                 ArtifactCompanionRole::MediaProjector,
                 false,
@@ -624,6 +626,8 @@ pub enum GgufArchitecture {
     KimiLinear,
     /// `deepseek2`.
     DeepSeek2,
+    /// Softmax-routed latent decoder with an optional Pixtral companion.
+    Mistral4,
     /// `deepseek4`.
     DeepSeek4,
     /// `gpt-oss`.
@@ -690,6 +694,7 @@ impl GgufArchitecture {
             "k2-horizon" => Ok(Self::K2Horizon),
             "kimi-linear" => Ok(Self::KimiLinear),
             "deepseek2" => Ok(Self::DeepSeek2),
+            "mistral4" => Ok(Self::Mistral4),
             "deepseek4" => Ok(Self::DeepSeek4),
             "gpt-oss" => Ok(Self::GptOss),
             "inkling" => Ok(Self::Inkling),
@@ -731,7 +736,7 @@ impl GgufArchitecture {
             Self::NemotronLabsDiffusion => ModelKind::NemotronLabsDiffusion,
             Self::K2Horizon => ModelKind::K2Horizon,
             Self::KimiLinear => ModelKind::KimiLinear,
-            Self::DeepSeek2 => match model {
+            Self::Mistral4 | Self::DeepSeek2 => match model {
                 GgufModelConfig::MlaMoe(args) => args.layout.family(),
                 _ => unreachable!("deepseek2 admission constructs a latent-attention decoder"),
             },
@@ -767,6 +772,7 @@ impl GgufArchitecture {
             Self::K2Horizon => "k2-horizon",
             Self::KimiLinear => "kimi-linear",
             Self::DeepSeek2 => "deepseek2",
+            Self::Mistral4 => "mistral4",
             Self::DeepSeek4 => "deepseek4",
             Self::GptOss => "gpt-oss",
             Self::Inkling => "inkling",
@@ -1050,7 +1056,7 @@ pub enum SafetensorsModelConfig {
     /// Exact shared-backbone and optional Pixtral geometry.
     NemotronLabsDiffusion(crate::nemotron_labs_diffusion::FamilyConfig),
     /// Latent-attention decoder geometry for DeepSeek-V3/R1 and GLM-4.7-Flash.
-    MlaMoe(crate::deepseek::MlaMoeArgs),
+    MlaMoe(crate::latent_moe::MlaMoeArgs),
     /// DeepSeek-V4 family geometry.
     DeepSeekV4(crate::deepseek::V4Args),
     /// Shared context/refinement and optional image geometry.
@@ -1127,7 +1133,7 @@ pub enum GgufModelConfig {
     /// Pinned normalized text conversion and its already-open source projection.
     NemotronLabsDiffusion(crate::nemotron_labs_diffusion::gguf::TextGgufPlan),
     /// Latent-attention decoder geometry for DeepSeek-V3/R1 and GLM-4.7-Flash.
-    MlaMoe(crate::deepseek::MlaMoeArgs),
+    MlaMoe(crate::latent_moe::MlaMoeArgs),
     /// DeepSeek-V4 family geometry.
     DeepSeekV4(crate::deepseek::V4Args),
     /// Shared context/refinement and optional image geometry.
@@ -1667,7 +1673,7 @@ impl SafetensorsArchitecturePlan {
         };
         let checkpoint = match &model {
             SafetensorsModelConfig::MlaMoe(args) => {
-                crate::deepseek::mla_moe_safetensors_plan(args, true)
+                crate::latent_moe::checkpoint::mla_moe_safetensors_plan(args, true)
             }
             SafetensorsModelConfig::DeepSeekV4(args) => crate::deepseek::v4_safetensors_plan(args),
             SafetensorsModelConfig::Inkling(args) => crate::inkling::safetensors_plan(args),
@@ -1755,12 +1761,13 @@ impl SafetensorsArchitecturePlan {
         let SafetensorsModelConfig::MlaMoe(args) = &self.model else {
             return Ok(());
         };
-        if args.compressed_glm {
+        if args.compressed_tensors {
             let config =
                 crate::deepseek::checkpoint::compressed_glm::resolve(args, source, tensors)
                     .map_err(|error| invalid_configuration(self.kind, error))?;
-            self.checkpoint = crate::deepseek::mla_moe_safetensors_plan(&config, true)
-                .map_err(|error| invalid_configuration(self.kind, error))?;
+            self.checkpoint =
+                crate::latent_moe::checkpoint::mla_moe_safetensors_plan(&config, true)
+                    .map_err(|error| invalid_configuration(self.kind, error))?;
             self.model = SafetensorsModelConfig::MlaMoe(config);
             return Ok(());
         }
@@ -1772,8 +1779,9 @@ impl SafetensorsArchitecturePlan {
             let config = args
                 .glm_mlx_target()
                 .map_err(|error| invalid_configuration(self.kind, error))?;
-            self.checkpoint = crate::deepseek::mla_moe_safetensors_plan(&config, true)
-                .map_err(|error| invalid_configuration(self.kind, error))?;
+            self.checkpoint =
+                crate::latent_moe::checkpoint::mla_moe_safetensors_plan(&config, true)
+                    .map_err(|error| invalid_configuration(self.kind, error))?;
             self.model = SafetensorsModelConfig::MlaMoe(config);
             return Ok(());
         }
@@ -1796,8 +1804,9 @@ impl SafetensorsArchitecturePlan {
                 let config = args
                     .prediction_target()
                     .map_err(|error| invalid_configuration(self.kind, error))?;
-                self.checkpoint = crate::deepseek::mla_moe_safetensors_plan(&config, true)
-                    .map_err(|error| invalid_configuration(self.kind, error))?;
+                self.checkpoint =
+                    crate::latent_moe::checkpoint::mla_moe_safetensors_plan(&config, true)
+                        .map_err(|error| invalid_configuration(self.kind, error))?;
                 self.model = SafetensorsModelConfig::MlaMoe(config);
             }
             return Ok(());
@@ -1819,7 +1828,7 @@ impl SafetensorsArchitecturePlan {
         let config = args
             .with_formats(LinearFormat::Dense, Default::default())
             .map_err(|error| invalid_configuration(self.kind, error))?;
-        self.checkpoint = crate::deepseek::mla_moe_safetensors_plan(&config, true)
+        self.checkpoint = crate::latent_moe::checkpoint::mla_moe_safetensors_plan(&config, true)
             .map_err(|error| invalid_configuration(self.kind, error))?;
         self.model = SafetensorsModelConfig::MlaMoe(config);
         Ok(())
@@ -2153,7 +2162,7 @@ impl PredictionExtensionPlan {
             } else {
                 let definition = match (kind, complete_architecture.model()) {
                     (PredictionExtensionKind::MlaMoeMtp, SafetensorsModelConfig::MlaMoe(args)) => {
-                        crate::deepseek::mla_moe::component_definition(args, None)
+                        crate::latent_moe::mla_moe::component_definition(args, None)
                     }
                     (
                         PredictionExtensionKind::DeepSeekV4Embedded,
@@ -2544,6 +2553,11 @@ fn resolve_safetensors_architecture(
     kind: ModelKind,
 ) -> Result<SafetensorsArchitecturePlan, ArtifactError> {
     let model = match kind {
+        ModelKind::Mistral3 if crate::mistral_moe::recognizes(json) => {
+            crate::mistral_moe::parse(json)
+                .map(SafetensorsModelConfig::MlaMoe)
+                .map_err(|error| invalid_configuration(kind, error))
+        }
         ModelKind::Mistral3 | ModelKind::NemotronLabsDiffusion => {
             crate::nemotron_labs_diffusion::FamilyConfig::from_hf_value(json)
                 .map(SafetensorsModelConfig::NemotronLabsDiffusion)
@@ -2753,8 +2767,12 @@ fn resolve_safetensors_architecture(
             crate::qwen4_exp::checkpoint::schema::safetensors_config_plan(config, encoding)
                 .map_err(|error| invalid_configuration(kind, error))?
         }
+        SafetensorsModelConfig::MlaMoe(args) if kind == ModelKind::Mistral3 => {
+            crate::mistral_moe::checkpoint::plan(args)
+                .map_err(|e| invalid_configuration(kind, e))?
+        }
         SafetensorsModelConfig::MlaMoe(args) => {
-            crate::deepseek::mla_moe_safetensors_plan(args, true)
+            crate::latent_moe::checkpoint::mla_moe_safetensors_plan(args, true)
                 .map_err(|error| invalid_configuration(kind, error))?
         }
         SafetensorsModelConfig::DeepSeekV4(args) => crate::deepseek::v4_safetensors_plan(args)

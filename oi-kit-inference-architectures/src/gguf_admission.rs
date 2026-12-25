@@ -54,9 +54,14 @@ pub(crate) fn resolve(
     architecture: GgufArchitecture,
     checkpoint: &Checkpoint,
 ) -> Result<(GgufArchitecturePlan, CheckpointValidation), ArtifactError> {
+    let architecture = if crate::mistral_moe::is_gguf(checkpoint) {
+        GgufArchitecture::Mistral4
+    } else {
+        architecture
+    };
     let prepared = match architecture {
-        GgufArchitecture::DeepSeek2 => {
-            crate::deepseek::checkpoint::prepare_v3_gguf_recipes(checkpoint)?
+        GgufArchitecture::Mistral4 | GgufArchitecture::DeepSeek2 => {
+            crate::latent_moe::checkpoint::prepare_mla_gguf_recipes(checkpoint)?
         }
         GgufArchitecture::DeepSeek4 => {
             crate::deepseek::checkpoint::prepare_v4_gguf_values(checkpoint)?
@@ -218,9 +223,8 @@ fn canonical_tensor_mapping(
         GgufModelConfig::Inkling2Loop(config) => config
             .prepared_checkpoint()
             .translated_outputs(str::to_owned),
-        GgufModelConfig::MlaMoe(_) => {
-            checkpoint.translated_outputs(crate::deepseek::translate_mla_moe_gguf_weight_name)
-        }
+        GgufModelConfig::MlaMoe(_) => checkpoint
+            .translated_outputs(crate::latent_moe::checkpoint::translate_mla_moe_gguf_weight_name),
         GgufModelConfig::DeepSeekV4(_) => {
             checkpoint.translated_outputs(crate::deepseek::translate_v4_gguf_weight_name)
         }
@@ -307,9 +311,22 @@ fn checkpoint_linear_formats(
     Ok(formats)
 }
 
-// Gate and up are decoded before being fused. Down is a direct source and
-// keeps its selected representation, including any associated scale and bias.
-fn routed_down_formats(
+/// Parse the latent-attention decoder declared by a GGUF tensor catalog.
+/// Some Mistral releases use the same architecture key as DeepSeek and GLM.
+pub fn parse_mla_moe_gguf(
+    catalog: &impl crate::GgufTensorCatalog,
+    metadata: &HashMap<String, MetadataValue>,
+) -> Result<crate::latent_moe::MlaMoeArgs, crate::latent_moe::config::ConfigError> {
+    if crate::mistral_moe::recognizes_gguf(metadata) {
+        crate::mistral_moe::parse_gguf(catalog, metadata)
+    } else {
+        crate::deepseek::parse_mla_moe_gguf(catalog, metadata)
+    }
+}
+
+// Keep the selected representation and companions for direct expert matrices.
+// Separate gate and up sources are decoded before row fusion.
+fn direct_expert_formats(
     checkpoint: &Checkpoint,
     translate: impl Fn(&str) -> String,
 ) -> Result<HashMap<String, oi_kit_inference_checkpoint::WeightQuantization>, String> {
@@ -319,7 +336,7 @@ fn routed_down_formats(
             if name.ends_with(".weight") {
                 name.truncate(name.len() - ".weight".len());
             }
-            name.ends_with(".experts.down_proj")
+            (name.ends_with(".experts.down_proj") || name.ends_with(".experts.gate_up_proj"))
                 .then_some((name, format))
         })
         .collect())
@@ -422,16 +439,16 @@ fn resolve_family(
                 Some(CheckpointValidation::Exact),
             ))
         }
-        GgufArchitecture::DeepSeek2 => {
-            let args = crate::deepseek::parse_mla_moe_gguf(checkpoint, &metadata)
-                .map_err(|error| error.to_string())?;
-            let mut formats = routed_down_formats(
+        GgufArchitecture::Mistral4 | GgufArchitecture::DeepSeek2 => {
+            let args =
+                parse_mla_moe_gguf(checkpoint, &metadata).map_err(|error| error.to_string())?;
+            let mut formats = direct_expert_formats(
                 checkpoint,
-                crate::deepseek::translate_mla_moe_gguf_weight_name,
+                crate::latent_moe::checkpoint::translate_mla_moe_gguf_weight_name,
             )?;
             for (layer, policy) in args.layer_schedule.iter().enumerate() {
-                if *policy == crate::deepseek::LayerPolicy::SparseMoe {
-                    let bank = crate::deepseek::mla_moe::expert_bank_spec(&args, layer)
+                if !args.fused_gate_up && *policy == crate::latent_moe::LayerPolicy::SparseMoe {
+                    let bank = crate::latent_moe::mla_moe::expert_bank_spec(&args, layer)
                         .map_err(|e| e.to_string())?;
                     let params = bank.packed_parameters().map_err(|e| e.to_string())?;
                     let root = format!("model.layers.{layer}.mlp.experts");
@@ -442,14 +459,14 @@ fn resolve_family(
                     )?;
                 }
             }
-            let args = crate::deepseek::mla_moe_with_checkpoint_formats(
+            let args = crate::latent_moe::checkpoint::mla_moe_with_checkpoint_formats(
                 &args,
                 formats
                     .into_iter()
                     .map(|(name, format)| (name, format.into()))
                     .collect(),
             )?;
-            let plan = crate::deepseek::mla_moe_gguf_plan(&args)?;
+            let plan = crate::latent_moe::checkpoint::mla_moe_gguf_plan(&args)?;
             Ok((GgufModelConfig::MlaMoe(args), plan, None))
         }
         GgufArchitecture::DeepSeek4 => {
@@ -522,7 +539,7 @@ fn resolve_family(
             let args = crate::lfm2::model_args_from_gguf_catalog(checkpoint, &metadata)
                 .map_err(|error| error.to_string())?;
             let args = if args.has_sparse_moe_layers() {
-                let formats = routed_down_formats(checkpoint, |name| {
+                let formats = direct_expert_formats(checkpoint, |name| {
                     crate::lfm2::translate_gguf_weight_name(name, true)
                 })?;
                 crate::lfm2::with_checkpoint_formats(&args, formats)?
@@ -600,7 +617,7 @@ fn resolve_family(
                 .map_err(|error| error.to_string())?;
             let args = if args.is_moe() {
                 let names = crate::muse::TextGgufNames::new(&args)?;
-                let formats = routed_down_formats(checkpoint, |name| names.translate(name))?;
+                let formats = direct_expert_formats(checkpoint, |name| names.translate(name))?;
                 crate::muse::with_checkpoint_formats(&args, formats)?
             } else {
                 args

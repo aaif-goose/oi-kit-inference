@@ -7,6 +7,7 @@ use oi_kit_inference_core::*;
 mod components;
 mod families;
 mod nemotron_labs_diffusion;
+mod pixtral;
 mod routed_components;
 mod voicechat;
 

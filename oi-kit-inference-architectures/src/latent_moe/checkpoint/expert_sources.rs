@@ -24,7 +24,7 @@ fn names(
         independent,
     }
 }
-pub(super) fn mla_moe_names(
+pub(crate) fn mla_moe_names(
     source: &PackedGatedProductParameters<'_>,
     root: &str,
 ) -> GatedProductExpertLayoutNames {
@@ -44,7 +44,7 @@ pub(super) fn mla_moe_names(
             .collect(),
     )
 }
-pub(super) fn v4_names(
+pub(crate) fn v4_names(
     source: &PackedGatedProductParameters<'_>,
     root: &str,
 ) -> GatedProductExpertLayoutNames {

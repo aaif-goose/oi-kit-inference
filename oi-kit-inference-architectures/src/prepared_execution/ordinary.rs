@@ -349,7 +349,7 @@ where
         + 'static,
     S: DecoderPipelineState<B>
         + oi_kit_inference_runtime::PredictionModelState<B, LayerState: oi_kit_inference_runtime::RuntimeAppendStreams<B>>,
-    <S as LayerRuntimeState<B>>::LayerState: oi_kit_inference_nn::ReadOnlyAttentionCache<B::Tensor>
+    <S as LayerRuntimeState<B>>::LayerState: oi_kit_inference_nn::CompressedAttentionCache<B::Tensor> + oi_kit_inference_nn::ReadOnlyAttentionCache<B::Tensor>
         + oi_kit_inference_runtime::RuntimeStateComponents<B>
         + oi_kit_inference_runtime::RuntimeAppendStreams<B>
         + oi_kit_inference_nn::AuxiliaryConvolutionState<B::Tensor>,

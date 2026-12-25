@@ -664,21 +664,7 @@ fn causal_config(checkpoint: &Checkpoint) -> Result<FamilyConfig, ConfigError> {
     {
         return Err(invalid("attention policy"));
     }
-    let tokens = m
-        .get("tokenizer.ggml.tokens")
-        .and_then(MetadataValue::as_strings)
-        .ok_or_else(|| invalid("vocabulary"))?;
-    if tokens.len() != 131072
-        || super::tokenizer::MISTRAL_TOKENS
-            .iter()
-            .any(|&(s, i)| &tokens[i as usize] != s)
-        || m.get("tokenizer.ggml.bos_token_id")
-            .and_then(MetadataValue::as_i64)
-            != Some(1)
-        || m.get("tokenizer.ggml.eos_token_id")
-            .and_then(MetadataValue::as_i64)
-            != Some(2)
-    {
+    if !crate::pixtral::tokenizer::matches_gguf(|key| m.get(key)) {
         return Err(invalid("reserved tokens"));
     }
     let mut text = json!({"model_type":"mistral","hidden_size":hidden,"num_hidden_layers":layers,"intermediate_size":ffn,

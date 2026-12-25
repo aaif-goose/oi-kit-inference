@@ -6,7 +6,19 @@ use oi_kit_inference_nn::{
     LowRankProjectionSpec, NormalizationConstructionSpec, ParameterSpec, RotarySpec,
 };
 
-fn declare_linear_spec(
+pub(super) fn projection_format(
+    args: &MlaMoeArgs,
+    name: &str,
+) -> Result<oi_kit_inference_nn::LinearFormatSpec, Error> {
+    let format = crate::linear_format::standard_linear_format(name, args.linear_format_for(name))?;
+    if args.static_fp8 && name.starts_with("model.layers.") {
+        format.with_arithmetic(oi_kit_inference_nn::LinearArithmetic::StaticE4M3)
+    } else {
+        Ok(format)
+    }
+}
+
+pub(super) fn declare_linear_spec(
     args: &MlaMoeArgs,
     name: &str,
     input: i32,
@@ -17,7 +29,7 @@ fn declare_linear_spec(
         output,
         weight: ParameterSpec::trainable(name).map_err(Error::backend)?,
         bias: None,
-        format: crate::linear_format::standard_linear_format(name, args.linear_format_for(name))?,
+        format: projection_format(args, name)?,
     };
     spec.logical_parameters()?;
     Ok(spec)
@@ -42,7 +54,7 @@ fn learned_norm(
         epsilon,
         ParameterSpec::trainable(name).map_err(Error::backend)?,
     );
-    if args.layout == super::config::MlaLayout::GlmSafeTensors {
+    if args.static_fp8 || args.layout == super::config::MlaLayout::GlmSafeTensors {
         spec.reduction = oi_kit_inference_nn::NormalizationReduction::EightLaneInputPrecision;
     }
     spec.logical_parameters()?;
@@ -123,6 +135,7 @@ pub(crate) struct AttentionSpec {
     pub geometry: oi_kit_inference_nn::LatentAttentionGeometry,
     pub rotary: RotarySpec,
     pub scale: f32,
+    pub query_scaling: Option<crate::decoder::PositionQueryScaling>,
 }
 impl DeclareLogicalParameters for AttentionSpec {
     fn logical_parameters(&self) -> Result<Vec<LogicalParameterDeclaration<'_>>, Error> {
@@ -209,7 +222,9 @@ pub(super) fn declare_attention_spec(
         QuerySpec::Direct(linear("q_proj", args.hidden_size, geometry.query_width())?)
     };
     let spec = AttentionSpec {
-        arithmetic: if args.layout == super::config::MlaLayout::GlmSafeTensors {
+        arithmetic: if args.static_fp8 {
+            oi_kit_inference_nn::AttentionArithmetic::Float32
+        } else if args.layout == super::config::MlaLayout::GlmSafeTensors {
             oi_kit_inference_nn::AttentionArithmetic::InputScores
         } else {
             oi_kit_inference_nn::AttentionArithmetic::Fused
@@ -252,7 +267,9 @@ pub(super) fn declare_attention_spec(
         output: linear("o_proj", geometry.value_width(), args.hidden_size)?,
         geometry,
         rotary: RotarySpec {
-            arithmetic: if args.layout == super::config::MlaLayout::GlmSafeTensors {
+            arithmetic: if args.static_fp8 {
+                oi_kit_inference_nn::RotaryArithmetic::VectorInputProducts
+            } else if args.layout == super::config::MlaLayout::GlmSafeTensors {
                 oi_kit_inference_nn::RotaryArithmetic::InputProducts
             } else {
                 oi_kit_inference_nn::RotaryArithmetic::Native
@@ -267,6 +284,7 @@ pub(super) fn declare_attention_spec(
                     yarn.rotary_algorithm()
                 }),
         },
+        query_scaling: args.query_scaling,
         scale: (geometry.query_head_dimensions() as f32).sqrt().recip()
             * args
                 .rope_scaling

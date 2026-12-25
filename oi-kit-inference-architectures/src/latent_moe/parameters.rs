@@ -1,7 +1,7 @@
 //! Retained typed MLA/MoE target and prediction ownership and its explicit projections.
 use super::{
-    mla_moe_specs::{self, AttentionSpec, LatentProjectionSpec, PredictionSpec, QuerySpec},
     moe::RoutedSpec,
+    specs::{self, AttentionSpec, LatentProjectionSpec, PredictionSpec, QuerySpec},
     LayerPolicy, MlaMoeArgs,
 };
 use oi_kit_inference_nn::{
@@ -37,37 +37,32 @@ impl Parameters {
                     && args.layer_schedule.get(layer) == Some(&LayerPolicy::DenseMlp);
                 Ok(Block {
                     norms: [
-                        mla_moe_specs::declare_normalization_spec(
+                        specs::declare_normalization_spec(
                             args,
                             &format!("{root}.input_layernorm.weight"),
                             args.hidden_size,
                         )?,
-                        mla_moe_specs::declare_normalization_spec(
+                        specs::declare_normalization_spec(
                             args,
                             &format!("{root}.post_attention_layernorm.weight"),
                             args.hidden_size,
                         )?,
                     ],
-                    attention: mla_moe_specs::declare_attention_spec(
-                        args,
-                        &format!("{root}.self_attn"),
-                    )?,
+                    attention: specs::declare_attention_spec(args, &format!("{root}.self_attn"))?,
                     dense: dense
-                        .then(|| {
-                            mla_moe_specs::declare_dense_parameters(args, &format!("{root}.mlp"))
-                        })
+                        .then(|| specs::declare_dense_parameters(args, &format!("{root}.mlp")))
                         .transpose()?,
                     routed: (!dense)
-                        .then(|| super::mla_moe::declare_routed_spec(args, layer))
+                        .then(|| super::banks::declare_routed_spec(args, layer))
                         .transpose()?,
                     prediction: (layer >= target_count)
-                        .then(|| mla_moe_specs::declare_prediction_spec(args, &root))
+                        .then(|| specs::declare_prediction_spec(args, &root))
                         .transpose()?,
                     root,
                 })
             })
             .collect::<Result<Vec<_>, Error>>()?;
-        let mut statics = super::mla_moe::declare_static_spec(args).construction_specs()?;
+        let mut statics = super::banks::declare_static_spec(args).construction_specs()?;
         statics.set_f32_lookup();
         let p = Self {
             statics,
@@ -122,6 +117,9 @@ impl Parameters {
         let mut p = self;
         use crate::linear_format::fp32_block_format;
         let project = |s: &mut LinearSpec| -> Result<(), Error> {
+            if args.static_fp8 && s.weight.id.as_str().starts_with("model.layers.") {
+                return Ok(());
+            }
             s.format = fp32_block_format(crate::linear_format::project_matrix_format(
                 &s.weight,
                 &s.format,
@@ -343,8 +341,10 @@ impl Parameters {
             projections.push(&attention.output);
             let geometry = attention.geometry;
             let mixer = TokenMixerTopology::LatentAttention {
+                // Static FP8 projections already emit FP32. Both explicit
+                // paths retain their input precision for scores and probabilities.
                 input_scores: attention.arithmetic
-                    == oi_kit_inference_nn::AttentionArithmetic::InputScores,
+                    != oi_kit_inference_nn::AttentionArithmetic::Fused,
                 heads: geometry.heads() as u64,
                 query_rank,
                 latent: geometry.latent_dimensions() as u64,

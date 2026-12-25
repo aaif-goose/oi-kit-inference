@@ -355,9 +355,9 @@ impl<B: oi_kit_inference_nn::BlockwiseAttentionBackend> CompressedReplicatedFami
 impl<B: oi_kit_inference_nn::BlockwiseAttentionBackend> CompressedReplicatedFamily<B>
     for MlaMoeDenseReplicated
 {
-    const CHUNKED_PREFILL: bool = crate::deepseek::mla_moe::CHUNKED_TEXT_PREFILL;
-    type Config = crate::deepseek::MlaMoeArgs;
-    type Unit = crate::deepseek::block::DenseMlaMoeBlock<B>;
+    const CHUNKED_PREFILL: bool = crate::latent_moe::mla_moe::CHUNKED_TEXT_PREFILL;
+    type Config = crate::latent_moe::MlaMoeArgs;
+    type Unit = crate::latent_moe::block::DenseMlaMoeBlock<B>;
 
     fn validate(config: &Self::Config) -> Result<(), oi_kit_inference_nn::Error> {
         config
@@ -367,7 +367,7 @@ impl<B: oi_kit_inference_nn::BlockwiseAttentionBackend> CompressedReplicatedFami
             || config
                 .layer_schedule
                 .iter()
-                .any(|policy| *policy == crate::deepseek::LayerPolicy::SparseMoe)
+                .any(|policy| *policy == crate::latent_moe::LayerPolicy::SparseMoe)
         {
             return Err(oi_kit_inference_nn::Error::backend(
                 "replicated MLA/MoE configuration contains routed or prediction layers",
@@ -378,7 +378,7 @@ impl<B: oi_kit_inference_nn::BlockwiseAttentionBackend> CompressedReplicatedFami
     fn definition(
         config: &Self::Config,
     ) -> Result<oi_kit_inference_runtime::ComponentDefinition, oi_kit_inference_nn::Error> {
-        crate::deepseek::mla_moe::component_definition(config, None)
+        crate::latent_moe::mla_moe::component_definition(config, None)
     }
     fn construct_statics(
         config: &Self::Config,
@@ -396,14 +396,14 @@ impl<B: oi_kit_inference_nn::BlockwiseAttentionBackend> CompressedReplicatedFami
         global_layer_start: usize,
         topology: oi_kit_inference_core::cache::PromptCacheTopology,
     ) -> Result<oi_kit_inference_runtime::ModelStateIdentity, oi_kit_inference_nn::Error> {
-        crate::deepseek::mla_moe::state_identity(config, layout, global_layer_start, topology)
+        crate::latent_moe::mla_moe::state_identity(config, layout, global_layer_start, topology)
     }
     fn build_unit(
         config: &Self::Config,
         index: usize,
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<Self::Unit, oi_kit_inference_nn::Error> {
-        crate::deepseek::block::DenseMlaMoeBlock::new(config, index, context)
+        crate::latent_moe::block::DenseMlaMoeBlock::new(config, index, context)
     }
     fn mask_layer(config: &Self::Config) -> Option<usize> {
         (!config.layer_schedule.is_empty()).then_some(0)
@@ -1317,6 +1317,15 @@ fn projected_component(
             crate::muse::model::project_parameters(&target, &retained)
                 .map_err(|error| error.to_string())?
         }
+        Some(CompositeConfig::MistralMoe(config)) => {
+            let args = selected_mla_moe_args(config, selected)?;
+            crate::latent_moe::component::project_parameters(
+                "mistral_moe",
+                crate::mistral_moe::composite::parameters(&args).map_err(|e| e.to_string())?,
+                &retained,
+            )
+            .map_err(|e| e.to_string())?
+        }
         Some(CompositeConfig::NemotronLabsDiffusion(config)) => {
             let target = config
                 .with_checkpoint_formats(selected.quantized_formats())
@@ -1357,7 +1366,7 @@ fn projected_component(
             (Some(SafetensorsModelConfig::MlaMoe(args)), None)
             | (None, Some(GgufModelConfig::MlaMoe(args))) => {
                 let target = selected_mla_moe_args(args, selected)?;
-                crate::deepseek::mla_moe::project_parameters(&target, &retained)
+                crate::latent_moe::mla_moe::project_parameters(&target, &retained)
                     .map_err(|error| error.to_string())?
             }
             (Some(SafetensorsModelConfig::Lfm2(args)), None)
@@ -1734,10 +1743,10 @@ pub(crate) fn selected_qwen_hybrid_args(
 }
 
 pub(crate) fn selected_mla_moe_args(
-    args: &crate::deepseek::MlaMoeArgs,
+    args: &crate::latent_moe::MlaMoeArgs,
     selected: &SelectedReplicatedTextRealization,
-) -> Result<crate::deepseek::MlaMoeArgs, String> {
-    crate::deepseek::mla_moe_with_checkpoint_formats(
+) -> Result<crate::latent_moe::MlaMoeArgs, String> {
+    crate::latent_moe::checkpoint::mla_moe_with_checkpoint_formats(
         args,
         selected
             .matrix_formats_for(selected.requirements())
@@ -1747,10 +1756,10 @@ pub(crate) fn selected_mla_moe_args(
 }
 
 pub(crate) fn source_mla_moe_args(
-    args: &crate::deepseek::MlaMoeArgs,
+    args: &crate::latent_moe::MlaMoeArgs,
     selected: &SelectedReplicatedTextRealization,
-) -> Result<crate::deepseek::MlaMoeArgs, String> {
-    crate::deepseek::mla_moe_with_checkpoint_formats(
+) -> Result<crate::latent_moe::MlaMoeArgs, String> {
+    crate::latent_moe::checkpoint::mla_moe_with_checkpoint_formats(
         args,
         selected
             .requirements()
@@ -2294,8 +2303,8 @@ where
             args,
             crate::capability::mla_moe,
             selected_mla_moe_args,
-            crate::deepseek::mla_moe_architecture_fingerprint,
-            |args: &crate::deepseek::MlaMoeArgs| Ok::<_, String>(args.clone())
+            crate::latent_moe::mla_moe_architecture_fingerprint,
+            |args: &crate::latent_moe::MlaMoeArgs| Ok::<_, String>(args.clone())
         ),
         _ => Err(ReplicatedTextIneligibility::Unrelated.into()),
     }
@@ -2862,7 +2871,7 @@ enum EligibleConfig<'a> {
         &'a crate::gpt_oss::ModelArgs,
         Arc<crate::gpt_oss::Declaration>,
     ),
-    MlaMoe(&'a crate::deepseek::MlaMoeArgs),
+    MlaMoe(&'a crate::latent_moe::MlaMoeArgs),
     DeepSeekV4(&'a crate::deepseek::V4Args),
     DiffusionGemma(&'a crate::diffusion_gemma::FamilyConfig),
     Gemma4(&'a crate::gemma4::FamilyConfig),
@@ -2929,7 +2938,7 @@ impl EligibleConfig<'_> {
             | Self::K2Horizon(_, _)
             | Self::GptOss(_, _) => crate::decoder::CHUNKED_TEXT_PREFILL,
             Self::Muse(_) => crate::muse::model::RETAINED_PREFILL,
-            Self::MlaMoe(_) => crate::deepseek::mla_moe::CHUNKED_TEXT_PREFILL,
+            Self::MlaMoe(_) => crate::latent_moe::mla_moe::CHUNKED_TEXT_PREFILL,
             Self::Lfm2(_) => crate::lfm2::CHUNKED_TEXT_PREFILL,
             Self::Lfm3(_) => crate::lfm3::CHUNKED_TEXT_PREFILL,
             Self::QwenHybrid(_) | Self::QwenCompositeHybrid(_) => {
@@ -3004,7 +3013,7 @@ impl EligibleConfig<'_> {
                     .wire_schema()
                     .map_err(|error| error.to_string())
             }
-            Self::MlaMoe(args) => crate::deepseek::mla_moe::TargetBoundarySchema::from_args(args)
+            Self::MlaMoe(args) => crate::latent_moe::mla_moe::TargetBoundarySchema::from_args(args)
                 .wire_schema()
                 .map_err(|error| error.to_string()),
             Self::DeepSeekV4(args) => crate::deepseek::v4::TargetBoundarySchema::from_args(args)
@@ -3170,10 +3179,18 @@ impl EligibleConfig<'_> {
                 }
             }
             Self::MlaMoe(args) => {
-                extend(crate::deepseek::checkpoint::mla_moe_static_recipes(args)?)?;
-                let parameters = self.parameter_description()?;
-                for ordinal in 0..parameters.unit_layout().len() {
-                    extend(crate::deepseek::mla_moe_unit_recipes(
+                extend(crate::latent_moe::checkpoint::mla_moe_static_recipes(args)?)?;
+                if let Some(image) = &args.image {
+                    extend(crate::pixtral::checkpoint::image_recipes(
+                        image,
+                        source,
+                        args.source_name,
+                        args.independent_experts,
+                    )?)?;
+                }
+                for ordinal in 0..(args.num_hidden_layers + args.num_nextn_predict_layers) as usize
+                {
+                    extend(crate::latent_moe::checkpoint::mla_moe_unit_recipes(
                         source, args, ordinal, true,
                     )?)?;
                 }
@@ -3370,7 +3387,7 @@ impl EligibleConfig<'_> {
                 crate::qwen::hybrid::prompt_cache_architecture_fingerprint(args)
             }
             Self::GptOss(args, _) => crate::gpt_oss::prompt_cache_architecture_fingerprint(args),
-            Self::MlaMoe(args) => crate::deepseek::mla_moe_architecture_fingerprint(args),
+            Self::MlaMoe(args) => crate::latent_moe::mla_moe_architecture_fingerprint(args),
             Self::DeepSeekV4(args) => crate::deepseek::v4_architecture_fingerprint(args),
             Self::DiffusionGemma(args) => args.architecture_fingerprint(),
             Self::Gemma4(args) => args.architecture_fingerprint(),
@@ -3521,7 +3538,7 @@ impl EligibleConfig<'_> {
             Self::KimiLinear(declaration) => Ok(declaration.definition().as_ref().clone()),
             Self::NemotronH(declaration) => Ok(declaration.definition().as_ref().clone()),
             Self::QwenHybrid(args) => crate::qwen::hybrid::component_definition(args, None),
-            Self::MlaMoe(args) => crate::deepseek::mla_moe::component_definition(args, None),
+            Self::MlaMoe(args) => crate::latent_moe::mla_moe::component_definition(args, None),
             Self::DeepSeekV4(args) => crate::deepseek::v4::component_definition(args, None),
             Self::DiffusionGemma(args) => {
                 crate::diffusion_gemma::model::component_definition(args, None)
@@ -3634,7 +3651,7 @@ impl EligibleConfig<'_> {
             }
             Self::GptOss(_, declaration) => Ok(declaration.common().state_layout().clone()),
             Self::MlaMoe(args) => {
-                crate::deepseek::mla_moe::state_layout(args).map_err(|error| error.to_string())
+                crate::latent_moe::mla_moe::state_layout(args).map_err(|error| error.to_string())
             }
             Self::DeepSeekV4(args) => {
                 crate::deepseek::v4::state_layout(args).map_err(|error| error.to_string())
@@ -3874,12 +3891,12 @@ impl EligibleConfig<'_> {
                 Ok(shapes)
             }
             Self::MlaMoe(args) => {
-                let mut shapes = crate::deepseek::checkpoint::mla_moe_source_linear_shapes(args)?;
+                let mut shapes = crate::latent_moe::checkpoint::mla_moe_source_linear_shapes(args)?;
                 if args.num_nextn_predict_layers == 0 && args.has_sparse_moe_layers() {
                     insert_grouped_gated_linear_shapes(
                         &mut shapes,
                         &mut bank_companions,
-                        &crate::deepseek::mla_moe_expert_realization_plan(
+                        &crate::latent_moe::mla_moe_expert_realization_plan(
                             args,
                             None,
                             replicated_expert_topology()?,
@@ -3889,7 +3906,7 @@ impl EligibleConfig<'_> {
                     )?;
                 }
                 if args.num_nextn_predict_layers > 0 {
-                    for spec in crate::deepseek::mla_moe::expert_bank_specs(args)
+                    for spec in crate::latent_moe::mla_moe::expert_bank_specs(args)
                         .map_err(|error| error.to_string())?
                         .values()
                     {
@@ -4157,7 +4174,10 @@ impl EligibleConfig<'_> {
             Self::QwenHybrid(args) => {
                 crate::qwen::hybrid::parameter_description(args, ParameterEncoding::Logical)
             }
-            Self::MlaMoe(args) => crate::deepseek::parallel::mla_moe_parameter_description(args)
+            Self::MlaMoe(args) if args.image.is_some() => {
+                crate::mistral_moe::composite::parameters(args)
+            }
+            Self::MlaMoe(args) => crate::latent_moe::parallel::mla_moe_parameter_description(args)
                 .map_err(|error| {
                     oi_kit_inference_runtime::ParallelPlanError::InvalidGroup(error.to_string())
                 }),
@@ -4825,7 +4845,7 @@ pub(crate) fn qwen_hybrid_replicated_text_requirements(
 
 pub(crate) fn mla_moe_replicated_text_requirements(
     inspection: &ArtifactInspection<ArtifactArchitecturePlan>,
-    args: &crate::deepseek::MlaMoeArgs,
+    args: &crate::latent_moe::MlaMoeArgs,
 ) -> Result<ReplicatedTextRequirements, ReplicatedTextRequirementsError> {
     replicated_text_requirements_for_config(inspection, EligibleConfig::MlaMoe(args))
 }
@@ -5236,8 +5256,13 @@ fn prediction_extension_recipes(
             })?;
             for depth in 0..extension.depth() {
                 extend(
-                    crate::deepseek::mla_moe_unit_recipes(source, args, target + depth, true)
-                        .map_err(ReplicatedTextRequirementsError::InvalidArtifact)?,
+                    crate::latent_moe::checkpoint::mla_moe_unit_recipes(
+                        source,
+                        args,
+                        target + depth,
+                        true,
+                    )
+                    .map_err(ReplicatedTextRequirementsError::InvalidArtifact)?,
                 )?;
             }
         }
@@ -7160,6 +7185,7 @@ where
 }
 
 pub(crate) enum CompositeConfig<'a> {
+    MistralMoe(&'a crate::latent_moe::MlaMoeArgs),
     NemotronLabsDiffusion(&'a crate::nemotron_labs_diffusion::FamilyConfig),
     Diffusion(&'a crate::diffusion_gemma::FamilyConfig),
     Gemma4(&'a crate::gemma4::FamilyConfig),
@@ -7172,6 +7198,7 @@ pub(crate) enum CompositeConfig<'a> {
 impl CompositeConfig<'_> {
     fn requirement_config(&self) -> EligibleConfig<'_> {
         match self {
+            Self::MistralMoe(args) => EligibleConfig::MlaMoe(args),
             Self::NemotronLabsDiffusion(args) => EligibleConfig::NemotronLabsDiffusion(args),
             Self::Diffusion(args) => EligibleConfig::DiffusionGemma(args),
             Self::Gemma4(args) => EligibleConfig::Gemma4(args),
@@ -7184,6 +7211,7 @@ impl CompositeConfig<'_> {
 
     fn architecture_identity(&self) -> String {
         match self {
+            Self::MistralMoe(args) => crate::latent_moe::mla_moe_architecture_fingerprint(args),
             Self::NemotronLabsDiffusion(args) => args.architecture_fingerprint(),
             Self::Diffusion(args) => args.architecture_fingerprint(),
             Self::Gemma4(args) => args.architecture_fingerprint(),
@@ -7198,7 +7226,7 @@ impl CompositeConfig<'_> {
 
     fn input_modalities(&self) -> InputModalities {
         match self {
-            Self::NemotronLabsDiffusion(_) => InputModalities {
+            Self::MistralMoe(_) | Self::NemotronLabsDiffusion(_) => InputModalities {
                 text: true,
                 image: true,
                 audio: false,
@@ -7224,6 +7252,7 @@ impl CompositeConfig<'_> {
 
     fn routed(&self) -> bool {
         match self {
+            Self::MistralMoe(_) => true,
             Self::NemotronLabsDiffusion(_) => false,
             Self::Diffusion(args) => args.has_sparse_moe_layers(),
             Self::Gemma4(args) => args.text.num_experts.is_some_and(|count| count > 0),
@@ -7239,6 +7268,7 @@ impl CompositeConfig<'_> {
         inspection: &ArtifactInspection<ArtifactArchitecturePlan>,
     ) -> Result<oi_kit_inference_runtime::ComponentDefinition, oi_kit_inference_nn::Error> {
         match self {
+            Self::MistralMoe(args) => crate::mistral_moe::composite::definition(args),
             Self::NemotronLabsDiffusion(args) => {
                 crate::nemotron_labs_diffusion::definition::composite(args, None)
             }
@@ -7267,6 +7297,9 @@ pub(crate) fn composite_config(
     use crate::gguf_companion::GgufMediaProjectorConfig;
     if let Some(projector) = plan.gguf_media_projector() {
         return Ok(Some(match projector.model() {
+            GgufMediaProjectorConfig::MistralMoe { config, .. } => {
+                CompositeConfig::MistralMoe(config)
+            }
             GgufMediaProjectorConfig::Inkling2Loop(_) => return Ok(None),
             GgufMediaProjectorConfig::Gemma4(args) => CompositeConfig::Gemma4(args),
             GgufMediaProjectorConfig::Inkling(args) => CompositeConfig::Inkling(args),
@@ -7299,6 +7332,9 @@ pub(crate) fn composite_config(
         plan.safetensors_architecture().map(|plan| plan.model()),
         plan.gguf_plan().map(|plan| plan.model()),
     ) {
+        (Some(SafetensorsModelConfig::MlaMoe(args)), None) if args.image.is_some() => {
+            Some(CompositeConfig::MistralMoe(args))
+        }
         (Some(SafetensorsModelConfig::NemotronLabsDiffusion(args)), None)
             if args.vision.is_some() =>
         {
@@ -7487,7 +7523,8 @@ fn composite_processor_requirements(
                 Primitive::TensorF32,
                 Primitive::TensorI32,
             ],
-            CompositeConfig::NemotronLabsDiffusion(_)
+            CompositeConfig::MistralMoe(_)
+            | CompositeConfig::NemotronLabsDiffusion(_)
             | CompositeConfig::Diffusion(_)
             | CompositeConfig::Gemma4(_)
             | CompositeConfig::QwenVl(_) => vec![
@@ -7625,6 +7662,27 @@ fn composite_execution_requirements(
     }
     let recipe_source = artifact::target_catalog(inspection)?;
     let (owner_group, plan, catalog, routes_per_token) = match config {
+        CompositeConfig::MistralMoe(args) => {
+            let invalid = ReplicatedTextRequirementsError::InvalidArchitecture;
+            let owner = oi_kit_inference_runtime::ExecutionGroupId::new(
+                crate::decoder::TARGET_EXECUTION_GROUP,
+            )
+            .map_err(|e| invalid(e.to_string()))?;
+            let plan = crate::latent_moe::mla_moe_expert_realization_plan(
+                args,
+                None,
+                replicated_expert_topology().map_err(invalid)?,
+            )
+            .map_err(|e| invalid(e.to_string()))?
+            .ok_or_else(|| invalid("missing routed bank".into()))?;
+            let catalog = crate::latent_moe::checkpoint::mla_moe_expert_residency_catalog(
+                recipe_source.as_ref(),
+                args,
+                None,
+            )
+            .map_err(invalid)?;
+            (owner, plan, catalog, args.num_experts_per_tok as usize)
+        }
         CompositeConfig::NemotronLabsDiffusion(_) => {
             return Ok(CompositeExecutionRequirements::Text(execution))
         }
@@ -8139,9 +8197,9 @@ where
             Executor = <<B as oi_kit_inference_nn::NeuralBackend>::Tensor as oi_kit_inference_nn::Tensor>::Context,
         > + oi_kit_inference_nn::GroupedNeuralBackend
         + oi_kit_inference_nn::DistributedNeuralBackend
-        + Clone,
+        + oi_kit_inference_nn::BlockwiseAttentionBackend + Clone,
     S: LayerRuntimeState<B>,
-    S::LayerState: oi_kit_inference_nn::ReadOnlyAttentionCache<B::Tensor>
+    S::LayerState: oi_kit_inference_nn::CompressedAttentionCache<B::Tensor> + oi_kit_inference_nn::ReadOnlyAttentionCache<B::Tensor>
         + oi_kit_inference_runtime::RuntimeStateComponents<B>
         + oi_kit_inference_nn::AuxiliaryConvolutionState<B::Tensor>,
     V: CompositeTextArchitectureVisitor<
@@ -8205,6 +8263,56 @@ where
         .map_err(PreparedExecutionError::architecture)?
         .ok_or(ReplicatedTextIneligibility::Unrelated)?;
     match config {
+        CompositeConfig::MistralMoe(args) => {
+            let SelectedCompositeTextRealization::Routed { execution, .. } = &construction.selected
+            else {
+                return Err(PreparedExecutionError::Architecture(
+                    "Mistral requires routed execution".into(),
+                ));
+            };
+            let text = execution.text();
+            let definition =
+                executable_component(text).map_err(PreparedExecutionError::architecture)?;
+            let source = if construction.has_transform {
+                let args = source_mla_moe_args(args, text)
+                    .map_err(PreparedExecutionError::architecture)?;
+                let retained = text
+                    .requirements()
+                    .shared_component_definition()
+                    .ok_or_else(|| {
+                        PreparedExecutionError::Architecture(
+                            "missing source component for Mistral".into(),
+                        )
+                    })?;
+                let kernel =
+                    crate::mistral_moe::composite::CompositeKernel::<B>::new(args, context)
+                        .map_err(PreparedExecutionError::mechanism)?;
+                Some(
+                    oi_kit_inference_runtime::ComponentAdapter::with_pinned_resources::<B>(
+                        retained, kernel,
+                    )
+                    .map_err(PreparedExecutionError::architecture)?,
+                )
+            } else {
+                None
+            };
+            let target =
+                selected_mla_moe_args(args, text).map_err(PreparedExecutionError::architecture)?;
+            let identity = crate::latent_moe::mla_moe_architecture_fingerprint(&target);
+            let kernel = crate::mistral_moe::composite::CompositeKernel::<B>::new(target, context)
+                .map_err(PreparedExecutionError::mechanism)?;
+            let component = oi_kit_inference_runtime::ComponentAdapter::with_pinned_resources::<B>(
+                definition, kernel,
+            )
+            .map_err(PreparedExecutionError::architecture)?;
+            construction.visit(
+                component,
+                source,
+                crate::capability::mla_moe(args).map_err(PreparedExecutionError::architecture)?,
+                args.model_type.clone(),
+                identity,
+            )
+        }
         CompositeConfig::NemotronLabsDiffusion(args) => construction.nemotron_labs_diffusion(args),
         CompositeConfig::Diffusion(args) => construction.diffusion(args),
         CompositeConfig::QwenVl(args) => construction.qwen_vl(&args),
@@ -8865,7 +8973,8 @@ where
                 cache_identity
             )
         }
-        CompositeConfig::NemotronLabsDiffusion(_)
+        CompositeConfig::MistralMoe(_)
+        | CompositeConfig::NemotronLabsDiffusion(_)
         | CompositeConfig::Diffusion(_)
         | CompositeConfig::Gemma4(_)
         | CompositeConfig::Muse(_)

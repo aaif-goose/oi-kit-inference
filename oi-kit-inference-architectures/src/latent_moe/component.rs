@@ -5,7 +5,7 @@ use oi_kit_inference_runtime::{
     StateLayout,
 };
 
-pub(super) fn definition(
+pub(crate) fn definition(
     id: &'static str,
     parameters: ArchitectureParameterDescription,
     state: StateLayout,
@@ -71,7 +71,7 @@ fn transport(
         })
         .collect()
 }
-pub(super) fn validate(
+pub(crate) fn validate(
     definition: &ComponentDefinition,
     target_transport: oi_kit_inference_runtime::ArchitectureGroupTransport,
     path: impl Fn(ExecutionUnitAddress, usize) -> String,
@@ -91,7 +91,7 @@ pub(super) fn validate(
     )?;
     Ok(())
 }
-pub(super) fn project_parameters(
+pub(crate) fn project_parameters(
     id: &str,
     parameters: ArchitectureParameterDescription,
     definition: &std::sync::Arc<ComponentDefinition>,
@@ -110,7 +110,7 @@ pub(super) fn project_parameters(
         .map_err(Error::from)
 }
 
-pub(super) fn state_partition_plan(
+pub(crate) fn state_partition_plan(
     parameters: &ArchitectureParameterDescription,
     state: &StateLayout,
 ) -> oi_kit_inference_runtime::ArchitectureStatePartitionPlan {

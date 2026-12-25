@@ -1,4 +1,4 @@
-//! Multi-head latent attention for DeepSeek-V3/R1 and GLM-4.7-Flash.
+//! Multi-head latent attention with fused or absorbed key/value projections.
 
 use oi_kit_inference_nn::{
     AttentionArithmetic, AttentionMask, AttentionRequest, BlockwiseAttentionBackend,
@@ -7,7 +7,18 @@ use oi_kit_inference_nn::{
     RotaryPosition, Tensor,
 };
 
-use crate::{decoder::ComponentInstrumentation, deepseek::MlaMoeArgs};
+use crate::{decoder::ComponentInstrumentation, latent_moe::MlaMoeArgs};
+
+use crate::decoder::StaticFp8Scales;
+#[derive(Debug, Clone, Parameterized)]
+#[parameterized(tensor = "T")]
+struct AttentionScales<T: Tensor> {
+    q_a: StaticFp8Scales<T>,
+    q_b: StaticFp8Scales<T>,
+    kv_a: StaticFp8Scales<T>,
+    kv_b: StaticFp8Scales<T>,
+    output: StaticFp8Scales<T>,
+}
 
 /// Direct or normalized low-rank query projection.
 #[derive(Debug, Clone, Parameterized)]
@@ -22,6 +33,7 @@ pub enum QueryProjection<B: BlockwiseAttentionBackend> {
 impl<B: BlockwiseAttentionBackend> QueryProjection<B> {
     fn forward(
         &mut self,
+        scales: Option<&AttentionScales<B::Tensor>>,
         input: &B::Tensor,
         context: &<B::Tensor as Tensor>::Context,
         instrumentation: &mut ComponentInstrumentation<'_, B::Tensor>,
@@ -29,6 +41,18 @@ impl<B: BlockwiseAttentionBackend> QueryProjection<B> {
         match self {
             Self::Direct(projection) => projection.forward(input, context),
             Self::LowRank(projection) => {
+                if let Some(scales) = scales {
+                    let first = projection
+                        .first
+                        .as_mut()
+                        .ok_or_else(|| Error::backend("missing scaled query projection"))?;
+                    let rank = scales.q_a.project(first, input, context)?;
+                    let normalized = projection.normalization.forward(&rank, context)?;
+                    let observed = instrumentation.apply("attention.query.latent", normalized)?;
+                    return scales
+                        .q_b
+                        .project(&mut projection.second, &observed, context);
+                }
                 projection.forward_with_normalized_rank(input, context, |rank, _| {
                     instrumentation.apply("attention.query.latent", rank)
                 })
@@ -49,6 +73,7 @@ enum LatentProjection<B: BlockwiseAttentionBackend> {
 impl<B: BlockwiseAttentionBackend> LatentProjection<B> {
     fn keys_values(
         &mut self,
+        scales: Option<&StaticFp8Scales<B::Tensor>>,
         latent: &B::Tensor,
         rotary: &B::Tensor,
         heads: i32,
@@ -65,7 +90,11 @@ impl<B: BlockwiseAttentionBackend> LatentProjection<B> {
                 ))
             }
             Self::Reconstruct(kv) => {
-                let projected = kv.forward(latent, context)?.reshape(
+                let projected = match scales {
+                    Some(scale) => scale.project(kv, latent, context)?,
+                    None => kv.forward(latent, context)?,
+                }
+                .reshape(
                     &[latent.dim(0), latent.dim(1), heads, nope + value_dimensions],
                     context,
                 )?;
@@ -123,7 +152,10 @@ pub struct Attention<B: BlockwiseAttentionBackend> {
     #[parameter(skip)]
     scale: f32,
     #[parameter(skip)]
+    query_scaling: Option<crate::decoder::PositionQueryScaling>,
+    #[parameter(skip)]
     arithmetic: AttentionArithmetic,
+    scales: Option<Box<AttentionScales<B::Tensor>>>,
     query: QueryProjection<B>,
     kv_a: B::Linear,
     kv_norm: B::Normalization,
@@ -141,16 +173,27 @@ impl<B: BlockwiseAttentionBackend> Attention<B> {
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<Self, Error> {
         args.validate().map_err(Error::backend)?;
-        let spec = super::super::mla_moe_specs::attention_spec(
-            args,
-            &format!("model.layers.{layer}.self_attn"),
-        )?;
+        let spec = super::specs::attention_spec(args, &format!("model.layers.{layer}.self_attn"))?;
+        let scales = if args.static_fp8 {
+            let [qa, qb, ka, kb, o, _, _, _] = super::scales::names(layer);
+            let [q_a, q_b, kv_a, kv_b, output] =
+                [qa, qb, ka, kb, o].map(|pair| StaticFp8Scales::new(pair, context));
+            Some(Box::new(AttentionScales {
+                q_a: q_a?,
+                q_b: q_b?,
+                kv_a: kv_a?,
+                kv_b: kv_b?,
+                output: output?,
+            }))
+        } else {
+            None
+        };
         let geometry = spec.geometry;
         let query = match spec.query {
-            super::super::mla_moe_specs::QuerySpec::Direct(projection) => {
+            super::specs::QuerySpec::Direct(projection) => {
                 QueryProjection::Direct(B::linear(projection, context)?)
             }
-            super::super::mla_moe_specs::QuerySpec::LowRank(projection) => {
+            super::specs::QuerySpec::LowRank(projection) => {
                 QueryProjection::LowRank(LowRankProjection::new(projection, context)?)
             }
         };
@@ -160,16 +203,18 @@ impl<B: BlockwiseAttentionBackend> Attention<B> {
             rope_dimensions: geometry.positional_dimensions(),
             value_dimensions: geometry.value_dimensions(),
             latent_dimensions: geometry.latent_dimensions(),
+            scales,
             scale: spec.scale,
+            query_scaling: spec.query_scaling,
             arithmetic: spec.arithmetic,
             query,
             kv_a: B::linear(spec.kv_a, context)?,
             kv_norm: B::normalization(spec.kv_norm, context)?,
             kv_b: match spec.kv_b {
-                super::super::mla_moe_specs::LatentProjectionSpec::Reconstruct(kv) => {
+                super::specs::LatentProjectionSpec::Reconstruct(kv) => {
                     LatentProjection::Reconstruct(B::linear(kv, context)?)
                 }
-                super::super::mla_moe_specs::LatentProjectionSpec::Absorbed { query, value } => {
+                super::specs::LatentProjectionSpec::Absorbed { query, value } => {
                     LatentProjection::Absorbed {
                         query: B::linear(query, context)?,
                         value: B::linear(value, context)?,
@@ -211,10 +256,11 @@ impl<B: BlockwiseAttentionBackend> Attention<B> {
     ) -> Result<B::Tensor, Error> {
         let attended = self.attend(input, mask, cache, context, instrumentation)?;
         let attended = instrumentation.apply("attention.channels", attended)?;
-        instrumentation.project::<B>(
+        instrumentation.project_scaled::<B>(
             "attention.write_input",
             &mut self.output,
             &attended,
+            self.scales.as_ref().map(|s| &s.output),
             None,
             context,
         )
@@ -233,7 +279,7 @@ impl<B: BlockwiseAttentionBackend> Attention<B> {
         let offset = cache.as_ref().map_or(0, |cache| cache.offset());
         let query = self
             .query
-            .forward(input, context, instrumentation)?
+            .forward(self.scales.as_deref(), input, context, instrumentation)?
             .reshape(
                 &[batch, tokens, self.heads, self.nope + self.rope_dimensions],
                 context,
@@ -259,8 +305,28 @@ impl<B: BlockwiseAttentionBackend> Attention<B> {
         let query_rope =
             self.rotary
                 .forward(&query_rope, RotaryPosition::Offset(offset), context)?;
+        // Match the contiguous real and imaginary halves used for the
+        // eager dot product after rotating adjacent projection pairs.
+        let rotary_layout = |value: B::Tensor| -> Result<B::Tensor, Error> {
+            if self.scales.is_none() {
+                return Ok(value);
+            }
+            value
+                .reshape(&[-1, self.rope_dimensions / 2, 2], context)?
+                .transpose_axes(&[0, 2, 1], context)?
+                .reshape(value.shape(), context)
+        };
+        let query_rope = rotary_layout(query_rope)?;
         let queries = B::Tensor::concatenate(&[query_nope, query_rope], -1, context)?;
-        let kv = self.kv_a.forward(input, context)?;
+        let queries = match self.query_scaling {
+            Some(gain) => gain.apply(queries, offset, tokens, context)?,
+            None => queries,
+        };
+        let kv = if let Some(scales) = &self.scales {
+            scales.kv_a.project(&mut self.kv_a, input, context)?
+        } else {
+            self.kv_a.forward(input, context)?
+        };
         let latent = self.kv_norm.forward(
             &slice_last(&kv, 0, self.latent_dimensions, context)?,
             context,
@@ -275,6 +341,7 @@ impl<B: BlockwiseAttentionBackend> Attention<B> {
         let rotary = self
             .rotary
             .forward(&rotary, RotaryPosition::Offset(offset), context)?;
+        let rotary = rotary_layout(rotary)?;
         let current = CompressedAttentionState { latent, rotary };
 
         let (latent, rotary) = match cache {
@@ -305,6 +372,7 @@ impl<B: BlockwiseAttentionBackend> Attention<B> {
                         }
                         cache.visit_blocks(tokens, context, |block| {
                             let (keys, values) = self.kv_b.keys_values(
+                                self.scales.as_ref().map(|s| &s.kv_b),
                                 &block.state.latent,
                                 &block.state.rotary,
                                 self.heads,
@@ -330,6 +398,7 @@ impl<B: BlockwiseAttentionBackend> Attention<B> {
             }
         };
         let (keys, values) = self.kv_b.keys_values(
+            self.scales.as_ref().map(|s| &s.kv_b),
             &latent,
             &rotary,
             self.heads,
@@ -337,7 +406,7 @@ impl<B: BlockwiseAttentionBackend> Attention<B> {
             self.value_dimensions,
             context,
         )?;
-        let attended = if self.arithmetic == AttentionArithmetic::InputScores {
+        let attended = if self.arithmetic != AttentionArithmetic::Fused {
             let causal = if mask.is_none() && tokens > 1 {
                 Some(B::causal_mask(tokens, offset, None, context)?)
             } else {

@@ -28,7 +28,12 @@ pub(crate) fn from_config(
     use PipelineSequenceExtent::{Decoder, DecoderMultiple, Fixed};
     let mut plan = PipelineBoundaries::default();
     match config {
-        CompositeConfig::NemotronLabsDiffusion(args) => {
+        CompositeConfig::MistralMoe(_) | CompositeConfig::NemotronLabsDiffusion(_) => {
+            let args = match config {
+                CompositeConfig::MistralMoe(args) => crate::mistral_moe::composite::geometry(args),
+                CompositeConfig::NemotronLabsDiffusion(args) => args.request_geometry(),
+                _ => unreachable!(),
+            };
             let factor = args
                 .spatial_merge_size
                 .checked_mul(args.spatial_merge_size)
@@ -43,8 +48,8 @@ pub(crate) fn from_config(
                     source,
                     destination,
                     PipelineBoundary::fixed(
-                        crate::nemotron_labs_diffusion::composite::group_boundary_schema(
-                            args,
+                        crate::pixtral::composite::group_boundary_schema(
+                            &args,
                             source,
                             destination,
                         )

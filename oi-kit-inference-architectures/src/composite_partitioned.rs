@@ -50,6 +50,9 @@ pub fn routed_composite_partition_supported(
 ) -> bool {
     matches!(
         composite_config(plan),
+        Ok(Some(CompositeConfig::MistralMoe(_)))
+    ) || matches!(
+        composite_config(plan),
         Ok(Some(CompositeConfig::Gemma4(args)))
             if args.text.layer_schedule.iter().any(|policy| {
                 policy.feed_forward == crate::gemma4::FeedForwardPolicy::DenseWithSparseMoe
@@ -111,7 +114,7 @@ pub fn composite_partitioned_production_decision(
         );
     }
     match composite_config(plan) {
-        Ok(Some(CompositeConfig::NemotronLabsDiffusion(_))) => {
+        Ok(Some(CompositeConfig::MistralMoe(_) | CompositeConfig::NemotronLabsDiffusion(_))) => {
             CompositePartitionedProductionDecision::Resident
         }
         Ok(Some(CompositeConfig::Diffusion(_))) => CompositePartitionedProductionDecision::Resident,
@@ -1096,9 +1099,11 @@ pub fn visit_authoritative_composite_partition<B, S, V>(
 ) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
-        + oi_kit_inference_nn::DistributedNeuralBackend,
+        + oi_kit_inference_nn::DistributedNeuralBackend
+        + oi_kit_inference_nn::BlockwiseAttentionBackend,
     S: oi_kit_inference_runtime::LayerRuntimeState<B>,
-    S::LayerState: oi_kit_inference_nn::ReadOnlyAttentionCache<B::Tensor>
+    S::LayerState: oi_kit_inference_nn::CompressedAttentionCache<B::Tensor>
+        + oi_kit_inference_nn::ReadOnlyAttentionCache<B::Tensor>
         + RuntimeStateComponents<B>
         + AuxiliaryConvolutionState<B::Tensor>,
     V: AuthoritativeCompositePartitionVisitor<B, S, crate::SelectedRoutedBank>,
@@ -1133,9 +1138,11 @@ fn visit_other_composite_partition<B, S, V>(
 ) -> Result<V::Output, PreparedExecutionError>
 where
     B: oi_kit_inference_nn::TensorParallelGroupedNeuralBackend
-        + oi_kit_inference_nn::DistributedNeuralBackend,
+        + oi_kit_inference_nn::DistributedNeuralBackend
+        + oi_kit_inference_nn::BlockwiseAttentionBackend,
     S: oi_kit_inference_runtime::LayerRuntimeState<B>,
-    S::LayerState: oi_kit_inference_nn::ReadOnlyAttentionCache<B::Tensor>
+    S::LayerState: oi_kit_inference_nn::CompressedAttentionCache<B::Tensor>
+        + oi_kit_inference_nn::ReadOnlyAttentionCache<B::Tensor>
         + RuntimeStateComponents<B>
         + AuxiliaryConvolutionState<B::Tensor>,
     V: AuthoritativeCompositePartitionVisitor<B, S, crate::SelectedRoutedBank>,
@@ -1231,6 +1238,94 @@ where
     }
 
     match config {
+        CompositeConfig::MistralMoe(source) => {
+            let execution = selected.base().execution();
+            let args = crate::replicated_text::selected_mla_moe_args(source, execution)
+                .map_err(PreparedExecutionError::architecture)?;
+            let definition = crate::replicated_text::executable_component(execution)
+                .map_err(PreparedExecutionError::architecture)?;
+            let parameters = definition.parameters().clone();
+            let rank = selected.requirements().topology();
+            let layout = derive_partitioned_local_layout(&parameters, rank)
+                .map_err(PreparedExecutionError::architecture)?;
+            let construct = |config: &crate::latent_moe::MlaMoeArgs,
+                             definition: std::sync::Arc<
+                oi_kit_inference_runtime::ComponentDefinition,
+            >,
+                             layout: &LocalModelLayout|
+             -> Result<_, PreparedExecutionError> {
+                let geometry = crate::latent_moe::parallel::mla_moe_local_geometry(config, layout)
+                    .map_err(PreparedExecutionError::architecture)?;
+                let definition = definition
+                    .select_state_layout(geometry.state_layout())
+                    .map_err(PreparedExecutionError::architecture)?;
+                let plan = crate::latent_moe::mla_moe_expert_realization_plan(
+                    config,
+                    Some(&geometry),
+                    rank,
+                )
+                .map_err(PreparedExecutionError::mechanism)?
+                .ok_or_else(|| {
+                    PreparedExecutionError::architecture("missing Mistral expert plan")
+                })?;
+                let partition = selected
+                    .requirements()
+                    .construct_partition(
+                        definition.parameters(),
+                        definition.state_layout(),
+                        definition.state_partition_plan(),
+                        geometry,
+                        crate::latent_moe::mla_moe::TargetBoundarySchema::from_args(config),
+                    )
+                    .map_err(PreparedExecutionError::architecture)?;
+                let model = crate::mistral_moe::composite::CompositeKernel::<B>::from_partition(
+                    config.clone(),
+                    definition,
+                    &partition,
+                    layout.clone(),
+                    plan.clone(),
+                    context,
+                )
+                .map_err(PreparedExecutionError::mechanism)?;
+                Ok((model, partition, plan))
+            };
+            let (architecture, partition, plan) = construct(&args, definition, &layout)?;
+            let routed_execution = Some(
+                prepared_gated_composite_execution::<B, S, _>(
+                    &selected,
+                    &architecture,
+                    plan,
+                    args.num_hidden_layers as usize,
+                    args.hidden_size as usize,
+                )
+                .map_err(PreparedExecutionError::architecture)?,
+            );
+            let source_architecture = if execution.uses_weight_transform() {
+                let retained = execution
+                    .requirements()
+                    .shared_component_definition()
+                    .ok_or_else(|| {
+                        PreparedExecutionError::architecture("missing source Mistral definition")
+                    })?;
+                let source_layout =
+                    oi_kit_inference_runtime::derive_partitioned_transform_source_layout(
+                        retained.parameters(),
+                        &parameters,
+                        rank,
+                    )
+                    .map_err(PreparedExecutionError::architecture)?;
+                let original = crate::replicated_text::source_mla_moe_args(source, execution)
+                    .map_err(PreparedExecutionError::architecture)?;
+                Some((
+                    Box::new(construct(&original, retained.clone(), &source_layout)?.0),
+                    source_layout,
+                ))
+            } else {
+                None
+            };
+            let geometry = partition.local_geometry().clone();
+            prepare!(architecture,parameters,layout,geometry,crate::capability::mla_moe(&args).map_err(PreparedExecutionError::architecture)?,args.model_type.clone(),args.vocab_size,|_|Ok::<(),String>(()),routed_execution,source_architecture; partition=partition)
+        }
         CompositeConfig::NemotronLabsDiffusion(_) => {
             unreachable!("shared-backbone construction is selected before other family frames")
         }
@@ -3056,7 +3151,8 @@ where
                 source_architecture; partition = partition
             )
         }
-        CompositeConfig::NemotronLabsDiffusion(_)
+        CompositeConfig::MistralMoe(_)
+        | CompositeConfig::NemotronLabsDiffusion(_)
         | CompositeConfig::Diffusion(_)
         | CompositeConfig::Gemma4(_)
         | CompositeConfig::Muse(_)

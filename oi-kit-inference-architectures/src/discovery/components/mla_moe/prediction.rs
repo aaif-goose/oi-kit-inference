@@ -14,7 +14,7 @@ pub(in crate::discovery) fn declare(g: &mut Builder, c: &MlaMoeArgs, target_outp
     for depth in 0..c.num_nextn_predict_layers as usize {
         let layer = c.num_hidden_layers as usize + depth;
         let path = format!("model.layers.{layer}");
-        let spec = crate::deepseek::mla_moe_specs::prediction_spec(c, &path)
+        let spec = crate::latent_moe::specs::prediction_spec(c, &path)
             .expect("admitted MLA/MoE prediction declaration");
         let width = spec.fusion.output as usize;
         let embedding_width = spec.embedding_norm.dimensions as usize;

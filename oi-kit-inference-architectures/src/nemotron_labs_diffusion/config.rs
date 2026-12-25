@@ -3,141 +3,11 @@ use std::{collections::HashMap, num::NonZeroU32};
 use oi_kit_inference_checkpoint::WeightQuantization;
 use oi_kit_inference_core::{AttentionPolicy, LayerSchedule};
 use oi_kit_inference_nn::{Error, RotarySpec};
-use serde::Deserialize;
 use serde_json::Value;
 
 use crate::decoder::{AttentionProjection, Config, PartitionedConfig, PositionQueryScaling};
 
-/// Released Pixtral tower and spatial projector geometry.
-#[derive(Debug, Clone, Deserialize, PartialEq)]
-pub struct PixtralPolicy {
-    /// Exact tower family identity.
-    pub model_type: String,
-    /// Patch embedding and residual width.
-    pub hidden_size: i32,
-    /// SwiGLU intermediate width.
-    pub intermediate_size: i32,
-    /// Number of independently addressable vision layers.
-    pub num_hidden_layers: i32,
-    /// Number of vision attention heads.
-    pub num_attention_heads: i32,
-    /// Independent vision head width.
-    pub head_dim: i32,
-    /// Number of input image channels.
-    pub num_channels: i32,
-    /// Patch extent in pixels.
-    pub patch_size: i32,
-    /// Maximum processed image extent.
-    pub image_size: i32,
-    /// Released pointwise activation.
-    pub hidden_act: String,
-    /// Vision rotary construction metadata.
-    pub rope_parameters: Value,
-}
-
-impl PixtralPolicy {
-    /// Validates the released tower equations and all dimensions before allocation.
-    pub fn validate(&self) -> Result<(), String> {
-        if self.model_type != "pixtral"
-            || self.hidden_act != "silu"
-            || [
-                self.hidden_size,
-                self.intermediate_size,
-                self.num_hidden_layers,
-                self.num_attention_heads,
-                self.head_dim,
-                self.num_channels,
-                self.patch_size,
-                self.image_size,
-            ]
-            .iter()
-            .any(|x| *x <= 0)
-            || self.num_attention_heads.checked_mul(self.head_dim) != Some(self.hidden_size)
-            || self.head_dim % 4 != 0
-            || self
-                .rope_parameters
-                .get("rope_type")
-                .and_then(Value::as_str)
-                != Some("default")
-            || self
-                .rope_parameters
-                .get("rope_theta")
-                .and_then(Value::as_f64)
-                .is_none_or(|x| !x.is_finite() || x <= 0.0)
-            || self
-                .patch_size
-                .checked_mul(self.patch_size)
-                .and_then(|x| x.checked_mul(self.num_channels))
-                .is_none()
-        {
-            return Err("invalid Pixtral geometry or two-dimensional rotary equations".into());
-        }
-        Ok(())
-    }
-}
-
-/// Validated immutable Pixtral policy and its shared patch/block declarations.
-#[derive(Clone, Deserialize)]
-#[serde(try_from = "PixtralPolicy")]
-pub struct PixtralConfig {
-    policy: PixtralPolicy,
-    tower: std::sync::Arc<super::vision::specs::TowerSpec>,
-}
-impl PixtralConfig {
-    /// Validates source policy and declares every independently acquired tower scope once.
-    pub fn new(policy: PixtralPolicy) -> Result<Self, String> {
-        policy.validate()?;
-        let tower = super::vision::specs::TowerSpec::new(&policy).map_err(|e| e.to_string())?;
-        Ok(Self {
-            policy,
-            tower: std::sync::Arc::new(tower),
-        })
-    }
-    /// Retained global source scopes; local invocations project them independently.
-    pub fn tower(&self) -> &std::sync::Arc<super::vision::specs::TowerSpec> {
-        &self.tower
-    }
-    /// Validates the retained scalar policy without rebuilding parameter scopes.
-    pub fn validate(&self) -> Result<(), String> {
-        self.policy.validate()
-    }
-}
-impl TryFrom<PixtralPolicy> for PixtralConfig {
-    type Error = String;
-    fn try_from(policy: PixtralPolicy) -> Result<Self, Self::Error> {
-        Self::new(policy)
-    }
-}
-impl std::ops::Deref for PixtralConfig {
-    type Target = PixtralPolicy;
-    fn deref(&self) -> &Self::Target {
-        &self.policy
-    }
-}
-impl PartialEq for PixtralConfig {
-    fn eq(&self, other: &Self) -> bool {
-        self.policy == other.policy
-    }
-}
-// Family cache identity includes policy debug; retained scopes stay outside that identity.
-impl std::fmt::Debug for PixtralConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PixtralConfig")
-            .field("model_type", &self.policy.model_type)
-            .field("hidden_size", &self.policy.hidden_size)
-            .field("intermediate_size", &self.policy.intermediate_size)
-            .field("num_hidden_layers", &self.policy.num_hidden_layers)
-            .field("num_attention_heads", &self.policy.num_attention_heads)
-            .field("head_dim", &self.policy.head_dim)
-            .field("num_channels", &self.policy.num_channels)
-            .field("patch_size", &self.policy.patch_size)
-            .field("image_size", &self.policy.image_size)
-            .field("hidden_act", &self.policy.hidden_act)
-            .field("rope_parameters", &self.policy.rope_parameters)
-            .finish()
-    }
-}
-
+pub use crate::pixtral::{PixtralConfig, PixtralPolicy};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CausalDecoder {
     Mistral,
@@ -228,12 +98,12 @@ impl FamilyConfig {
         if policy.static_activations() {
             if let Some(vision) = policy.vision.as_mut() {
                 std::sync::Arc::make_mut(&mut vision.tower)
-                    .eager_f32()
+                    .eager_f32(crate::pixtral::vision::specs::EagerF32::Paired)
                     .map_err(|e| ConfigError::Invalid(e.to_string()))?;
             }
             if let Some(spec) = projector.as_mut() {
                 std::sync::Arc::make_mut(spec)
-                    .eager_f32()
+                    .eager_f32(crate::pixtral::vision::specs::EagerF32::Paired)
                     .map_err(|e| ConfigError::Invalid(e.to_string()))?;
             }
         }
@@ -869,5 +739,23 @@ impl FamilyPolicy {
             }
         }
         Ok(())
+    }
+}
+
+impl crate::pixtral::ImageConfiguration for FamilyConfig {
+    fn image_config(&self) -> Result<crate::pixtral::ImageConfig, Error> {
+        self.validate_config()?;
+        Ok(crate::pixtral::ImageConfig {
+            vision: self
+                .vision
+                .clone()
+                .ok_or_else(|| Error::backend("text artifact has no Pixtral tower"))?,
+            spatial_merge_size: self.spatial_merge_size,
+            projector: self
+                .projector()
+                .cloned()
+                .ok_or_else(|| Error::backend("text artifact has no spatial projector"))?,
+            causal: self.is_causal(),
+        })
     }
 }

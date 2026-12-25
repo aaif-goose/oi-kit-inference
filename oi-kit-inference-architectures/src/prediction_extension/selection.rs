@@ -51,12 +51,12 @@ impl SelectedPredictionParameters {
         };
         let (model, scopes) = match extension.model() {
             SafetensorsModelConfig::MlaMoe(args) => {
-                let target = crate::deepseek::mla_moe_with_checkpoint_formats(
+                let target = crate::latent_moe::checkpoint::mla_moe_with_checkpoint_formats(
                     args,
                     formats.into_iter().collect(),
                 )
                 .map_err(invalid)?;
-                let definition = crate::deepseek::mla_moe::project_parameters(&target, source)
+                let definition = crate::latent_moe::mla_moe::project_parameters(&target, source)
                     .map_err(|error| invalid(error.to_string()))?;
                 (
                     SafetensorsModelConfig::MlaMoe(target),
