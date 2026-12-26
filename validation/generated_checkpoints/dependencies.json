@@ -9,6 +9,10 @@
       "tags": ["mistral3-checkpoint"]
     },
     {
+      "path": "oi-kit-inference-architectures/src/mistral_moe/mod.rs",
+      "tags": ["deepseek-v3-checkpoint", "glm-47-flash-checkpoint"]
+    },
+    {
       "prefix": "oi-kit-inference-architectures/src/pixtral/",
       "tags": ["mistral3-checkpoint", "nemotron-labs-diffusion-checkpoint"]
     },

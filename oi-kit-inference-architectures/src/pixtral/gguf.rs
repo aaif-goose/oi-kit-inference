@@ -235,9 +235,15 @@ impl VisionGgufPlan {
         let epsilon = metadata
             .get("clip.vision.attention.layer_norm_epsilon")
             .and_then(MetadataValue::as_f32);
-        if epsilon.is_none_or(|x| {
-            !x.is_finite() || (x - if config.large_moe { 1e-6 } else { 1e-5 }).abs() > 1e-11
-        }) {
+        // These conversions record the projector's RMS epsilon here. Pixtral
+        // still uses 1e-5 for the tower's pre-norm and transformer blocks.
+        let projector_epsilon = config.large_moe
+            || (config.image.causal
+                && config.hidden == 4096
+                && metadata.get("general.name").and_then(MetadataValue::as_str)
+                    == Some("Leanstral 1.5 119B A6B"));
+        let expected = if projector_epsilon { 1e-6 } else { 1e-5 };
+        if epsilon.is_none_or(|x| !x.is_finite() || (x - expected).abs() > 1e-11) {
             return Err(invalid(
                 "vision GGUF RMS epsilon differs from Pixtral equations".into(),
             ));

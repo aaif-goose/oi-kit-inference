@@ -325,7 +325,7 @@ pub fn parse_mla_moe_gguf(
 }
 
 // Keep the selected representation and companions for direct expert matrices.
-// Separate gate and up sources are decoded before row fusion.
+// Split projections with a common encoding pass their format to the fused owner.
 fn direct_expert_formats(
     checkpoint: &Checkpoint,
     translate: impl Fn(&str) -> String,
@@ -336,8 +336,11 @@ fn direct_expert_formats(
             if name.ends_with(".weight") {
                 name.truncate(name.len() - ".weight".len());
             }
-            (name.ends_with(".experts.down_proj") || name.ends_with(".experts.gate_up_proj"))
-                .then_some((name, format))
+            (name.ends_with(".experts.down_proj")
+                || name.ends_with(".experts.gate_up_proj")
+                || name.ends_with(".experts.gate_proj")
+                || name.ends_with(".experts.up_proj"))
+            .then_some((name, format))
         })
         .collect())
 }

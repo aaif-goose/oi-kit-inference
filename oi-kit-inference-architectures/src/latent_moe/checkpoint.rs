@@ -359,31 +359,53 @@ pub fn mla_moe_gguf_plan(args: &MlaMoeArgs) -> Result<GgufCheckpointPlan, String
         .map_err(|error| error.to_string())
 }
 
-/// Retains floating rows for the source operations that join separate GGUF tensors.
+/// Decodes split KV projections and expert pairs without a common block layout.
+/// Matching encoded gate/up tensors concatenate along complete rows. Keeping
+/// them packed also avoids expanding an entire expert bank into F32 before fusion.
 pub(crate) fn prepare_mla_gguf_recipes(
     checkpoint: &oi_kit_inference_gguf::Checkpoint,
 ) -> Result<Option<oi_kit_inference_gguf::Checkpoint>, oi_kit_inference_gguf::Error> {
     use oi_kit_inference_gguf::QuantizedTensorRepresentation;
 
-    let inputs = checkpoint
-        .tensors()
-        .map(|tensor| tensor.descriptor())
-        .filter(|tensor| {
-            matches!(
-                tensor.name.splitn(3, '.').nth(2),
-                Some(
-                    "attn_k_b.weight"
-                        | "attn_v_b.weight"
-                        | "ffn_gate_exps.weight"
-                        | "ffn_up_exps.weight"
-                )
-            ) && tensor
+    let mut inputs = Vec::new();
+    let mut experts = BTreeMap::new();
+    for shard in checkpoint.shards() {
+        for tensor in shard.tensors() {
+            let desc = tensor.descriptor();
+            let Some((layer, projection)) = desc
+                .name
+                .strip_suffix(".weight")
+                .and_then(|name| name.rsplit_once('.'))
+            else {
+                continue;
+            };
+            if !desc
                 .ggml_type
                 .block_and_bytes()
                 .is_ok_and(|(values, _)| values > 1)
-        })
-        .map(|tensor| tensor.name.clone())
-        .collect::<Vec<_>>();
+            {
+                continue;
+            }
+            match projection {
+                "attn_k_b" | "attn_v_b" => inputs.push(desc.name.clone()),
+                "ffn_gate_exps" | "ffn_up_exps" => {
+                    let pair = experts.entry(layer).or_insert([None, None]);
+                    let index = usize::from(projection == "ffn_up_exps");
+                    let format = tensor
+                        .is_encoded()
+                        .then_some((desc.ggml_type, shard.endian()));
+                    pair[index] = Some((&desc.name, format));
+                }
+                _ => {}
+            }
+        }
+    }
+    for pair in experts.into_values() {
+        if matches!(pair, [Some((_, Some(gate))), Some((_, Some(up)))] if gate == up) {
+            continue;
+        }
+        inputs.extend(pair.into_iter().flatten().map(|(name, _)| name.clone()));
+    }
     if inputs.is_empty() {
         return Ok(None);
     }
@@ -537,6 +559,12 @@ pub fn mla_moe_expert_recipes<C: RecipeCatalog + ?Sized>(
         .map_err(|error| error.to_string())?;
     let root = format!("model.layers.{layer}.mlp.experts");
     let mut names = expert_sources::mla_moe_names(&source, &root);
+    if args.mlx_switch_mlp {
+        let root = format!("model.layers.{layer}.mlp.switch_mlp");
+        names.separate_gate = format!("{root}.gate_proj.weight");
+        names.separate_up = format!("{root}.up_proj.weight");
+        names.separate_down = format!("{root}.down_proj.weight");
+    }
     if let Some(physical) = args.source_name {
         let remap = |name: &mut String| -> Result<(), String> {
             if catalog.tensor_metadata(name).is_err() {
@@ -544,7 +572,11 @@ pub fn mla_moe_expert_recipes<C: RecipeCatalog + ?Sized>(
             }
             Ok(())
         };
-        if args.independent_experts {
+        if args.mlx_switch_mlp {
+            remap(&mut names.separate_gate)?;
+            remap(&mut names.separate_up)?;
+            remap(&mut names.separate_down)?;
+        } else if args.independent_experts {
             for expert in &mut names.independent {
                 for key in [&mut expert.gate, &mut expert.up, &mut expert.down] {
                     remap(key)?;
@@ -554,12 +586,6 @@ pub fn mla_moe_expert_recipes<C: RecipeCatalog + ?Sized>(
             remap(&mut names.packed_gate_up)?;
             remap(&mut names.packed_down)?;
         }
-    }
-    if args.mlx_switch_mlp {
-        let root = format!("model.layers.{layer}.mlp.switch_mlp");
-        names.separate_gate = format!("{root}.gate_proj.weight");
-        names.separate_up = format!("{root}.up_proj.weight");
-        names.separate_down = format!("{root}.down_proj.weight");
     }
     if args.compressed_tensors {
         for expert in &mut names.independent {
@@ -1095,7 +1121,7 @@ fn mla_moe_expert_group(
 
 fn mla_moe_format(args: &MlaMoeArgs, name: &str, operation: TensorOperation) -> LinearFormat {
     if operation != TensorOperation::Matrix
-        || name.ends_with(".mlp.gate.weight")
+        || (name.ends_with(".mlp.gate.weight") && !args.mlx_switch_mlp)
         || (!args.compressed_tensors
             && matches!(args.linear_format_for(name), LinearFormat::E4M3BlockFp8(_))
             && matches!(name, "model.embed_tokens.weight" | "lm_head.weight"))

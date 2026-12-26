@@ -119,31 +119,14 @@ fn source_recipes_for(
             return Err(format!("ambiguous shared-backbone parameter {canonical}"));
         }
         if let Some(format) = config.mlx_affine {
-            use oi_kit_inference_checkpoint::recipe::DerivedWeightRecipe as Recipe;
-            use oi_kit_inference_checkpoint::store::TensorSelection;
-            if canonical == "model.vision_tower.patch_conv.weight" {
-                let recipe = Recipe::Transpose {
-                    input: Box::new(Recipe::source(key, TensorSelection::Full)),
-                    axes: vec![0, 3, 1, 2],
-                };
+            if let Some(recipe) = crate::pixtral::checkpoint::mlx_image_recipe(
+                &canonical,
+                &key,
+                format,
+                config.dense_mlx_outputs,
+            ) {
                 recipe.infer(source).map_err(|e| e.to_string())?;
                 recipes.insert(canonical, recipe);
-                continue;
-            }
-            if !config.dense_mlx_outputs
-                && canonical.starts_with("model.multi_modal_projector.")
-                && !canonical.ends_with(".norm.weight")
-            {
-                if let Some(prefix) = key.strip_suffix(".weight") {
-                    let recipe = Recipe::DecodeAffine {
-                        format,
-                        operands: Box::new(["weight", "scales", "biases"].map(|field| {
-                            Recipe::source(format!("{prefix}.{field}"), TensorSelection::Full)
-                        })),
-                    };
-                    recipe.infer(source).map_err(|e| e.to_string())?;
-                    recipes.insert(canonical, recipe);
-                }
                 continue;
             }
         }
@@ -307,42 +290,12 @@ pub fn safetensors_plan(config: &FamilyConfig) -> Result<SafetensorsCheckpointPl
             .map_err(|e| e.to_string())?
         {
             let name = parameter.parameter.id.as_str();
-            let mut shape = parameter.shape;
-            if let Some(format) = config.mlx_affine {
-                if !config.dense_mlx_outputs
-                    && name.starts_with("model.multi_modal_projector.")
-                    && shape.len() == 2
-                {
-                    let mut inputs = oi_kit_inference_checkpoint::schema::matrix_for_packed_words(
-                        name,
-                        std::iter::empty::<String>(),
-                        shape,
-                        oi_kit_inference_checkpoint::WeightQuantization::Affine(format),
-                        None,
-                    )
-                    .map_err(|e| e.to_string())?;
-                    for tensor in &mut inputs {
-                        // Only the decoded matrix is a bound projector parameter.
-                        tensor.role = oi_kit_inference_checkpoint::schema::TensorRole::RecipeInput;
-                        tensor.linear_companion = None;
-                        tensor.linear_format = None;
-                    }
-                    tensors.extend(inputs);
-                    continue;
-                }
-                if name == "model.vision_tower.patch_conv.weight" {
-                    shape[1..].rotate_left(1);
-                }
-            }
-            tensors.push(SafetensorsTensorConstraint::required(
+            tensors.extend(crate::pixtral::checkpoint::image_constraints(
                 name,
-                shape,
-                StoredDtypeConstraint::OneOf(vec![
-                    StoredDtype::F32,
-                    StoredDtype::F16,
-                    StoredDtype::BF16,
-                ]),
-            ));
+                parameter.shape,
+                config.mlx_affine,
+                config.dense_mlx_outputs,
+            )?);
         }
     }
     if config.tensor_fp8() {

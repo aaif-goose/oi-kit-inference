@@ -356,6 +356,13 @@ impl MlaMoeArgs {
                 .any(|policy| *policy == LayerPolicy::SparseMoe)
     }
 
+    pub(crate) fn mlx_affine(&self) -> Option<oi_kit_inference_checkpoint::AffineQuantization> {
+        match self.linear_format {
+            LinearFormat::Affine(format) if self.mlx_switch_mlp => Some(format),
+            _ => None,
+        }
+    }
+
     /// Resolves a canonical matrix, preserving the published dense embedding,
     /// readout and router unless an admitted per-parameter transform overrides it.
     pub fn linear_format_for(&self, name: &str) -> LinearFormat {

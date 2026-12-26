@@ -1,4 +1,4 @@
-//! Mistral Small 4 and Large 3 use a softmax-routed latent decoder and Pixtral.
+//! Mistral Small 4, Leanstral and Large 3 use a softmax-routed latent decoder and Pixtral.
 use crate::{
     decoder::PositionQueryScaling,
     latent_moe::{
@@ -91,7 +91,8 @@ pub(crate) fn parse(source: &Value) -> Result<MlaMoeArgs, String> {
         && group["weights"]["block_structure"] == json!([128, 128])
         && group["input_activations"]["group_size"] == 128
         && group["input_activations"]["dynamic"] == true;
-    if !(static_fp8 || block || (quant.is_null() && source["quantization"].is_null())) {
+    let mlx = !native && source["quantization"]["mode"] == "affine";
+    if !(mlx || static_fp8 || block || (quant.is_null() && source["quantization"].is_null())) {
         return Err("unsupported Mistral latent-attention quantization".into());
     }
     if static_fp8 && dense != 0 {
@@ -115,7 +116,30 @@ pub(crate) fn parse(source: &Value) -> Result<MlaMoeArgs, String> {
             }
         }
     }
-    let linear_format = if block {
+    let linear_format = if mlx {
+        // The MLX-VLM layout packs the embedding, readout, routers and
+        // experts. Every router override must agree with the global format.
+        let format = oi_kit_inference_checkpoint::AffineQuantization::new(64, 8)
+            .map_err(|e| e.to_string())?;
+        let mut expected =
+            json!({"mode":"affine","group_size":format.group_size,"bits":format.bits});
+        for layer in 0..layers {
+            let router = format!("model.layers.{layer}.mlp.gate");
+            expected[format!("language_model.{router}")] =
+                json!({"group_size":format.group_size,"bits":format.bits});
+            formats.insert(format!("{router}.weight"), LinearFormat::Affine(format));
+        }
+        if dense != 0
+            || source["quantization"] != expected
+            || (!quant.is_null() && quant != &expected)
+        {
+            return Err("unsupported MLX Mistral affine configuration".into());
+        }
+        for name in ["model.embed_tokens.weight", "lm_head.weight"] {
+            formats.insert(name.into(), LinearFormat::Affine(format));
+        }
+        LinearFormat::Affine(format)
+    } else if block {
         for layer in 0..layers {
             for field in ["q_a_proj", "kv_a_proj_with_mqa"] {
                 formats.insert(
@@ -204,8 +228,11 @@ pub(crate) fn parse(source: &Value) -> Result<MlaMoeArgs, String> {
     })
     .map_err(|e| e.to_string())?;
     args.independent_experts = native;
+    args.mlx_switch_mlp = mlx;
     args.source_name = Some(if native {
         checkpoint::native_name
+    } else if mlx {
+        checkpoint::mlx_name
     } else {
         checkpoint::hf_name
     });
@@ -239,7 +266,7 @@ pub(crate) fn parse(source: &Value) -> Result<MlaMoeArgs, String> {
     }
     let mut vision: PixtralConfig = serde_json::from_value(tower).map_err(|e| e.to_string())?;
     let mut projector = ProjectorSpec::new(&vision, 2, hidden, eps).map_err(|e| e.to_string())?;
-    if static_fp8 {
+    if static_fp8 || mlx {
         std::sync::Arc::make_mut(&mut vision.tower)
             .eager_f32(crate::pixtral::vision::specs::EagerF32::Vector)
             .map_err(|e| e.to_string())?;
@@ -272,9 +299,12 @@ pub(crate) fn recognizes_gguf(metadata: &HashMap<String, MetadataValue>) -> bool
                 .iter()
                 .filter_map(|k| get(k))
                 .any(|s| {
-                    s.to_ascii_lowercase()
-                        .replace(' ', "-")
-                        .starts_with("mistral-large-3")
+                    let name = s.to_ascii_lowercase().replace(' ', "-");
+                    name.starts_with("mistral-large-3")
+                        || matches!(
+                            name.strip_prefix("mistralai_").unwrap_or(&name),
+                            "leanstral" | "leanstral-2603"
+                        )
                 }))
 }
 
