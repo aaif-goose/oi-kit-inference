@@ -119,8 +119,11 @@ def encoded_model(checkpoint, *, language_only=False, stream=False):
             state[key] = value
     if hasattr(config, "quantization"):
         sys.path.insert(0, str(Path(__file__).parent / "generated_checkpoints"))
-        from publisher import unpack_mlx
+        from publisher import load_mistral_mlx, unpack_mlx
 
+        if not standalone and config.text_config.model_type == "mistral4":
+            load_mistral_mlx(model, state, config.quantization, stream=stream)
+            return model
         if stream:
             for name in list(state):
                 if not name.endswith(".scales") or ".layers." not in name:
@@ -171,17 +174,17 @@ def native_checkpoint(checkpoint, params, *, stream=False):
     return native_model(params, state, stream=stream)
 
 
-def routed_gguf_text(reader, tensors):
+def routed_gguf_text(reader, tensors, root):
     # The shared converter restores absorbed KV projections and concatenates
     # split expert banks in the publisher's gate/up order.
     sys.path.insert(0, str(Path(__file__).parent / "generated_checkpoints"))
     from gguf_text import translate
 
     _, weights = translate(reader, tensors, "mistral4")
-    return {key.replace("model.", "model.language_model.", 1): value for key, value in weights.items()}
+    return {key.replace("model.", root, 1): value for key, value in weights.items()}
 
 
-def streamed_gguf_experts(tensors):
+def streamed_gguf_experts(tensors, root):
     """Map fused or separate GGUF expert banks without expanding inactive experts."""
     from generated_checkpoints.mistral3_weights import ExpertBank
     from gguf_fp32_reference import decode_fp32
@@ -205,7 +208,7 @@ def streamed_gguf_experts(tensors):
         for field, names in [("gate_up_proj", gate), ("down_proj", ["down"])]:
             parts = [tensors.pop(source + name + "_exps.weight") for name in names]
             (width, height, count), = {tuple(map(int, t.shape)) for t in parts}
-            dest = f"model.language_model.layers.{layer}.mlp.experts.{field}"
+            dest = f"{root}layers.{layer}.mlp.experts.{field}"
             banks[dest] = ExpertBank((count, height * len(parts), width),
                                      lambda index, parts=parts: decode(parts, index))
     if tensors:
@@ -213,22 +216,36 @@ def streamed_gguf_experts(tensors):
     return banks
 
 
-def converted_model(checkpoint, directory, *, stream=False):
+def gguf_files(directory):
+    pins = json.loads(Path(__file__).with_name("mistral3_gguf.json").read_text())
+    matches = [pin["files"] for pin in pins.values() if all((directory / f).is_file() for f in pin["files"])]
+    if len(matches) != 1:
+        raise ValueError(f"expected exactly one complete pinned GGUF release in {directory}")
+    return matches[0]
+
+
+def converted_model(checkpoint, directory, files, *, stream=False):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "oi-kit-inference-evaluation/scripts"))
     from gguf_fp32_reference import decode_fp32, open_pinned_gguf
     from nemotron_vlm_gguf_ancestry import source_name
 
     config, standalone = reference_config(checkpoint)
+    routed = not standalone and config.text_config.model_type == "mistral4"
+    # A decoder-only conversion of a multimodal release has no vision
+    # parameters. Bind its entire causal LM strictly, including all experts.
+    decoder_only = routed and not any(f.startswith("mmproj") for f in files)
+    text_root = "model." if decoder_only else "model.language_model."
     from transformers.initialization import no_init_weights
     with no_init_weights():
-        cls = transformers.Ministral3ForCausalLM if standalone else transformers.Mistral3ForConditionalGeneration
-        model = cls(config)
-    pins = json.loads(Path(__file__).with_name("mistral3_gguf.json").read_text())
+        if decoder_only:
+            config.text_config._attn_implementation = "eager"
+            model = transformers.Mistral4ForCausalLM(config.text_config)
+        else:
+            cls = transformers.Ministral3ForCausalLM if standalone else transformers.Mistral3ForConditionalGeneration
+            model = cls(config)
     weights = {}
-    release = next(pin for pin in pins.values() if all((directory / f).is_file() for f in pin["files"]))
-    routed = not standalone and config.text_config.model_type == "mistral4"
     raw, experts, metadata_reader = {}, {}, None
-    for filename, digest in release["files"].items():
+    for filename, digest in files.items():
         vision = filename.startswith("mmproj")
         reader = open_pinned_gguf(directory / filename, digest)
         if routed and not vision:
@@ -263,13 +280,13 @@ def converted_model(checkpoint, directory, *, stream=False):
             else:
                 weights[key] = decode()
     if routed:
-        weights.update(routed_gguf_text(metadata_reader, raw))
+        weights.update(routed_gguf_text(metadata_reader, raw, text_root))
     if not standalone and config.text_config.tie_word_embeddings and "lm_head.weight" not in weights:
-        weights["lm_head.weight"] = weights["model.language_model.embed_tokens.weight"]
+        weights["lm_head.weight"] = weights[text_root + "embed_tokens.weight"]
     if experts:
         from generated_checkpoints.mistral3_weights import load_streamed
 
-        load_streamed(model, weights, streamed_gguf_experts(experts))
+        load_streamed(model, weights, streamed_gguf_experts(experts, text_root))
     else:
         model.load_state_dict(weights, assign=True, strict=True)
     # Nonpersistent rotary buffers must be initialized on CPU.
@@ -423,6 +440,9 @@ def main():
     native = not (args.checkpoint / "config.json").exists()
     metadata = json.loads((args.checkpoint / ("params.json" if native else "config.json")).read_text())
     language_only = not native and metadata.get("vision_config") is None
+    if args.gguf:
+        files = gguf_files(args.gguf)
+        language_only = not any(f.startswith("mmproj") for f in files)
     cases = ("text",) if language_only else ("text", "images")
     if args.native:
         verify_native(args.checkpoint, args.native)
@@ -436,7 +456,7 @@ def main():
     if args.stream_packed and not (args.gguf or native or "quantization" in metadata):
         parser.error("--stream-packed requires GGUF, native or affine MLX weights")
     if args.gguf:
-        model = converted_model(args.checkpoint, args.gguf, stream=args.stream_packed)
+        model = converted_model(args.checkpoint, args.gguf, files, stream=args.stream_packed)
     elif native:
         model = native_checkpoint(args.checkpoint, metadata, stream=args.stream_packed)
     elif "quantization_config" in metadata or "quantization" in metadata:

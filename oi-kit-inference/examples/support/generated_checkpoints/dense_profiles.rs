@@ -74,6 +74,7 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
             | "qwen3"
             | "qwen3-next"
             | "mistral-small32"
+            | "leanstral"
             | "nemotron-labs-diffusion"
             | "kimi-linear"),
             bits,
@@ -109,6 +110,7 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
             None,
         ),
         "mistral-small4-fp8"
+        | "leanstral"
         | "mistral-small4-native"
         | "mistral-large3-fp8"
         | "mistral-large3-bf16" => (
@@ -754,7 +756,19 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
     }
     if let Some(bits) = affine {
         config["quantization"] = json!({"group_size": 64, "bits": bits});
-        let small_text = family == ModelKind::Mistral3;
+        let leanstral = recipe == "leanstral";
+        let small_text = family == ModelKind::Mistral3 && !leanstral;
+        if leanstral {
+            config["text_config"]["hidden_size"] = 64.into();
+            config["vision_config"]["hidden_size"] = 64.into();
+            config["vision_config"]["head_dim"] = 16.into();
+            config["quantization"]["mode"] = "affine".into();
+            for layer in 0..2 {
+                config["quantization"][format!("language_model.model.layers.{layer}.mlp.gate")] =
+                    json!({"group_size":64, "bits":8});
+            }
+            config["quantization_config"] = config["quantization"].clone();
+        }
         if small_text {
             config.as_object_mut().unwrap().remove("vision_config");
             config["text_config"]["head_dim"] = 16.into();
@@ -821,7 +835,9 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
         let storage = oi_kit_inference_checkpoint::AffineQuantization::new(64, bits)?.into();
         let physical_name =
             |tensor: &oi_kit_inference_checkpoint::schema::SafetensorsTensorConstraint| {
-                if mlxdiffusion || small_text {
+                if leanstral {
+                    tensor.aliases[0].clone()
+                } else if mlxdiffusion || small_text {
                     tensor
                         .aliases
                         .iter()
@@ -902,7 +918,12 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
                 }
             })
             .collect::<Vec<_>>();
-        let signatures = if small_text {
+        let signatures = if leanstral {
+            &[
+                "model.vision_tower.patch_conv.weight",
+                "model.layers.0.mlp.switch_mlp.gate_proj.weight",
+            ][..]
+        } else if small_text {
             &["model.layers.0.self_attn.q_proj.weight", "lm_head.weight"][..]
         } else if next {
             &[
@@ -933,7 +954,7 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
         }
         let path = root.join(format!("{model_type}-mlx-affine{bits}"));
         fixtures::write_safetensors(&path, &config, shards, true, &weights)?;
-        let reference_checkpoint = if small_text {
+        let reference_checkpoint = if small_text || leanstral {
             expanded_storage(root, &config, shards, weights)?
         } else {
             path.clone()

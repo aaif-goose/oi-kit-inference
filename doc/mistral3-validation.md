@@ -1,6 +1,6 @@
 # Mistral 3 causal generation
 
-[Mistral Small 4 and Large 3](mistral-mla.md) share this image pipeline with a routed latent-attention decoder.
+[Mistral Small 4, Leanstral and Large 3](mistral-mla.md) share this image pipeline with a routed latent-attention decoder.
 
 The `mistral3` family shares the dense decoder, Pixtral tower, patch merger,
 projector, placement and cache machinery with the corresponding components of

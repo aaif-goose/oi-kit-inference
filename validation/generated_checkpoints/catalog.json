@@ -15858,6 +15858,24 @@
       ]
     },
     {
+      "id": "leanstral-2603-mlx-affine8",
+      "family": "mistral3",
+      "profile": "mistral-small4-pixtral",
+      "format": "safetensors",
+      "quantization": "MLX-AFFINE8-G64",
+      "recipe": "leanstral-mlx-affine8",
+      "reference_inputs": ["text", "image"],
+      "tags": ["ring-loopback", "storage-text", "image", "visual-processor", "mistral3-checkpoint"],
+      "sources": [
+        {
+          "publisher": "mlx-community",
+          "repository": "mlx-community/Leanstral-2603-8bit",
+          "revision": "8cdfefc8e4a77af38344e77901c3d083f140e6de",
+          "files": ["config.json", "model.safetensors.index.json"]
+        }
+      ]
+    },
+    {
       "id": "mistral-small4-native-consolidated",
       "family": "mistral3",
       "profile": "mistral-small4-pixtral",
@@ -15881,6 +15899,24 @@
           "publisher": "official",
           "repository": "mistralai/Mistral-Small-4-119B-2603",
           "revision": "7ecb947bde3885a67436a956c76681660eb32456",
+          "files": [
+            "params.json",
+            "consolidated.safetensors.index.json"
+          ]
+        },
+        {
+          "publisher": "official",
+          "repository": "mistralai/Leanstral-2603",
+          "revision": "3725fd3caf15b4ac765b4fa6f75352dc064492c2",
+          "files": [
+            "params.json",
+            "consolidated.safetensors.index.json"
+          ]
+        },
+        {
+          "publisher": "official",
+          "repository": "mistralai/Leanstral-1.5-119B-A6B",
+          "revision": "bd2ed6eadc8dcf9dc9a1f206c17388bcf558c8b9",
           "files": [
             "params.json",
             "consolidated.safetensors.index.json"

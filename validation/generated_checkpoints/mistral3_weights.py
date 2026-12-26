@@ -145,7 +145,7 @@ def load_streamed(model, state, banks):
     """Strictly bind all keys, including the geometry of every mapped expert bank."""
     # The eager publisher forward indexes one expert at a time. Automatic
     # dispatch can choose a batched matmul that expects a dense bank.
-    model.config.text_config._experts_implementation = "eager"
+    model.config.get_text_config()._experts_implementation = "eager"
     for key, bank in banks.items():
         if key in state or model.get_parameter(key).shape != bank.shape:
             raise ValueError(f"unexpected expert bank {key} {bank.shape}")

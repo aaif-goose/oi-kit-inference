@@ -57,6 +57,21 @@
       "mmproj-F16.gguf": "494e993f80330f170ca6dd436db7a8f64cbc5617fcccf3e7d12564667114b272"
     }
   },
+  "Leanstral-2603": {
+    "repo": "jackcloudman/Leanstral-2603-GGUF",
+    "revision": "8f6864fa7b534b54e76cff8251e638d8fd7e590a",
+    "files": {
+      "mistralai_Leanstral-128x3.9B-2603-Q4_K_M.gguf": "7fb5b58b878e315aacd483af8430d698946863286da4dce36b49fc181de706db"
+    }
+  },
+  "Leanstral-1.5-119B-A6B": {
+    "repo": "GZGavinZhao/Leanstral-1.5-119B-A6B-GGUF",
+    "revision": "929d4958b79a5625d189addd7c25be362748aed4",
+    "files": {
+      "Leanstral-1.5-119B-A6B-Q4_K_M.gguf": "8d7bdbfa733c3fcde4c9ce527ba3d4aa3a49af77e7767b3ed5ae649e6c92b902",
+      "mmproj-Leanstral-1.5-119b-BF16.gguf": "329e30660150d81d7ed094e27689cf73a4ecd86a4ecad77829a43c6f2ca1d992"
+    }
+  },
   "Mistral-Large-3-675B-Instruct-2512": {
     "repo": "unsloth/Mistral-Large-3-675B-Instruct-2512-GGUF",
     "revision": "922217b859d90a8d94088a1c900fdf03f8fd078e",

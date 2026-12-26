@@ -347,6 +347,38 @@ def convert_weights(weights, config, quant, *, prediction=False):
     return mapped
 
 
+def load_mistral_mlx(model, weights, quant, *, stream):
+    """Bind the MLX-VLM routed decoder and Pixtral companion to eager FP32."""
+    from mistral3_weights import ExpertBank, load_streamed
+
+    banks = {}
+    for layer in range(model.config.text_config.num_hidden_layers):
+        root = f"model.language_model.layers.{layer}.mlp"
+        for field, names in [("gate_up_proj", ("gate_proj", "up_proj")), ("down_proj", ("down_proj",))]:
+            stems = [f"{root}.switch_mlp.{name}" for name in names]
+            packed = {f"{stem}.{suffix}": weights.pop(f"{stem}.{suffix}")
+                      for stem in stems for suffix in ("weight", "scales", "biases")}
+            (count, rows, groups), = {tuple(packed[stem + ".scales"].shape) for stem in stems}
+
+            def decode(index, packed=packed, stems=stems):
+                selected = {name: tensor[index] for name, tensor in packed.items()}
+                unpack_mlx(selected, quant, "mistral3")
+                return torch.cat([selected[stem + ".weight"] for stem in stems], dim=0)
+
+            shape = (count, rows * len(stems), groups * quant["group_size"])
+            banks[f"{root}.experts.{field}"] = ExpertBank(shape, decode)
+    unpack_mlx(weights, quant, "mistral3")
+    patch = "model.vision_tower.patch_conv.weight"
+    weights[patch] = weights[patch].permute(0, 3, 1, 2).contiguous()
+    state = {key: value.float() for key, value in weights.items()}
+    if stream:
+        load_streamed(model, state, banks)
+    else:
+        for key, bank in banks.items():
+            state[key] = torch.stack([bank[i] for i in range(bank.shape[0])])
+        bindings.load(model, state)
+
+
 def mistral3_model(config, weights):
     import transformers
 
@@ -382,7 +414,10 @@ def mistral3_model(config, weights):
             key = key.removeprefix("language_model.")
         elif key.startswith(("vision_tower.", "multi_modal_projector.")):
             key = "model." + key
-        mapped[key] = tensor
+        mapped[key.replace("vision_tower.vision_model.", "vision_tower.")] = tensor
+    if "quantization" in config and cfg.text_config.model_type == "mistral4":
+        load_mistral_mlx(model, mapped, config["quantization"], stream=False)
+        return model.eval()
     if config.get("quantization_config", {}).get("quant_method") == "fp8":
         from mistral3_weights import apply_static_fp8
 

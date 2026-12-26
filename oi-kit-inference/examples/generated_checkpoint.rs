@@ -170,6 +170,7 @@ fn run() -> Result<()> {
                 | "mistral-large3-fp8"
                 | "mistral-large3-bf16"
                 | "mistral-small4-native"
+                | "leanstral-mlx-affine8"
                 | "mistral-small4-gguf-ud-q4-k-m"
                 | "mistral-large3-gguf-q4-k-m"
         )
