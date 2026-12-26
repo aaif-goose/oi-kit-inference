@@ -558,7 +558,7 @@ come from those declarations. Routing observation phases and allowed interventio
 remain explicit contracts.
 
 Ministral 3 and Mistral Small 3.2 expose a causal dense decoder under
-`mistral3`. Mistral Small 4 and Large 3 use the same outer family with a
+`mistral3`. Mistral Small 4, Leanstral and Large 3 use the same outer family with a
 latent-attention decoder and softmax routing across experts.
 An admitted Pixtral tower adds image processing, patch embedding,
 vision attention, spatial merge and projection nodes. Decoder attention
