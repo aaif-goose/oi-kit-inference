@@ -69,6 +69,7 @@ inputs for a run.
 | --- | --- | :---: | :---: | --- |
 | Llama / Mistral | text | yes | yes | full or sliding attention, tied or untied head |
 | Ministral 3 (3B, 8B, 14B), Devstral Small 2 (24B), Mistral Medium 3.5 (128B) | text, images | `mistral3` or consolidated | `mistral3` with matching Pixtral projector for images | causal YaRN decoder, static FP8 and interleaved images. [Validation by release](mistral3-validation.md) |
+| Shieldstral 1.0 (3B) | text, images | Transformers and consolidated BF16 | `mistral3` Q4_K_M with F16 Pixtral projector | Ministral 3 decoder with [single-token policy scoring](shieldstral.md) |
 | Mistral Small 4 119B, Large 3 675B | text, images | Small 4 Transformers and consolidated, Large 3 consolidated | `mistral4` or Large 3 Tekken `deepseek2` with matching Pixtral projector for images | softmax-routed MLA, static and block FP8. [Formats and validation](mistral-mla.md) |
 | Leanstral 2603 and Leanstral 1.5 (119B) | text, images | consolidated static FP8 for both, MLX affine 8-bit for 2603 | 2603 Tekken `deepseek2` for text, 1.5 `mistral4` with matching BF16 Pixtral projector for images | Small 4 decoder and Pixtral tower. [Layouts and validation](mistral-mla.md#leanstral) |
 | Mistral Small 3.1 Base and Instruct, Small 3.2, Magistral Small 2509 (24B) | text, images | `mistral3` or consolidated | Tekken `llama` with matching Pixtral projector for images | ordinary RoPE, raw completion on Base and release-specific chat. [Validation by release](mistral3-validation.md) |

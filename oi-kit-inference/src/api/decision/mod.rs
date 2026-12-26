@@ -1,4 +1,4 @@
-//! Finite, non-autoregressive decisions.
+//! Finite decisions, including single-token classification.
 
 pub use oi_kit_inference_core::decision::{
     BoxDetection, ChoiceAnswer, ChoiceEvaluation, ChoiceOption, ChoiceProbability, ChoiceQuestion,
@@ -83,3 +83,8 @@ pub use oi_kit_inference_architectures::decision_task::{
     PreparedDecisionModel,
 };
 pub use task::{evaluate_decisions, LoadedDecisionModel};
+
+#[cfg(feature = "tensor-capture")]
+mod shieldstral;
+#[cfg(feature = "tensor-capture")]
+pub use shieldstral::{ShieldstralError, ShieldstralRequest, ShieldstralScore};

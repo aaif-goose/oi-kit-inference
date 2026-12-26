@@ -711,6 +711,22 @@
       "tags": ["static-e4m3"]
     },
     {
+      "path": "oi-kit-inference/src/api/decision/shieldstral.rs",
+      "tags": ["mistral3-checkpoint"]
+    },
+    {
+      "path": "oi-kit-inference/src/api/decision/mod.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-cli/src/decisions.rs",
+      "all": true
+    },
+    {
+      "path": "validation/shieldstral_reference.py",
+      "tags": ["mistral3-checkpoint"]
+    },
+    {
       "path": "validation/mistral3_reference.py",
       "tags": ["mistral3-checkpoint"]
     },

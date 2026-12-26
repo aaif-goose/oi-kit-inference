@@ -15673,6 +15673,20 @@
             "config.json",
             "model.safetensors.index.json"
           ]
+        },
+        {
+          "publisher": "official",
+          "repository": "mistralai/Shieldstral-1.0-3B",
+          "revision": "2bee23abfda3100a092272f402910449148a4a64",
+          "files": [
+            "config.json",
+            "model.safetensors",
+            "params.json",
+            "consolidated.safetensors",
+            "chat_template.jinja",
+            "processor_config.json",
+            "tekken.json"
+          ]
         }
       ]
     },
