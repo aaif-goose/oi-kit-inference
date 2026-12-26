@@ -1,4 +1,8 @@
 {
+  "mistralai/Pixtral-12B-2409": "a5ca2b7a9421a35ea24411c46e970758b8d3c6a7",
+  "mistralai/Pixtral-Large-Instruct-2411": "c1e51f6f11974a1199685d35c62f5a425c2d001e",
+  "mistral-community/pixtral-12b": "c2756cbbb9422eba9f6c5c439a214b0392dfc998",
+  "mistral-community/Pixtral-Large-Instruct-2411": "8f5fa10cd7f2ecfcf56149439c123f55dc406d87",
   "mistralai/Shieldstral-1.0-3B": "2bee23abfda3100a092272f402910449148a4a64",
   "mistralai/Devstral-2-123B-Instruct-2512": "9e1ea36ef022e0eeee598f0edbd27a54b8e09334",
   "mistralai/Devstral-Small-2-24B-Instruct-2512": "d9ff3a2e073c5593f4d4fef4513eb067e862839f",

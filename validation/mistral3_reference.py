@@ -1,4 +1,4 @@
-"""Generate text and two-image Mistral 3 acceptance inputs and eager score rows."""
+"""Generate text and two-image Mistral 3 and Pixtral acceptance inputs and eager score rows."""
 import argparse
 import json
 import sys
@@ -11,7 +11,7 @@ from safetensors.torch import save_file
 from reference_runner import run_sequence
 
 
-def inputs(directory, images):
+def inputs(directory, images, *, patch=14, merge=2, line=12):
     # A portrait and landscape pair exercises grid resets and marker placement.
     ids, parts, tensors = [], [], {}
     pixels, sizes = [], []
@@ -24,19 +24,19 @@ def inputs(directory, images):
             continue
         h, w = [(4, 2), (2, 4)][i]
         grid, patches = f"grid{i}", f"patches{i}"
-        sizes.append([14 * h, 14 * w])
-        image = torch.arange(3 * h * w * 196).reshape(3, h * 14, w * 14)
+        sizes.append([patch * h, patch * w])
+        image = torch.arange(3 * h * w * patch**2).reshape(3, h * patch, w * patch)
         image = ((image + 17 * i) % 256).float() / 127.5 - 1
-        pixels.append(torch.nn.functional.pad(image, (0, 56-w*14, 0, 56-h*14)))
+        pixels.append(torch.nn.functional.pad(image, (0, (4-w)*patch, 0, (4-h)*patch)))
         tensors[grid] = torch.tensor([[1, h, w]], dtype=torch.int32)
-        tensors[patches] = image.unfold(1, 14, 14).unfold(2, 14, 14).permute(
+        tensors[patches] = image.unfold(1, patch, patch).unfold(2, patch, patch).permute(
             1, 2, 0, 3, 4
         ).reshape(h*w, -1).contiguous()
         parts.append(dict(modality="image", kind="tensor", tensor=patches,
                           metadata={"patch_grid": grid},
                           extents=[{"patch_grid": dict(time=1, height=h, width=w)}]))
-        for row in range(h//2):
-            ids.extend([10] * (w//2) + [13 if row == h//2-1 else 12])
+        for row in range(h//merge):
+            ids.extend([10] * (w//merge) + [line + 1 if row == h//merge-1 else line])
     forced = [1024, 4321, 1234]
     kwargs = {}
     if images:
@@ -48,17 +48,52 @@ def inputs(directory, images):
     return ids, forced, kwargs
 
 
+def pixtral_config(params):
+    """Expand the original publisher layout into the Transformers LLaVA wrapper."""
+    v = params["vision_encoder"]
+    text = dict(model_type="mistral", hidden_size=params["dim"], intermediate_size=params["hidden_dim"],
+                num_hidden_layers=params["n_layers"], num_attention_heads=params["n_heads"],
+                num_key_value_heads=params["n_kv_heads"], head_dim=params["head_dim"],
+                vocab_size=params["vocab_size"], rms_norm_eps=params["norm_eps"], sliding_window=None,
+                rope_theta=params["rope_theta"], max_position_embeddings=params["max_position_embeddings"])
+    vision = dict(v, model_type="pixtral", hidden_act="silu", head_dim=v["hidden_size"] // v["num_attention_heads"])
+    config = transformers.LlavaConfig(text_config=text, vision_config=vision, image_token_index=v["image_token_id"],
+                                      vision_feature_select_strategy="full", vision_feature_layer=-1,
+                                      multimodal_projector_bias=v.get("adapter_bias", True))
+    config._attn_implementation = "eager"
+    return config
+
+
+def model_class(config):
+    if config.model_type == "llava":
+        return transformers.LlavaForConditionalGeneration
+    if config.model_type == "ministral3":
+        return transformers.Ministral3ForCausalLM
+    return transformers.Mistral3ForConditionalGeneration
+
+
 def reference_config(checkpoint):
     if not (checkpoint / "config.json").exists():
         from generated_checkpoints.mistral3_weights import native_config
 
-        config = transformers.Mistral3Config(**native_config(json.loads((checkpoint / "params.json").read_text())))
+        params = json.loads((checkpoint / "params.json").read_text())
+        if (params.get("vision_encoder") or {}).get("patch_size") == 16:
+            return pixtral_config(params), False
+        config = transformers.Mistral3Config(**native_config(params))
         config._attn_implementation = "eager"
         return config, False
     metadata = json.loads((checkpoint / "config.json").read_text())
     standalone = metadata["model_type"] == "ministral3"
     cls = transformers.Ministral3Config if standalone else transformers.Mistral3Config
-    config = cls.from_pretrained(checkpoint)
+    if metadata["model_type"] == "llava":
+        text = metadata["text_config"]
+        if text.get("sliding_window") == "null":
+            text["sliding_window"] = None
+        if "norm_eps" in text:
+            text.setdefault("rms_norm_eps", text.pop("norm_eps"))
+        config = transformers.LlavaConfig(**metadata)
+    else:
+        config = cls.from_pretrained(checkpoint)
     # Older Small exports omit the flag but supply distinct readout weights.
     if not standalone:
         config.text_config.tie_word_embeddings = metadata["text_config"].get(
@@ -70,7 +105,7 @@ def reference_config(checkpoint):
 
 def dense_model(checkpoint):
     config, standalone = reference_config(checkpoint)
-    cls = transformers.Ministral3ForCausalLM if standalone else transformers.Mistral3ForConditionalGeneration
+    cls = model_class(config)
     model, report = cls.from_pretrained(
         checkpoint, config=config, local_files_only=True, attn_implementation="eager",
         dtype=torch.float32, output_loading_info=True,
@@ -183,6 +218,30 @@ def native_checkpoint(checkpoint, params, *, stream=False):
             state[key] = tensor
     if files and files.keys() != state.keys():
         raise ValueError("incomplete native checkpoint")
+    if (params.get("vision_encoder") or {}).get("patch_size") == 16:
+        from transformers.initialization import no_init_weights
+        config = pixtral_config(params)
+        with no_init_weights():
+            model = model_class(config)(config)
+        weights = {}
+        for key in model.state_dict():
+            name = native_name(key)
+            tensor = state.pop(name)
+            width = (config.vision_config if name.startswith("vision_encoder.") else config.text_config).head_dim
+
+            def decode(tensor=tensor, key=key, width=width):
+                if key.endswith(("q_proj.weight", "k_proj.weight")):
+                    return tensor.reshape(-1, width//2, 2, tensor.shape[-1]).transpose(1, 2).reshape_as(tensor).float()
+                return tensor.float()
+
+            if stream and name.startswith("layers.") and tensor.ndim == 2:
+                weights[key] = streamed_weight(model, key, decode)
+            else:
+                weights[key] = decode()
+        if state:
+            raise ValueError(f"unbound Pixtral parameters {state.keys()}")
+        model.load_state_dict(weights, assign=True, strict=True)
+        return model
     return native_model(params, state, stream=stream)
 
 
@@ -245,7 +304,7 @@ def converted_model(checkpoint, directory, files, *, stream=False):
     routed = not standalone and config.text_config.model_type == "mistral4"
     # A decoder-only conversion of a multimodal release has no vision
     # parameters. Bind its entire causal LM strictly, including all experts.
-    decoder_only = routed and not any(f.startswith("mmproj") for f in files)
+    decoder_only = routed and not any("mmproj" in f for f in files)
     text_root = "model." if decoder_only else "model.language_model."
     from transformers.initialization import no_init_weights
     with no_init_weights():
@@ -253,12 +312,12 @@ def converted_model(checkpoint, directory, files, *, stream=False):
             config.text_config._attn_implementation = "eager"
             model = transformers.Mistral4ForCausalLM(config.text_config)
         else:
-            cls = transformers.Ministral3ForCausalLM if standalone else transformers.Mistral3ForConditionalGeneration
+            cls = model_class(config)
             model = cls(config)
     weights = {}
     raw, experts, metadata_reader = {}, {}, None
     for filename, digest in files.items():
-        vision = filename.startswith("mmproj")
+        vision = "mmproj" in filename
         reader = open_pinned_gguf(directory / filename, digest)
         if routed and not vision:
             if metadata_reader is None:
@@ -274,7 +333,10 @@ def converted_model(checkpoint, directory, files, *, stream=False):
         for tensor in reader.tensors:
             if tensor.name == "v.token_embd.img_break":
                 continue  # redundant marker vector, looked up in token_embd
-            source = source_name(tensor.name, vision)
+            if vision and tensor.name in {"mm.1.bias", "mm.2.bias"}:
+                source = source_name(tensor.name.replace(".bias", ".weight"), True).replace(".weight", ".bias")
+            else:
+                source = source_name(tensor.name, vision)
             root = "model." if vision or standalone else "model.language_model."
             key = source.replace("encoder.", root).replace("diffusion_head.", "lm_head.")
             if key in weights:
@@ -315,6 +377,8 @@ def native_name(key, *, routed=False):
         "norm.weight": "norm.weight",
         "lm_head.weight": "output.weight",
         "multi_modal_projector.norm.weight": "pre_mm_projector_norm.weight",
+        "multi_modal_projector.linear_1.bias": "vision_language_adapter.w_in.bias",
+        "multi_modal_projector.linear_2.bias": "vision_language_adapter.w_out.bias",
         "multi_modal_projector.linear_1.weight": "vision_language_adapter.w_in.weight",
         "multi_modal_projector.linear_2.weight": "vision_language_adapter.w_out.weight",
         "multi_modal_projector.patch_merger.merging_layer.weight": "patch_merger.merging_layer.weight",
@@ -357,7 +421,8 @@ def native_views(config, key, value):
         return
     name = native_name(key, routed=text["model_type"] == "mistral4")
     if key.endswith(("q_proj.weight", "k_proj.weight")):
-        head = (config["vision_config"] if name.startswith("vision_encoder.") else text)["head_dim"]
+        block = config["vision_config"] if name.startswith("vision_encoder.") else text
+        head = block.get("head_dim") or block["hidden_size"] // block["num_attention_heads"]
         value = value.reshape(-1, 2, head // 2, value.shape[-1]).transpose(1, 2).reshape_as(value)
     yield name, value
 
@@ -421,7 +486,7 @@ def compare_rows(name, actual, ref, vocab_size):
     return bool(ok)
 
 
-def compare(directory, probe, cases):
+def compare(directory, probe, cases, vocab_size=131072):
     """Report each full-vocabulary row using the shared default logit criteria."""
     from safetensors.torch import load_file
 
@@ -434,7 +499,7 @@ def compare(directory, probe, cases):
             ids = json.loads((directory / "images.json").read_text())["token_ids"]
         if actual["input.token_ids"].tolist() != ids or actual["output.fed_token_ids"].tolist() != [1024, 4321, 1234]:
             raise ValueError(f"{name} probe and reference token paths disagree")
-        passed &= compare_rows(name, actual, ref, 131072)
+        passed &= compare_rows(name, actual, ref, vocab_size)
     return passed
 
 
@@ -454,12 +519,13 @@ def main():
     language_only = not native and metadata.get("vision_config") is None
     if args.gguf:
         files = gguf_files(args.gguf)
-        language_only = not any(f.startswith("mmproj") for f in files)
+        language_only = not any("mmproj" in f for f in files)
     cases = ("text",) if language_only else ("text", "images")
     if args.native:
         verify_native(args.checkpoint, args.native)
+    vocab = metadata.get("text_config", metadata).get("vocab_size", 131072)
     if args.compare:
-        raise SystemExit(0 if compare(args.output, args.compare, cases) else 1)
+        raise SystemExit(0 if compare(args.output, args.compare, cases, vocab) else 1)
     args.output.mkdir(parents=True, exist_ok=True)
     torch.set_num_threads(8)
     quant = metadata.get("quantization_config") or {}
@@ -477,7 +543,9 @@ def main():
         model = dense_model(args.checkpoint)
     model.eval()
     for name in cases:
-        ids, forced, kwargs = inputs(args.output, name == "images")
+        original = model.config.model_type == "llava"
+        geometry = dict(patch=16, merge=1, line=14 if vocab == 32768 else 12) if original else {}
+        ids, forced, kwargs = inputs(args.output, name == "images", **geometry)
         rows = run_sequence(torch, model, torch.device("cpu"), ids, forced, True,
                             prefill_kwargs=kwargs, require_cache_length=True)
         save_file({"prefill.logits": rows.prefill_logits, "decode.logits": rows.decode_logits,

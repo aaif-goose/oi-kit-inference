@@ -68,6 +68,7 @@ inputs for a run.
 | Family | Inputs | SafeTensors | GGUF | Notable support |
 | --- | --- | :---: | :---: | --- |
 | Llama / Mistral | text | yes | yes | full or sliding attention, tied or untied head |
+| Pixtral 12B 2409 and Pixtral Large Instruct 2411 | text, images | consolidated or Transformers `llava` | `llama` with matching Pixtral projector for images | direct patch projection, Tekken v3 or SentencePiece v7. [Artifacts and validation](pixtral.md) |
 | Ministral 3 (3B, 8B, 14B), Devstral Small 2 (24B), Mistral Medium 3.5 (128B) | text, images | `mistral3` or consolidated | `mistral3` with matching Pixtral projector for images | causal YaRN decoder, static FP8 and interleaved images. [Validation by release](mistral3-validation.md) |
 | Shieldstral 1.0 (3B) | text, images | Transformers and consolidated BF16 | `mistral3` Q4_K_M with F16 Pixtral projector | Ministral 3 decoder with [single-token policy scoring](shieldstral.md) |
 | Mistral Small 4 119B, Large 3 675B | text, images | Small 4 Transformers and consolidated, Large 3 consolidated | `mistral4` or Large 3 Tekken `deepseek2` with matching Pixtral projector for images | softmax-routed MLA, static and block FP8. [Formats and validation](mistral-mla.md) |

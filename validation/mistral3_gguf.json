@@ -1,4 +1,20 @@
 {
+  "Pixtral-12B-2409": {
+    "repo": "ggml-org/pixtral-12b-GGUF",
+    "revision": "cba1ea4420bc2b4f15f50fdec59e30769880a63c",
+    "files": {
+      "mmproj-pixtral-12b-f16.gguf": "b4819558d6524a2e5623a06104ee085253a6dfd2b51470c60771ec33976f81bb",
+      "pixtral-12b-Q4_K_M.gguf": "8c87eb351c62c4f1d2e98d3d4eed7c1674a4f1869bfb8fa6c9afa0dbbca72147"
+    }
+  },
+  "Pixtral-Large-Instruct-2411": {
+    "repo": "mradermacher/Pixtral-Large-Instruct-2411-hf-GGUF",
+    "revision": "12d9f16f08a45379e23a551ee9fbf3cb2922e681",
+    "files": {
+      "Pixtral-Large-Instruct-2411-hf.Q2_K.gguf": "3aae7142133de096b2b6d8b63b0e660dc789997444bd2a5831f1dc16812de4c2",
+      "Pixtral-Large-Instruct-2411-hf.mmproj-f16.gguf": "5839805b4f30130f12d61d5a9fd1a94ff2e5b06b3f5dcd01d8f31c7df5bc11b6"
+    }
+  },
   "Shieldstral-1.0-3B": {
     "repo": "noctrex/Shieldstral-1.0-3B-GGUF",
     "revision": "c6baba9c3299630d7d6e3fdd40371683b5cb0e5c",
