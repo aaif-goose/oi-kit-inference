@@ -68,6 +68,18 @@ def reference_config(checkpoint):
     return config, standalone
 
 
+def dense_model(checkpoint):
+    config, standalone = reference_config(checkpoint)
+    cls = transformers.Ministral3ForCausalLM if standalone else transformers.Mistral3ForConditionalGeneration
+    model, report = cls.from_pretrained(
+        checkpoint, config=config, local_files_only=True, attn_implementation="eager",
+        dtype=torch.float32, output_loading_info=True,
+    )
+    if any(report.get(key) for key in ("missing_keys", "unexpected_keys", "mismatched_keys", "error_msgs")):
+        raise ValueError(report)
+    return model
+
+
 def streamed_weight(model, key, decode):
     """Keep the original Transformers linear, binding one CPU FP32 weight per call."""
     layer = model.get_submodule(key.removesuffix(".weight"))
@@ -462,14 +474,7 @@ def main():
     elif "quantization_config" in metadata or "quantization" in metadata:
         model = encoded_model(args.checkpoint, language_only=language_only, stream=args.stream_fp8 or args.stream_packed)
     else:
-        config, standalone = reference_config(args.checkpoint)
-        cls = transformers.Ministral3ForCausalLM if standalone else transformers.Mistral3ForConditionalGeneration
-        model, report = cls.from_pretrained(
-            args.checkpoint, config=config, local_files_only=True, attn_implementation="eager",
-            dtype=torch.float32, output_loading_info=True,
-        )
-        if any(report.get(key) for key in ("missing_keys", "unexpected_keys", "mismatched_keys", "error_msgs")):
-            raise ValueError(report)
+        model = dense_model(args.checkpoint)
     model.eval()
     for name in cases:
         ids, forced, kwargs = inputs(args.output, name == "images")

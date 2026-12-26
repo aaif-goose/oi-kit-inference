@@ -2572,6 +2572,7 @@ where
     <F::Backend as oi_kit_inference::api::TextSessionComposition>::Installed:
         oi_kit_inference_core::AutomaticPromptCacheSession<F::Backend>
             + TextInputSession<F::Backend>
+            + oi_kit_inference_core::ModelCapabilitySession<F::Backend>
             + oi_kit_inference::api::SpeculativeForecastSession<F::Backend, F::Drafter>,
     F::Backend: oi_kit_inference::runtime::speculative::SpeculativeBatchBackend<
             <F::Backend as oi_kit_inference::api::TextSessionComposition>::Installed,
@@ -2626,8 +2627,7 @@ where
     {
         args.common.initialize_allocator_cache(factory)?;
     }
-    if let Some((mut request, assets)) = decision_request {
-        request.seed = args.common.seed.or(request.seed);
+    if let Some(request) = decision_request {
         let plan = cli_execution_plan(
             &args,
             device
@@ -2643,14 +2643,46 @@ where
             eprintln!("load_seconds={:.3}", load_started.elapsed().as_secs_f64());
             decision_started = Some(Instant::now());
         };
-        let result = oi_kit_inference::api::decision::evaluate_decisions(
-            factory,
-            &model_path,
-            assets.as_deref(),
-            &request,
-            &plan,
-            (args.timing || args.verbose).then_some(&mut on_loaded as &mut dyn FnMut()),
-        )?;
+        let callback = (args.timing || args.verbose).then_some(&mut on_loaded as &mut dyn FnMut());
+        let result = match request {
+            decisions::Request::Questions(mut request, assets) => {
+                request.seed = args.common.seed.or(request.seed);
+                decisions::Response::Questions(oi_kit_inference::api::decision::evaluate_decisions(
+                    factory,
+                    &model_path,
+                    assets.as_deref(),
+                    &request,
+                    &plan,
+                    callback,
+                )?)
+            }
+            decisions::Request::Shieldstral(request, threshold) => {
+                anyhow::ensure!(
+                    args.common.seed.is_none(),
+                    "Shieldstral scoring is deterministic and does not use a seed"
+                );
+                let mut loaded = oi_kit_inference::api::LoadedModel::load_execution_plan(
+                    factory,
+                    &model_path,
+                    &plan,
+                    Default::default(),
+                )?;
+                let model = loaded.model_mut();
+                if let Some(callback) = callback {
+                    model.synchronize()?;
+                    callback();
+                }
+                #[cfg(feature = "vision")]
+                let score = model.classify_shieldstral(request)?;
+                #[cfg(not(feature = "vision"))]
+                let score = model.classify_shieldstral_text(request)?;
+                decisions::Response::Shieldstral {
+                    probability_yes: score.probability_yes,
+                    threshold,
+                    flagged: score.flagged(threshold)?,
+                }
+            }
+        };
         if let Some(started) = decision_started {
             eprintln!("decision_seconds={:.3}", started.elapsed().as_secs_f64());
         }

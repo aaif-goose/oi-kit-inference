@@ -108,7 +108,7 @@ impl ConstraintError {
 #[cfg(test)]
 mod tests;
 
-/// Finite, non-autoregressive model decisions.
+/// Finite model decisions and single-token classification.
 pub mod decision;
 
 pub use crate::runtime::model_loading::TextSessionComposition;

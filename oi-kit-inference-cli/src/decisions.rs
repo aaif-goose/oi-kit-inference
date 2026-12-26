@@ -1,6 +1,8 @@
 //! JSON and file ingress for the public decision task.
 use anyhow::{ensure, Context, Result};
-use oi_kit_inference::api::decision::{DecisionItem, DecisionQuestion, DecisionRequest};
+use oi_kit_inference::api::decision::{
+    DecisionItem, DecisionQuestion, DecisionRequest, DecisionResponse, ShieldstralRequest,
+};
 use oi_kit_inference_core::{Audio, Media};
 use serde::Deserialize;
 use std::{
@@ -14,10 +16,35 @@ struct RequestFile {
     state: Option<String>,
     #[serde(default)]
     media: Vec<MediaFile>,
-    questions: Vec<QuestionFile>,
+    questions: Option<Vec<QuestionFile>>,
+    shieldstral: Option<ShieldstralFile>,
     refinement_steps: Option<u32>,
     seed: Option<u64>,
     assets: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShieldstralFile {
+    instruction: String,
+    query: String,
+    threshold: Option<f64>,
+}
+
+pub(crate) enum Request {
+    Questions(DecisionRequest, Option<PathBuf>),
+    Shieldstral(ShieldstralRequest, f64),
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub(crate) enum Response {
+    Questions(DecisionResponse),
+    Shieldstral {
+        probability_yes: f64,
+        threshold: f64,
+        flagged: bool,
+    },
 }
 
 #[derive(Deserialize)]
@@ -82,7 +109,7 @@ impl MediaFile {
     }
 }
 
-pub(crate) fn read(path: &Path) -> Result<(DecisionRequest, Option<PathBuf>)> {
+pub(crate) fn read(path: &Path) -> Result<Request> {
     let stdin = path == Path::new("-");
     let root = if stdin {
         Path::new(".")
@@ -98,13 +125,44 @@ pub(crate) fn read(path: &Path) -> Result<(DecisionRequest, Option<PathBuf>)> {
     reader.take(1_048_577).read_to_end(&mut data)?;
     ensure!(data.len() <= 1_048_576, "decision request exceeds 1 MiB");
     let file: RequestFile = serde_json::from_slice(&data).context("parsing decision request")?;
-    let media = file
+    let media: Vec<Media> = file
         .media
         .into_iter()
         .map(|m| m.decode(root))
         .collect::<Result<_>>()?;
+    if let Some(policy) = file.shieldstral {
+        ensure!(
+            file.questions.is_none()
+                && file.refinement_steps.is_none()
+                && file.seed.is_none()
+                && file.assets.is_none(),
+            "Shieldstral takes one policy and no refinement options or sidecars"
+        );
+        let threshold = policy.threshold.unwrap_or(0.5);
+        ensure!(
+            (0.0..=1.0).contains(&threshold),
+            "Shieldstral threshold must be in [0, 1]"
+        );
+        let images = media
+            .into_iter()
+            .map(|item| match item {
+                Media::Image(image) => Ok(image),
+                _ => anyhow::bail!("Shieldstral only accepts images as media"),
+            })
+            .collect::<Result<_>>()?;
+        return Ok(Request::Shieldstral(
+            ShieldstralRequest {
+                instruction: policy.instruction,
+                query: policy.query,
+                document: file.state.unwrap_or_default(),
+                images,
+            },
+            threshold,
+        ));
+    }
     let questions = file
         .questions
+        .context("expected questions or a shieldstral policy")?
         .into_iter()
         .map(|q| {
             Ok(DecisionItem {
@@ -114,7 +172,7 @@ pub(crate) fn read(path: &Path) -> Result<(DecisionRequest, Option<PathBuf>)> {
             })
         })
         .collect::<Result<_>>()?;
-    Ok((
+    Ok(Request::Questions(
         DecisionRequest {
             state: file.state,
             media,

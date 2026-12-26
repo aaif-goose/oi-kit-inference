@@ -45,7 +45,7 @@ anyhow.workspace = true
 clap.workspace = true
 rand = "0.10"
 hf-cache-reader = "0.1.0"
-oi-kit-inference = { workspace = true, default-features = false }
+oi-kit-inference = { workspace = true, default-features = false, features = ["tensor-capture"] }
 oi-kit-inference-architectures.workspace = true
 oi-kit-inference-checkpoint.workspace = true
 oi-kit-inference-core.workspace = true

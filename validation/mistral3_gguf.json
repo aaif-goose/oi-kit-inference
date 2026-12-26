@@ -1,4 +1,12 @@
 {
+  "Shieldstral-1.0-3B": {
+    "repo": "noctrex/Shieldstral-1.0-3B-GGUF",
+    "revision": "c6baba9c3299630d7d6e3fdd40371683b5cb0e5c",
+    "files": {
+      "Shieldstral-1.0-3B-Q4_K_M.gguf": "df76fe59cf4083202fdf693527892774acd435ee8e9023c5a3aaa0c2b35d49ec",
+      "mmproj-F16.gguf": "765ad52bfeec11a8f58d81ef2738a8a72184770666d990505d69276e788858e1"
+    }
+  },
   "Mistral-Small-3.2-24B-Instruct-2506": {
     "repo": "unsloth/Mistral-Small-3.2-24B-Instruct-2506-GGUF",
     "revision": "b750ec2299225e492f1bd27cab88a0a595fa848f",

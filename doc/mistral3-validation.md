@@ -10,7 +10,7 @@ differ in their head geometry, rotary tables and query gain.
 
 | Decoder | Width | Layers | FFN | Position policy |
 | --- | ---: | ---: | ---: | --- |
-| Ministral 3 3B | 3072 | 26 | 9216 | YaRN and position-dependent query gain, tied head |
+| Ministral 3 3B and Shieldstral 1.0 | 3072 | 26 | 9216 | YaRN and position-dependent query gain, tied head |
 | Ministral 3 8B | 4096 | 34 | 14336 | YaRN and position-dependent query gain |
 | Ministral 3 14B | 5120 | 40 | 16384 | YaRN and position-dependent query gain |
 | Small 3.1 Base and Instruct, Small 3.2, Magistral Small 2509 | 5120 | 40 | 32768 | ordinary RoPE with base 1e9, 131072 positions |
@@ -78,6 +78,10 @@ Each image has its own two-dimensional rotary coordinates. Decoder positions
 continue across text and images.
 
 ## Artifacts
+
+[Shieldstral 1.0](shieldstral.md) uses the 3B decoder and Pixtral processor.
+Its classification readout, pinned reference environment and decision scores
+are documented separately.
 
 The [SafeTensors revisions](../validation/mistral3_safetensors.json) cover
 the decoders above, including both Small 3.1 releases.

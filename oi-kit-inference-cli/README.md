@@ -508,6 +508,34 @@ explicit device and residency settings. Use `--timing` to report model loading
 (`load_seconds`) and decision generation (`decision_seconds`) separately on
 stderr. Decision generation includes any on-demand weight transfers.
 
+### Classify a document with Shieldstral
+
+Supply one policy and a yes/no question. The CLI flags the input when
+`probability_yes` strictly exceeds `threshold` (default 0.5). Phrase the
+condition to flag as the positive answer.
+
+```sh
+oi-kit-inference --model mistralai/Shieldstral-1.0-3B --decisions - <<'JSON'
+{
+  "shieldstral": {
+    "instruction": "Evaluate the document strictly against the query.",
+    "query": "Does the document contain an email address?",
+    "threshold": 0.5
+  },
+  "state": "Contact editor@example.org."
+}
+JSON
+```
+
+Use the default `vision` feature for the full checkpoint, including text
+requests. A text-only build can load the Q4_K_M GGUF in a directory
+without its projector.
+
+To include an image, add `"media": [{"type":"image","path":"photo.png"}]`
+beside `"state"` to score an image and caption. Omit `state` for an image
+alone. Image paths are relative to the request file or the working directory
+for standard input. See [Shieldstral scoring and validation](https://github.com/aaif-goose/oi-kit-inference/blob/main/doc/shieldstral.md).
+
 ### Read a number and date with d1
 
 Use a local d1 checkpoint or a model identifier in the Hugging Face cache.
