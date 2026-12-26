@@ -1088,6 +1088,120 @@ fn generic_target_workspace_does_not_consume_legacy_family_geometry() {
     );
 }
 
+/// Fused facts with 1,000 bytes per partition of 128 keys, so a bound that
+/// is charged differs from the 8-byte score allowance for 129 keys.
+fn fused_facts() -> InputScoreAttentionMechanism {
+    InputScoreAttentionMechanism {
+        fused: Some(oi_kit_inference_core::attention::FusedAttentionWorkspace {
+            score_bytes: 8,
+            keys_per_partition: std::num::NonZeroU32::new(128).unwrap(),
+            partition_bytes: 1000,
+            value_element_bytes: 4,
+        }),
+        score_tile_elements: 16,
+        max_query_rows: 4,
+        key_value_copies: 4,
+        score_bytes: 16,
+        full_key_tiles: None,
+    }
+}
+
+/// The decode charge over 129 keys under the score-matrix allowance with
+/// `fused_facts` minus the charge without them, and the bound's excess
+/// over the allowance for four heads of the given value width.
+fn fused_excess(mut execution: ExecutionMemoryPlan, value_width: u64) -> (u64, u64) {
+    let r = request();
+    execution.attention = AttentionWorkspace::ScoreMatrixUpperBound;
+    execution.input_score_attention_mechanism = None;
+    let charge = |execution: &ExecutionMemoryPlan| {
+        workspace(execution, &r, 129, 1, 0)
+            .unwrap()
+            .upper_bytes
+            .unwrap()
+    };
+    let without = charge(&execution);
+    execution.input_score_attention_mechanism = Some(fused_facts());
+    let with = charge(&execution);
+    (with - without, 4 * 2 * (1000 + 4 * value_width))
+}
+
+#[test]
+fn fused_attention_bound_is_charged_for_topology_attention() {
+    let mut e = request().domains[0].executions[0].clone();
+    e.execution_topology = Some(generic_topology());
+    e.workspace = None;
+    let (charged, expected) = fused_excess(e.clone(), 8);
+    assert_eq!(charged, expected);
+    // The facts refine only the score-matrix allowance.
+    e.attention = AttentionWorkspace::Unknown;
+    e.input_score_attention_mechanism = Some(fused_facts());
+    assert_eq!(
+        workspace(&e, &request(), 129, 1, 0).unwrap().upper_bytes,
+        None
+    );
+}
+
+#[test]
+fn fused_attention_bound_is_charged_for_latent_attention() {
+    use crate::execution_topology::TokenMixerTopology;
+    for (absorbed, attended) in [(false, 8), (true, 16)] {
+        let mut e = request().domains[0].executions[0].clone();
+        let mut topology = generic_topology();
+        for layer in &mut topology.layers {
+            let TokenMixerTopology::Attention { projections, .. } = &layer.mixer else {
+                unreachable!()
+            };
+            layer.mixer = TokenMixerTopology::LatentAttention {
+                heads: 4,
+                query_rank: None,
+                latent: 16,
+                non_rotary: 8,
+                rotary: 4,
+                value: 8,
+                input_scores: false,
+                absorbed,
+                projections: projections.clone(),
+            };
+        }
+        e.execution_topology = Some(topology);
+        e.workspace = None;
+        let (charged, expected) = fused_excess(e, attended);
+        assert_eq!(charged, expected, "absorbed: {absorbed}");
+    }
+}
+
+#[test]
+fn fused_attention_bound_is_charged_for_aggregate_geometry() {
+    // Four query heads and eight key/value channels in all, charged as the
+    // value width of every head.
+    let e = request().domains[0].executions[0].clone();
+    assert!(e.execution_topology.is_none());
+    let (charged, expected) = fused_excess(e, 8);
+    assert_eq!(charged, expected);
+}
+
+#[test]
+fn uncalibrated_fused_attention_note_is_dropped_only_with_a_bound() {
+    let mut r = request();
+    let e = &mut r.domains[0].executions[0];
+    e.execution_topology = Some(generic_topology());
+    e.workspace = None;
+    e.attention = AttentionWorkspace::ScoreMatrixUpperBound;
+    let uncalibrated = |r: &GenerationMemoryRequest| {
+        estimate_generation_memory(r)
+            .unwrap()
+            .uncertainties
+            .iter()
+            .any(|detail| detail.contains("uncalibrated fused attention"))
+    };
+    let mut facts = fused_facts();
+    facts.fused = None;
+    r.domains[0].executions[0].input_score_attention_mechanism = Some(facts);
+    assert!(uncalibrated(&r));
+    r.domains[0].executions[0].input_score_attention_mechanism = Some(fused_facts());
+    assert!(!uncalibrated(&r));
+}
+
 #[test]
 fn generic_target_workspace_retention_and_output_contract_are_independent() {
     let mut r = request();
