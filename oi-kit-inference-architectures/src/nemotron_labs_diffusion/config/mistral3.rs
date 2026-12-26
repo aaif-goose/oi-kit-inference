@@ -6,11 +6,31 @@ use serde_json::{json, Value};
 use std::num::NonZeroU32;
 
 impl FamilyConfig {
+    // LLaVA also wraps unrelated decoders and image encoders.
+    pub(crate) fn is_pixtral(root: &Value) -> bool {
+        root["model_type"] == "llava"
+            && root["text_config"]["model_type"] == "mistral"
+            && root["vision_config"]["model_type"] == "pixtral"
+    }
+
+    fn native_pixtral(params: &Value) -> bool {
+        let v = &params["vision_encoder"];
+        v["patch_size"] == 16
+            && v["image_size"] == 1024
+            && v["image_token_id"] == 10
+            && v["mm_projector_id"].is_null()
+            && matches!(
+                (params["dim"].as_i64(), v["hidden_size"].as_i64()),
+                (Some(5120), Some(1024)) | (Some(12288), Some(1408))
+            )
+    }
+
     /// Native causal layouts have no Transformers model type. The standalone
     /// text signature must not claim arbitrary params.json or MLA/MoE checkpoints.
     pub(crate) fn is_consolidated(params: &Value) -> bool {
         params.get("model_type").is_none()
-            && (params["vision_encoder"]["mm_projector_id"] == "patch_merge"
+            && (Self::native_pixtral(params)
+                || params["vision_encoder"]["mm_projector_id"] == "patch_merge"
                 || (params["vision_encoder"].is_null()
                     && params["dim"] == 12288
                     && params["n_layers"] == 88
@@ -35,10 +55,26 @@ impl FamilyConfig {
         let processor_markers = markers == (Some(-1), Some(-1))
             && v["hidden_size"] == 1664
             && v["num_hidden_layers"] == 48;
+        let direct = Self::native_pixtral(params);
+        let large = params["dim"] == 12288;
+        if direct
+            && (markers
+                != if large {
+                    (Some(14), Some(15))
+                } else {
+                    (Some(12), Some(13))
+                }
+                || v.get("adapter_bias").is_some_and(|bias| *bias != !large)
+                || v.get("spatial_merge_size").is_some_and(|size| size != 1)
+                || v["add_pre_mm_projector_layer_norm"] == true)
+        {
+            return Err(invalid());
+        }
         if !params["sliding_window"].is_null()
             || !params["moe"].is_null()
             || !params["kv_lora_rank"].is_null()
-            || (!v.is_null()
+            || (!direct
+                && !v.is_null()
                 && ((!processor_markers && markers != (Some(12), Some(13)))
                     || v["add_pre_mm_projector_layer_norm"] != true
                     || v["image_size"] != v["max_image_size"]))
@@ -85,6 +121,11 @@ impl FamilyConfig {
                 "image_token_index":v["image_token_id"],"spatial_merge_size":v["spatial_merge_size"],
                 "multimodal_projector_bias":v["adapter_bias"],"projector_hidden_act":"gelu","vision_feature_layer":-1})
         };
+        if direct {
+            root["model_type"] = json!("llava");
+            root["spatial_merge_size"] = json!(1);
+            root["multimodal_projector_bias"] = json!(!large);
+        }
         if let Some(q) = params.get("quantization").filter(|q| !q.is_null()) {
             if q["qformat_weight"] != "fp8_e4m3" || q["qscheme_act"] != "TENSOR" {
                 return Err(invalid());
@@ -107,6 +148,7 @@ impl FamilyConfig {
     pub(super) fn from_mistral3(root: &Value) -> Result<Self, ConfigError> {
         let invalid =
             |s: &str| ConfigError::Invalid(format!("invalid Mistral 3 configuration: {s}"));
+        let direct = Self::is_pixtral(root);
         let standalone = root["model_type"] == "ministral3";
         if standalone && (!root["vision_config"].is_null() || !root["text_config"].is_null()) {
             return Err(invalid("unexpected nested model in standalone decoder"));
@@ -121,6 +163,58 @@ impl FamilyConfig {
             fields.remove("quantization_config");
             fields.remove("quantization");
         }
+        let mut vision = root["vision_config"].clone();
+        let direct_projector_bias = if direct {
+            // Transformers omits default Mistral and Pixtral values. The Large
+            // conversion also serializes a disabled sliding window as "null".
+            if text["sliding_window"] == "null" {
+                text["sliding_window"] = Value::Null;
+            }
+            if text["rms_norm_eps"].is_null() {
+                text["rms_norm_eps"] = text["norm_eps"].clone();
+            }
+            for (key, value) in [
+                ("num_attention_heads", json!(32)),
+                ("head_dim", json!(128)),
+                ("hidden_act", json!("silu")),
+            ] {
+                if text[key].is_null() {
+                    text[key] = value;
+                }
+            }
+            for (key, value) in [
+                ("hidden_size", 1024),
+                ("intermediate_size", 4096),
+                ("num_hidden_layers", 24),
+                ("num_attention_heads", 16),
+                ("num_channels", 3),
+            ] {
+                if vision[key].is_null() {
+                    vision[key] = json!(value);
+                }
+            }
+            if vision["patch_size"].as_u64().is_none_or(|patch| {
+                patch == 0
+                    || vision["image_size"]
+                        .as_u64()
+                        .is_none_or(|size| !size.is_multiple_of(patch))
+            }) || root
+                .get("vision_feature_select_strategy")
+                .is_some_and(|s| s != "full")
+                || root.get("spatial_merge_size").is_some_and(|m| m != 1)
+                || vision.get("image_token_id").is_some_and(|id| id != 10)
+            {
+                return Err(invalid("original Pixtral patch or vocabulary policy"));
+            }
+            Some(match root.get("multimodal_projector_bias") {
+                None => true,
+                Some(v) => v
+                    .as_bool()
+                    .ok_or_else(|| invalid("invalid projector bias"))?,
+            })
+        } else {
+            None
+        };
         let kind = match text["model_type"].as_str() {
             Some("mistral") => CausalDecoder::Mistral,
             Some("ministral3") => CausalDecoder::Ministral,
@@ -128,9 +222,9 @@ impl FamilyConfig {
         };
         if (!standalone
             && (root["image_token_index"] != 10
-                || root["spatial_merge_size"] != 2
+                || (!direct && root["spatial_merge_size"] != 2)
                 || root["vision_feature_layer"] != -1
-                || root["multimodal_projector_bias"] != false
+                || (!direct && root["multimodal_projector_bias"] != false)
                 || root["projector_hidden_act"] != "gelu"))
             || text["hidden_act"] != "silu"
             || !text["sliding_window"].is_null()
@@ -144,7 +238,6 @@ impl FamilyConfig {
         {
             return Err(invalid("incompatible image, projection or decoder policy"));
         }
-        let mut vision = root["vision_config"].clone();
         let language_only = standalone
             || (vision.is_null()
                 && kind == CausalDecoder::Mistral
@@ -264,7 +357,8 @@ impl FamilyConfig {
                 ),
             vision,
             mlx_affine,
-            spatial_merge_size: 2,
+            spatial_merge_size: if direct { 1 } else { 2 },
+            direct_projector_bias,
             text,
             query_scaling,
             tensor_fp8,

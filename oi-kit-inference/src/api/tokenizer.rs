@@ -90,7 +90,10 @@ pub(crate) fn load_tokenizer_for_model_type(
     match model_type {
         name if name == ModelKind::Mistral3.canonical_name() => {
             let path = model_dir.join("tokenizer.json");
-            let tokenizer = if path.exists() {
+            let spm = model_dir.join("tokenizer.model.v7m1");
+            let tokenizer = if spm.is_file() {
+                gguf_tokenizer::from_sentencepiece_bpe(&std::fs::read(spm)?)?
+            } else if path.exists() {
                 Tokenizer::from_file(path)?
             } else {
                 oi_kit_inference_text::tiktoken::load_tekken(model_dir)?
@@ -260,6 +263,11 @@ pub(crate) fn load_optional_gguf_tokenizer(
     load_optional_tokenizer_json(sidecar_dir)
 }
 
+fn pixtral_template(large: bool) -> ModelChatTemplate {
+    let template = include_str!("pixtral.jinja");
+    ModelChatTemplate::Single(format!("{{%- set large = {large} -%}}{template}"))
+}
+
 pub(crate) fn load_chat_template(
     model_dir: &Path,
 ) -> Result<Option<ModelChatTemplate>, TextMetadataError> {
@@ -277,12 +285,25 @@ pub(crate) fn load_chat_template(
         )?)));
     }
 
-    // Small 3.2 and Magistral ship distinct Tekken protocols without Jinja.
-    // Preserve raw completion for base models without an instruction template.
-    if model_dir.join("tekken.json").is_file() {
-        let path = oi_kit_inference_checkpoint::safetensors::configuration_path(model_dir);
-        if path.is_file() {
-            let config: Value = serde_json::from_reader(std::fs::File::open(path)?)?;
+    let config = oi_kit_inference_checkpoint::safetensors::configuration_path(model_dir);
+    if config.is_file()
+        && (model_dir.join("tokenizer.model.v7m1").is_file()
+            || model_dir.join("tekken.json").is_file()
+            || model_dir.join("processor_config.json").is_file())
+    {
+        let config: Value = serde_json::from_reader(std::fs::File::open(config)?)?;
+        if (config["model_type"] == "llava" && config["vision_config"]["model_type"] == "pixtral")
+            || config["vision_encoder"]["patch_size"] == 16
+                && config["vision_encoder"]["image_token_id"] == 10
+        {
+            let large =
+                config["vocab_size"] == 32768 || config["text_config"]["vocab_size"] == 32768;
+            return Ok(Some(pixtral_template(large)));
+        }
+
+        // Small 3.2 and Magistral ship distinct Tekken protocols without Jinja.
+        // Preserve raw completion for base models without an instruction template.
+        if model_dir.join("tekken.json").is_file() {
             let small = (config["model_type"] == "mistral3"
                 && config["text_config"]["model_type"] == "mistral")
                 || (config["vision_encoder"]["mm_projector_id"] == "patch_merge"

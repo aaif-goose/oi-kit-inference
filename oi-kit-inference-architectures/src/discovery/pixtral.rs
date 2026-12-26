@@ -113,10 +113,6 @@ pub(super) fn describe(
         }],
         weight_sharing: LayerWeightSharing::None,
     });
-    let norms = projector
-        .norm
-        .logical_parameters()
-        .expect("declared projector norm");
     let parameter_root = |p: &oi_kit_inference_nn::ParameterSpec| {
         p.id.as_str()
             .strip_suffix(".weight")
@@ -131,19 +127,32 @@ pub(super) fn describe(
         None,
         Some(text_width),
     );
+    if let Some(spatial) = &projector.spatial {
+        let norms = spatial
+            .norm
+            .logical_parameters()
+            .expect("declared projector norm");
+        for (node, kind, parameter, label) in [
+            (
+                "vision.projector.norm",
+                ArchitectureNodeKind::Normalization,
+                parameter_root(norms[0].parameter),
+                "Pre-merger RMS normalization",
+            ),
+            (
+                "vision.projector.merge",
+                ArchitectureNodeKind::Projector,
+                parameter_root(&spatial.merger.weight),
+                "Channel-major spatial unfold and learned merger",
+            ),
+        ] {
+            g.node(node, kind, Some("vision.projector"), Some(&parameter), None);
+            g.get_mut(node).label = label.into();
+            g.edge(&previous, node, ArchitectureEdgeKind::Data);
+            previous = node.into();
+        }
+    }
     for (node, kind, parameter, label) in [
-        (
-            "vision.projector.norm",
-            ArchitectureNodeKind::Normalization,
-            parameter_root(norms[0].parameter),
-            "Pre-merger RMS normalization",
-        ),
-        (
-            "vision.projector.merge",
-            ArchitectureNodeKind::Projector,
-            parameter_root(&projector.merger.weight),
-            "Channel-major spatial unfold and learned merger",
-        ),
         (
             "vision.projector.linear_1",
             ArchitectureNodeKind::Projector,
@@ -178,19 +187,23 @@ pub(super) fn describe(
     }
     g.edge("embedding", "assembly", ArchitectureEdgeKind::Data);
     g.edge("vision.projector", "assembly", ArchitectureEdgeKind::Data);
-    for (node, path, hidden, projected) in [
-        (
+    if let Some(spatial) = &projector.spatial {
+        media_hook(
+            g,
             "vision.projector.norm",
-            "model.multi_modal_projector.norm.output",
-            projector.norm.dimensions as usize,
+            "model.multi_modal_projector.norm.output".into(),
+            spatial.norm.dimensions as usize,
             false,
-        ),
-        (
+        );
+        media_hook(
+            g,
             "vision.projector.merge",
-            "model.multi_modal_projector.patch_merger.output",
-            projector.merger.output as usize,
+            "model.multi_modal_projector.patch_merger.output".into(),
+            spatial.merger.output as usize,
             true,
-        ),
+        );
+    }
+    for (node, path, hidden, projected) in [
         (
             "vision.projector.linear_1",
             "model.multi_modal_projector.linear_1.output",

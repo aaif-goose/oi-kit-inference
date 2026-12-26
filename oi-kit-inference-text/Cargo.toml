@@ -26,6 +26,7 @@ onig = ["tokenizers/onig"]
 workspace = true
 
 [dependencies]
+sentencepiece-rs = "0.2.2"
 base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 minijinja = { version = "3.1", features = ["json", "preserve_order", "serde"] }

@@ -399,7 +399,7 @@ pub(super) fn write_safetensors_groups(
     let mut tokens = vocabulary();
     if matches!(
         config["model_type"].as_str(),
-        Some("mistral3" | "ministral3")
+        Some("mistral3" | "ministral3" | "llava")
     ) || config["vision_encoder"]["mm_projector_id"] == "patch_merge"
     {
         mistral_controls(&mut tokens);

@@ -2867,6 +2867,7 @@ dependencies = [
  "minijinja",
  "minijinja-contrib",
  "oi-kit-inference-gguf",
+ "sentencepiece-rs",
  "serde",
  "serde_json",
  "sha2 0.11.3",

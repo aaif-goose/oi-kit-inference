@@ -279,6 +279,7 @@ pub(crate) fn parse(source: &Value) -> Result<MlaMoeArgs, String> {
         spatial_merge_size: 2,
         projector: projector.into(),
         causal: true,
+        image_break: 12,
     });
     Ok(args)
 }
@@ -404,6 +405,7 @@ pub(crate) fn with_companion(
         projector: projector.into(),
         spatial_merge_size: 2,
         causal: true,
+        image_break: 12,
     };
     let profile = crate::pixtral::gguf::Profile {
         image,

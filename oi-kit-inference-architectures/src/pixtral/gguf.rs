@@ -82,8 +82,9 @@ impl VisionGgufPlan {
                 .get("general.name")
                 .and_then(MetadataValue::as_str)
                 .is_none()
-                || metadata.get("general.type").and_then(MetadataValue::as_str)
-                    == Some("clip-vision"))
+                || (config.image.projector.spatial.is_some()
+                    && metadata.get("general.type").and_then(MetadataValue::as_str)
+                        == Some("clip-vision")))
                 && (members.len() != 1
                     || digest != "26594528d61f4a10e39e3d72ab44a784a2213a7c710ee93d5cb55e60cf6b5c78")
             {
@@ -125,6 +126,7 @@ impl VisionGgufPlan {
         let metadata = checkpoint.metadata();
         // The early Small 3.1 export labels its Pixtral companion clip-vision
         // and sets the generic GELU flag. The tower uses the pinned SiLU MLP.
+        let direct = config.image.projector.spatial.is_none();
         let legacy = config.image.causal
             && config.hidden == 5120
             && config.theta == 1e9
@@ -134,7 +136,15 @@ impl VisionGgufPlan {
             ("general.architecture", "clip"),
             (
                 "general.type",
-                if legacy { "clip-vision" } else { "mmproj" },
+                if legacy
+                    || (direct
+                        && metadata.get("general.type").and_then(MetadataValue::as_str)
+                            == Some("clip-vision"))
+                {
+                    "clip-vision"
+                } else {
+                    "mmproj"
+                },
             ),
             ("clip.projector_type", "pixtral"),
         ] {
@@ -183,6 +193,9 @@ impl VisionGgufPlan {
                 i64::from(config.image.spatial_merge_size),
             ),
         ] {
+            if direct && key == "clip.vision.spatial_merge_size" && !metadata.contains_key(key) {
+                continue;
+            }
             // The Large 3 conversion records the decoder FFN width. The
             // projection matrices and break embedding still use the residual width.
             if config.large_moe
@@ -384,13 +397,15 @@ pub(crate) fn vision_pair(canonical: &str) -> Option<(&str, &str)> {
     };
     Some((index, field))
 }
-fn direct_names() -> [(&'static str, &'static str); 7] {
+fn direct_names() -> [(&'static str, &'static str); 9] {
     [
         (
             "v.patch_embd.weight",
             "model.vision_tower.patch_conv.weight",
         ),
         ("v.pre_ln.weight", "model.vision_tower.ln_pre.weight"),
+        ("mm.1.bias", "model.multi_modal_projector.linear_1.bias"),
+        ("mm.2.bias", "model.multi_modal_projector.linear_2.bias"),
         ("mm.1.weight", "model.multi_modal_projector.linear_1.weight"),
         ("mm.2.weight", "model.multi_modal_projector.linear_2.weight"),
         (

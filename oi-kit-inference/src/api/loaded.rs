@@ -1471,10 +1471,9 @@ pub(super) fn loaded_text_artifact(
     let mut checkpoint_generation_config = read_checkpoint_generation_config(sidecar_dir)?;
     let mut sidecar_eos_token_ids = eos_token_ids_from_sidecar_dir(sidecar_dir)?;
     if kind == oi_kit_inference_architectures::ModelKind::Mistral3
-        && inspection.format() == oi_kit_inference_core::ArtifactFormat::SafeTensors
         && sidecar_eos_token_ids.is_empty()
     {
-        // The native Tekken layout reserves </s> even without generation_config.json.
+        // Both Tekken and SentencePiece layouts reserve </s> at ID 2.
         sidecar_eos_token_ids.push(2);
     }
 

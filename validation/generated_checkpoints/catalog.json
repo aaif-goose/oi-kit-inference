@@ -15647,6 +15647,68 @@
       "family": "llama"
     },
     {
+      "id": "pixtral-safetensors-bf16",
+      "family": "mistral3",
+      "profile": "pixtral",
+      "format": "safetensors",
+      "quantization": "BF16",
+      "recipe": "pixtral-bf16",
+      "reference_inputs": [
+        "text",
+        "image"
+      ],
+      "tags": [
+        "ring-loopback",
+        "storage-text",
+        "image",
+        "visual-processor",
+        "mistral3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "official",
+          "repository": "mistralai/Pixtral-12B-2409",
+          "revision": "a5ca2b7a9421a35ea24411c46e970758b8d3c6a7",
+          "files": [
+            "params.json",
+            "consolidated.safetensors",
+            "tekken.json"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "pixtral-large-safetensors-bf16",
+      "family": "mistral3",
+      "profile": "pixtral-large",
+      "format": "safetensors",
+      "quantization": "BF16",
+      "recipe": "pixtral-large-bf16",
+      "reference_inputs": [
+        "text",
+        "image"
+      ],
+      "tags": [
+        "ring-loopback",
+        "storage-text",
+        "image",
+        "visual-processor",
+        "mistral3-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "official",
+          "repository": "mistralai/Pixtral-Large-Instruct-2411",
+          "revision": "c1e51f6f11974a1199685d35c62f5a425c2d001e",
+          "files": [
+            "params.json",
+            "consolidated.safetensors.index.json",
+            "tokenizer.model.v7m1"
+          ]
+        }
+      ]
+    },
+    {
       "id": "ministral3-safetensors-bf16",
       "family": "mistral3",
       "profile": "ministral3-pixtral",

@@ -1,5 +1,9 @@
 # Mistral 3 causal generation
 
+[Pixtral 12B and Pixtral Large](pixtral.md) use the same dense decoder and
+vision tower with a direct projector and their own vocabulary policies.
+The merged-patch releases are described below.
+
 [Mistral Small 4, Leanstral and Large 3](mistral-mla.md) share this image pipeline with a routed latent-attention decoder.
 
 The `mistral3` family shares the dense decoder, Pixtral tower, patch merger,

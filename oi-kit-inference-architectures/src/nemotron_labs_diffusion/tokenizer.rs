@@ -3,7 +3,7 @@ use super::FamilyConfig;
 use crate::decoder::Config;
 
 pub use crate::pixtral::tokenizer::TokenizerPolicyError;
-pub(super) use crate::pixtral::tokenizer::MISTRAL_TOKENS;
+
 /// Checks the full fast-tokenizer mapping, including the VLM's extra placeholder
 /// row. This policy does not select a backend or allocate a native tensor.
 pub fn validate(
@@ -20,7 +20,7 @@ pub fn validate_vocabulary(
     vocabulary: &std::collections::BTreeMap<u32, String>,
 ) -> Result<(), TokenizerPolicyError> {
     let mut reserved = if config.is_causal() {
-        MISTRAL_TOKENS
+        crate::pixtral::tokenizer::controls(config.vocabulary_size() as u64)
             .into_iter()
             .map(|(name, id)| (name.to_owned(), id))
             .collect()

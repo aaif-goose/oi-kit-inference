@@ -73,6 +73,10 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference/src/api/pixtral.jinja",
+      "tags": ["mistral3-checkpoint"]
+    },
+    {
       "path": "oi-kit-inference/src/api/mistral_small.jinja",
       "tags": ["mistral3-checkpoint"]
     },
