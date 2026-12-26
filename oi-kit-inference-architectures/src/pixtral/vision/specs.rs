@@ -98,16 +98,46 @@ impl DeclareLogicalParameters for EmbeddingSpec {
 /// Independently leased spatial merger and image-to-text projections.
 #[derive(Debug, Clone)]
 pub struct ProjectorSpec {
-    pub(crate) norm: NormalizationConstructionSpec,
-    pub(crate) merger: LinearSpec,
+    pub(crate) spatial: Option<SpatialMergeSpec>,
     pub(crate) first: LinearSpec,
     pub(crate) second: LinearSpec,
     pub(crate) merge: i32,
 }
+#[derive(Debug, Clone)]
+pub(crate) struct SpatialMergeSpec {
+    pub(crate) norm: NormalizationConstructionSpec,
+    pub(crate) merger: LinearSpec,
+}
 impl ProjectorSpec {
+    /// Original Pixtral projects every patch directly, with optional biases on both affines.
+    pub(crate) fn direct(v: &PixtralConfig, hidden: i32, bias: bool) -> Result<Self, Error> {
+        let affine = |name: &str, input| -> Result<_, Error> {
+            let root = format!("model.multi_modal_projector.{name}");
+            let mut spec = linear(&root, input, hidden)?;
+            if bias {
+                let mut b =
+                    ParameterSpec::trainable(format!("{root}.bias")).map_err(Error::backend)?;
+                b.group = Some(root);
+                spec.bias = Some(b);
+            }
+            Ok(spec)
+        };
+        let spec = Self {
+            spatial: None,
+            merge: 1,
+            first: affine("linear_1", v.hidden_size)?,
+            second: affine("linear_2", hidden)?,
+        };
+        validate(&spec)?;
+        Ok(spec)
+    }
+
     pub(crate) fn eager_f32(&mut self, policy: EagerF32) -> Result<(), Error> {
-        policy.normalization(&mut self.norm);
-        for spec in [&mut self.merger, &mut self.first, &mut self.second] {
+        if let Some(spatial) = &mut self.spatial {
+            policy.normalization(&mut spatial.norm);
+            eager_projection(&mut spatial.merger)?;
+        }
+        for spec in [&mut self.first, &mut self.second] {
             eager_projection(spec)?;
         }
         Ok(())
@@ -127,12 +157,14 @@ impl ProjectorSpec {
             .and_then(|n| n.checked_mul(merge))
             .ok_or_else(|| Error::backend("Pixtral merge width overflow"))?;
         let spec = Self {
-            norm: norm(&format!("{root}.norm"), v.hidden_size, epsilon)?,
-            merger: linear(
-                &format!("{root}.patch_merger.merging_layer"),
-                merged,
-                v.hidden_size,
-            )?,
+            spatial: Some(SpatialMergeSpec {
+                norm: norm(&format!("{root}.norm"), v.hidden_size, epsilon)?,
+                merger: linear(
+                    &format!("{root}.patch_merger.merging_layer"),
+                    merged,
+                    v.hidden_size,
+                )?,
+            }),
             first: linear(&format!("{root}.linear_1"), v.hidden_size, hidden)?,
             second: linear(&format!("{root}.linear_2"), hidden, hidden)?,
             merge,
@@ -143,8 +175,11 @@ impl ProjectorSpec {
 }
 impl DeclareLogicalParameters for ProjectorSpec {
     fn logical_parameters(&self) -> Result<Vec<LogicalParameterDeclaration<'_>>, Error> {
-        let mut p = self.merger.logical_parameters()?;
-        p.extend(self.norm.logical_parameters()?);
+        let mut p = Vec::new();
+        if let Some(spatial) = &self.spatial {
+            p.extend(spatial.merger.logical_parameters()?);
+            p.extend(spatial.norm.logical_parameters()?);
+        }
         p.extend(self.first.logical_parameters()?);
         p.extend(self.second.logical_parameters()?);
         Ok(p)

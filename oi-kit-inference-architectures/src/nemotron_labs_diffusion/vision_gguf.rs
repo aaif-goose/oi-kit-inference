@@ -15,22 +15,24 @@ pub(crate) fn companion_geometry(
         .vision
         .as_ref()
         .ok_or_else(|| invalid("vision companion requires a Pixtral configuration".into()))?;
-    let (width, intermediate, layers, head) = if config.is_causal() && config.hidden_size() == 12288
-    {
+    let direct = config.direct_projector_bias.is_some();
+    let (width, intermediate, layers, head) = if direct && config.hidden_size() == 12288 {
+        (1408, 6144, 40, 88)
+    } else if config.is_causal() && config.hidden_size() == 12288 {
         (1664, 8192, 48, 104)
     } else {
         (1024, 4096, 24, 64)
     };
     if (!config.is_causal() && config.hidden_size() != 4096)
-        || config.spatial_merge_size != 2
+        || config.spatial_merge_size != if direct { 1 } else { 2 }
         || vision.hidden_size != width
         || vision.intermediate_size != intermediate
         || vision.num_hidden_layers != layers
         || vision.num_attention_heads != 16
         || vision.head_dim != head
         || vision.num_channels != 3
-        || vision.patch_size != 14
-        || vision.image_size != 1540
+        || vision.patch_size != if direct { 16 } else { 14 }
+        || vision.image_size != if direct { 1024 } else { 1540 }
         || vision.rope_parameters["rope_theta"].as_f64() != Some(10000.0)
     {
         return Err(invalid(

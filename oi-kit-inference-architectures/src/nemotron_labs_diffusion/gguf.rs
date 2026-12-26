@@ -212,39 +212,43 @@ impl TextGgufPlan {
     /// Complete released artifact hashes or shard-independent catalog hashes prove
     /// semantics; a generic architecture tag alone never grants admission.
     pub fn from_checkpoint(checkpoint: &Checkpoint) -> Result<Self, ConfigError> {
-        let names = checkpoint
-            .shards()
-            .iter()
-            .flat_map(|shard| shard.tensors())
-            .filter_map(|tensor| {
-                tensor
-                    .descriptor()
-                    .ggml_type
-                    .block_and_bytes()
-                    .ok()
-                    .filter(|(block, _)| *block > 1)
-                    .map(|_| tensor.descriptor().name.clone())
-            })
-            .collect::<Vec<_>>();
-        let checkpoint = checkpoint
-            .clone()
-            .into_tensor_representation(
+        // Original Pixtral uses ordinary dense-decoder projections. Keep the
+        // selected GGUF blocks or affine companions through shared lowering.
+        let checkpoint = if original_pixtral(checkpoint.metadata()) {
+            Ok(checkpoint.clone())
+        } else {
+            let names = checkpoint
+                .shards()
+                .iter()
+                .flat_map(|shard| shard.tensors())
+                .filter_map(|tensor| {
+                    tensor
+                        .descriptor()
+                        .ggml_type
+                        .block_and_bytes()
+                        .ok()
+                        .filter(|(block, _)| *block > 1)
+                        .map(|_| tensor.descriptor().name.clone())
+                })
+                .collect::<Vec<_>>();
+            checkpoint.clone().into_tensor_representation(
                 names,
                 oi_kit_inference_gguf::QuantizedTensorRepresentation::DecodedF32,
             )
-            // The largest supported vocabulary matrix has 131072 rows
-            // of 12288 floats. Keep the smaller bound for other layouts.
-            .and_then(|source| {
-                let wide = ["llama", "mistral3"].iter().any(|ns| {
-                    source
-                        .metadata()
-                        .get(&format!("{ns}.embedding_length"))
-                        .and_then(MetadataValue::as_i64)
-                        == Some(12288)
-                });
-                source.into_allocation_limit(if wide { 6 << 30 } else { 3 << 30 })
-            })
-            .map_err(|error| ConfigError::Invalid(error.to_string()))?;
+        }
+        // The largest supported vocabulary matrix has 131072 rows
+        // of 12288 floats. Keep the smaller bound for other layouts.
+        .and_then(|source| {
+            let wide = ["llama", "mistral3"].iter().any(|ns| {
+                source
+                    .metadata()
+                    .get(&format!("{ns}.embedding_length"))
+                    .and_then(MetadataValue::as_i64)
+                    == Some(12288)
+            });
+            source.into_allocation_limit(if wide { 6 << 30 } else { 3 << 30 })
+        })
+        .map_err(|error| ConfigError::Invalid(error.to_string()))?;
         let fingerprints = oi_kit_inference_checkpoint::artifact::ArtifactFingerprintSource::new(
             checkpoint
                 .shards()
@@ -579,6 +583,9 @@ pub(crate) fn is_causal_pixtral(checkpoint: &Checkpoint) -> bool {
         return false;
     }
     let pre = m.get("tokenizer.ggml.pre").and_then(MetadataValue::as_str);
+    if original_pixtral(m) {
+        return true;
+    }
     if arch == Some("mistral3") {
         return matches!(pre, Some("tekken" | "pixtral"));
     }
@@ -606,6 +613,15 @@ pub(crate) fn is_causal_pixtral(checkpoint: &Checkpoint) -> bool {
         }
 }
 
+fn original_pixtral(m: &std::collections::BTreeMap<String, MetadataValue>) -> bool {
+    let get = |key: &str| m.get(key).and_then(MetadataValue::as_str);
+    get("general.architecture") == Some("llama")
+        && get("general.name").is_some_and(|s| s.to_ascii_lowercase().contains("pixtral"))
+        && matches!(
+            (get("tokenizer.ggml.model"), get("tokenizer.ggml.pre")),
+            (Some("gpt2"), Some("pixtral" | "tekken")) | (Some("llama"), Some("default"))
+        )
+}
 fn causal_config(checkpoint: &Checkpoint) -> Result<FamilyConfig, ConfigError> {
     use serde_json::json;
     let m = checkpoint.metadata();
@@ -620,6 +636,7 @@ fn causal_config(checkpoint: &Checkpoint) -> Result<FamilyConfig, ConfigError> {
     };
     let invalid =
         |field: &str| ConfigError::Invalid(format!("invalid causal Pixtral GGUF {field}"));
+    let direct = original_pixtral(m);
     let (hidden, layers, ffn, theta, tied) = match (
         ns,
         integer("embedding_length"),
@@ -629,20 +646,32 @@ fn causal_config(checkpoint: &Checkpoint) -> Result<FamilyConfig, ConfigError> {
         ("mistral3", Some(4096), _) => (4096, 34, 14336, 1e6, false),
         ("mistral3", Some(5120), Some(16384)) => (5120, 40, 16384, 1e9, false),
         ("mistral3", Some(5120), Some(32768)) => (5120, 40, 32768, 1e8, false),
+        ("llama", Some(5120), Some(14336)) if direct => (5120, 40, 14336, 1e9, false),
+        ("llama", Some(12288), Some(28672)) if direct => (12288, 88, 28672, 1e9, false),
+        _ if direct => return Err(invalid("original Pixtral decoder geometry")),
         ("llama", Some(5120), _) => (5120, 40, 32768, 1e9, false),
         ("mistral3" | "llama", Some(12288), _) => (12288, 88, 28672, 1e6, false),
         _ => return Err(invalid("decoder geometry")),
     };
     let wide = hidden == 12288;
-    let standalone = wide && ns == "llama";
+    let standalone = !direct && wide && ns == "llama";
+    let vocab = if direct && wide { 32768 } else { 131072 };
     let heads = if wide { 96 } else { 32 };
     let yarn = match (wide, ns, ffn) {
+        _ if direct => None,
         (true, _, _) => Some((4096, 64.0, 4.0, 0.0, 0.0)),
         (_, "mistral3", 32768) => Some((8192, 48.0, 32.0, 1.0, 0.1)),
         (_, "mistral3", _) => Some((16384, 16.0, 32.0, 1.0, 0.1)),
         _ => None,
     };
-    let context = yarn.map_or(131072, |(original, factor, ..)| original * factor as i64);
+    let context = yarn.map_or(
+        if direct && !wide && integer("context_length") == Some(1024000) {
+            1024000
+        } else {
+            131072
+        },
+        |(original, factor, ..)| original * factor as i64,
+    );
     for (field, expected) in [
         ("block_count", layers),
         ("feed_forward_length", ffn),
@@ -651,7 +680,7 @@ fn causal_config(checkpoint: &Checkpoint) -> Result<FamilyConfig, ConfigError> {
         ("attention.head_count_kv", 8),
         ("attention.key_length", 128),
         ("attention.value_length", 128),
-        ("vocab_size", 131072),
+        ("vocab_size", vocab),
         ("rope.dimension_count", 128),
     ] {
         if integer(field) != Some(expected) {
@@ -664,12 +693,12 @@ fn causal_config(checkpoint: &Checkpoint) -> Result<FamilyConfig, ConfigError> {
     {
         return Err(invalid("attention policy"));
     }
-    if !crate::pixtral::tokenizer::matches_gguf(|key| m.get(key)) {
+    if !crate::pixtral::tokenizer::matches_vocabulary(vocab as usize, |key| m.get(key)) {
         return Err(invalid("reserved tokens"));
     }
     let mut text = json!({"model_type":"mistral","hidden_size":hidden,"num_hidden_layers":layers,"intermediate_size":ffn,
         "max_position_embeddings":context,"head_dim":128,"num_attention_heads":heads,"num_key_value_heads":8,
-        "rope_theta":theta,"rope_traditional":true,"vocab_size":131072,"tie_word_embeddings":tied,
+        "rope_theta":theta,"rope_traditional":true,"vocab_size":vocab,"tie_word_embeddings":tied,
         "rms_norm_eps":1e-5,"hidden_act":"silu"});
     if let Some((original, factor, fast, mscale_all, gain)) = yarn {
         if m.get(&format!("{ns}.rope.scaling.type"))
@@ -701,6 +730,19 @@ fn causal_config(checkpoint: &Checkpoint) -> Result<FamilyConfig, ConfigError> {
     }
     if standalone {
         return FamilyConfig::from_hf_value(&text);
+    }
+    if direct {
+        let (width, intermediate, depth, head) = if wide {
+            (1408, 6144, 40, 88)
+        } else {
+            (1024, 4096, 24, 64)
+        };
+        return FamilyConfig::from_hf_value(&json!({"model_type":"llava","text_config":text,
+            "vision_config":{"model_type":"pixtral","hidden_size":width,"intermediate_size":intermediate,
+                "num_hidden_layers":depth,"num_attention_heads":16,"head_dim":head,"num_channels":3,"patch_size":16,
+                "image_size":1024,"hidden_act":"silu","rope_theta":10000.0},
+            "image_token_index":10,"projector_hidden_act":"gelu",
+            "vision_feature_layer":-1,"multimodal_projector_bias":!wide}));
     }
     let (width, intermediate, depth, head) = if wide {
         (1664, 8192, 48, 104)

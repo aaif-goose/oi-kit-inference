@@ -194,9 +194,9 @@ impl<B: NeuralBackend> ImageEmbedding<B> {
 #[parameterized(tensor = "B::Tensor")]
 pub struct ImageProjector<B: NeuralBackend> {
     /// RMS normalization before spatial patch merging.
-    pub projector_norm: B::Normalization,
+    pub projector_norm: Option<B::Normalization>,
     /// Channel-major spatial merger.
-    pub merger: B::Linear,
+    pub merger: Option<B::Linear>,
     /// Image-to-text projection before exact GELU.
     pub linear_1: B::Linear,
     /// Final text-width projection.
@@ -214,9 +214,16 @@ impl<B: NeuralBackend> ImageProjector<B> {
     ) -> Result<Self, Error> {
         let config = config.image_config()?;
         let spec = config.projector.as_ref().clone();
+        let (projector_norm, merger) = match spec.spatial {
+            Some(m) => (
+                Some(B::normalization(m.norm, context)?),
+                Some(B::linear(m.merger, context)?),
+            ),
+            None => (None, None),
+        };
         Ok(Self {
-            projector_norm: B::normalization(spec.norm, context)?,
-            merger: B::linear(spec.merger, context)?,
+            projector_norm,
+            merger,
             linear_1: B::linear(spec.first, context)?,
             linear_2: B::linear(spec.second, context)?,
             config: config.vision.clone(),
@@ -253,57 +260,61 @@ impl<B: NeuralBackend> ImageProjector<B> {
         if hidden.shape() != [1, state.cosine.dim(2), self.config.hidden_size] {
             return Err(Error::backend("invalid Pixtral projector input"));
         }
-        let normalized =
-            hooks.apply("norm.output", self.projector_norm.forward(hidden, context)?)?;
-        let mut offset = 0;
-        let mut images = Vec::new();
-        for &(height, width) in &state.grids {
-            let image = normalized
-                .index(
-                    &[
-                        Index::Full,
-                        Index::Range(offset, offset + height * width),
-                        Index::Full,
-                    ],
-                    context,
+        let merged =
+            if let (Some(norm), Some(merger)) = (&mut self.projector_norm, &mut self.merger) {
+                let normalized = hooks.apply("norm.output", norm.forward(hidden, context)?)?;
+                let mut offset = 0;
+                let mut images = Vec::new();
+                for &(height, width) in &state.grids {
+                    let image = normalized
+                        .index(
+                            &[
+                                Index::Full,
+                                Index::Range(offset, offset + height * width),
+                                Index::Full,
+                            ],
+                            context,
+                        )?
+                        .reshape(
+                            &[
+                                height / self.merge,
+                                self.merge,
+                                width / self.merge,
+                                self.merge,
+                                self.config.hidden_size,
+                            ],
+                            context,
+                        )?
+                        .transpose_axes(&[0, 2, 4, 1, 3], context)?
+                        .reshape(
+                            &[
+                                1,
+                                (height / self.merge) * (width / self.merge),
+                                self.config.hidden_size * self.merge * self.merge,
+                            ],
+                            context,
+                        )?;
+                    images.push(if state.eager_f32 {
+                        image
+                    } else {
+                        merger.forward(&image, context)?
+                    });
+                    offset += height * width;
+                }
+                // Eager FP32 projects all unfolded cells as one matrix. Never
+                // unfold across image boundaries, even when grids have equal widths.
+                let images = B::Tensor::concatenate(&images, 1, context)?;
+                hooks.apply(
+                    "patch_merger.output",
+                    if state.eager_f32 {
+                        merger.forward(&images, context)?
+                    } else {
+                        images
+                    },
                 )?
-                .reshape(
-                    &[
-                        height / self.merge,
-                        self.merge,
-                        width / self.merge,
-                        self.merge,
-                        self.config.hidden_size,
-                    ],
-                    context,
-                )?
-                .transpose_axes(&[0, 2, 4, 1, 3], context)?
-                .reshape(
-                    &[
-                        1,
-                        (height / self.merge) * (width / self.merge),
-                        self.config.hidden_size * self.merge * self.merge,
-                    ],
-                    context,
-                )?;
-            images.push(if state.eager_f32 {
-                image
             } else {
-                self.merger.forward(&image, context)?
-            });
-            offset += height * width;
-        }
-        // Eager FP32 projects all unfolded cells as one matrix. Never
-        // unfold across image boundaries, even when grids have equal widths.
-        let images = B::Tensor::concatenate(&images, 1, context)?;
-        let merged = hooks.apply(
-            "patch_merger.output",
-            if state.eager_f32 {
-                self.merger.forward(&images, context)?
-            } else {
-                images
-            },
-        )?;
+                hidden.clone()
+            };
         let projected = hooks.apply("linear_1.output", self.linear_1.forward(&merged, context)?)?;
         let activated = hooks.apply(
             "gelu.output",

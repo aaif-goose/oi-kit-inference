@@ -1,0 +1,29 @@
+{%- macro content(message) -%}
+    {%- if message.content is string -%}{{ message.content }}
+    {%- else -%}
+        {%- for part in message.content -%}
+            {%- if part.type == 'text' -%}{{ part.text }}
+            {%- elif part.type in ['image', 'image_url'] and message.role == 'user' -%}{{ '[IMG]' }}
+            {%- else -%}{{ raise_exception('Invalid Pixtral content part') }}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endmacro -%}
+{{- '<s>' -}}
+{%- set latest = namespace(user=-1) -%}
+{%- for message in messages -%}
+    {%- if message.role == 'user' -%}{%- set latest.user = loop.index0 -%}{%- endif -%}
+{%- endfor -%}
+{%- for message in messages -%}
+    {%- if message.role == 'system' and loop.first -%}
+        {%- if large -%}{{ '[SYSTEM_PROMPT]' ~ content(message) ~ '[/SYSTEM_PROMPT]' }}{%- endif -%}
+    {%- elif message.role == 'user' -%}
+        {{- '[INST]' -}}
+        {%- if not large and messages[0].role == 'system' and loop.index0 == latest.user -%}
+            {{- content(messages[0]) ~ '\n\n' -}}
+        {%- endif -%}
+        {{- content(message) ~ '[/INST]' -}}
+    {%- elif message.role == 'assistant' -%}{{ content(message) ~ '</s>' }}
+    {%- else -%}{{ raise_exception('Invalid Pixtral chat role') }}
+    {%- endif -%}
+{%- endfor -%}

@@ -1280,12 +1280,9 @@ impl ArtifactArchitecturePlan {
                     else {
                         return Err(invalid("Pixtral processor requires its admitted companion"));
                     };
-                    crate::pixtral::processing::ImageProcessor::new(
-                        config,
-                        if config.is_causal() { 1540 } else { 1400 },
-                    )
-                    .map(NormalizedProcessorPlan::NemotronLabsDiffusion)
-                    .map_err(|error| invalid(error.to_string()))
+                    crate::pixtral::processing::ImageProcessor::from_sidecar(config, None, None)
+                        .map(NormalizedProcessorPlan::NemotronLabsDiffusion)
+                        .map_err(|error| invalid(error.to_string()))
                 })
                 .transpose()?,
 

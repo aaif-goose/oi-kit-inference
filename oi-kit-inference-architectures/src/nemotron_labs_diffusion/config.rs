@@ -34,6 +34,8 @@ pub struct FamilyPolicy {
     pub vision: Option<PixtralConfig>,
     /// Patch groups concatenated along each image axis before projection.
     pub spatial_merge_size: u32,
+    // Original Pixtral projects patches directly. The Large native release omits both biases.
+    pub(super) direct_projector_bias: Option<bool>,
     text: crate::llama::ModelArgs,
     tensor_fp8: TensorFp8,
     identity: String,
@@ -85,6 +87,14 @@ impl FamilyConfig {
             .vision
             .as_ref()
             .map(|vision| {
+                if let Some(bias) = policy.direct_projector_bias {
+                    return super::vision::specs::ProjectorSpec::direct(
+                        vision,
+                        policy.text.hidden_size,
+                        bias,
+                    )
+                    .map(std::sync::Arc::new);
+                }
                 super::vision::specs::ProjectorSpec::new(
                     vision,
                     policy.spatial_merge_size,
@@ -164,7 +174,8 @@ impl FamilyConfig {
         if matches!(
             source["model_type"].as_str(),
             Some("mistral3" | "ministral3")
-        ) {
+        ) || Self::is_pixtral(source)
+        {
             return Self::from_mistral3(source);
         }
         let identity = source
@@ -350,6 +361,7 @@ impl FamilyConfig {
             identity,
             query_scaling: Some(query_scaling),
             causal: None,
+            direct_projector_bias: None,
             consolidated: false,
             dense_mlx_outputs: false,
             mlx_affine: None,
@@ -506,7 +518,10 @@ impl FamilyPolicy {
                 ),
                 (
                     "vision",
-                    format!("{:?}/{}", self.vision, self.spatial_merge_size),
+                    match self.direct_projector_bias {
+                        Some(bias) => format!("{:?}/direct/bias={bias}", self.vision),
+                        None => format!("{:?}/{}", self.vision, self.spatial_merge_size),
+                    },
                 ),
             ],
         )
@@ -756,6 +771,7 @@ impl crate::pixtral::ImageConfiguration for FamilyConfig {
                 .cloned()
                 .ok_or_else(|| Error::backend("text artifact has no spatial projector"))?,
             causal: self.is_causal(),
+            image_break: crate::pixtral::tokenizer::image_break(self.vocabulary_size() as u64),
         })
     }
 }

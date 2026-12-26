@@ -345,11 +345,13 @@ pub fn load_tekken(model_dir: &Path) -> Result<Tokenizer, Error> {
         .checked_sub(file.config.default_num_special_tokens)
         .filter(|&n| n <= file.vocab.len() && file.config.default_vocab_size <= u32::MAX as usize)
         .ok_or_else(|| tokenizer_error("invalid Tekken vocabulary extent"))?;
-    // Tekken v7 predates the explicit reserved-token table. Its first
-    // twenty entries are fixed and the rest of the prefix is numbered.
+    // Early Tekken releases predate the explicit reserved-token table.
+    // v3 fixes 17 entries and v7 adds the system and tool controls.
     let specials = match file.special_tokens {
         Some(table) => table,
-        None if file.config.version == "v7" && file.config.default_num_special_tokens == 1000 => {
+        None if matches!(file.config.version.as_str(), "v3" | "v7")
+            && file.config.default_num_special_tokens == 1000 =>
+        {
             let names = [
                 "<unk>",
                 "<s>",
@@ -372,6 +374,11 @@ pub fn load_tekken(model_dir: &Path) -> Result<Tokenizer, Error> {
                 "[/SYSTEM_PROMPT]",
                 "[TOOL_CONTENT]",
             ];
+            let names = if file.config.version == "v3" {
+                &names[..17]
+            } else {
+                &names[..]
+            };
             (0..1000)
                 .map(|rank| Special {
                     rank,

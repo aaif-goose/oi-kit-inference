@@ -141,7 +141,7 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
             &["model.vision_tower.patch_conv.weight","model.layers.0.mlp.experts.gate_up_proj"][..],
             None,
         ),
-        "ministral3-bf16" | "ministral3-fp8" | "ministral3-fp8-dequantized" | "mistral-small32-bf16"
+        "pixtral-bf16" | "pixtral-large-bf16" | "ministral3-bf16" | "ministral3-fp8" | "ministral3-fp8-dequantized" | "mistral-small32-bf16"
         | "devstral-small2-fp8" | "devstral2-fp8" | "mistral-medium35-fp8" => {
             let ministral = recipe.starts_with("ministral3-");
             let mut text = json!({
@@ -602,6 +602,13 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
     };
     config_fields.extend(options.as_object().context("fixture options")?.clone());
 
+    if matches!(recipe, "pixtral-bf16" | "pixtral-large-bf16") {
+        config["model_type"] = json!("llava");
+        config["vision_feature_select_strategy"] = json!("full");
+        config["vision_config"]["patch_size"] = json!(4);
+        config["spatial_merge_size"] = json!(1);
+        config["multimodal_projector_bias"] = json!(recipe == "pixtral-bf16");
+    }
     let native_moe = matches!(
         recipe,
         "mistral-large3-bf16" | "mistral-large3-fp8" | "mistral-small4-native"
@@ -1156,7 +1163,7 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
                                     || name.ends_with(".experts.down_proj"))
                         })
                     }
-                    "ministral3-bf16" | "mistral-small32-bf16" => {
+                    "pixtral-bf16" | "pixtral-large-bf16" | "ministral3-bf16" | "mistral-small32-bf16" => {
                         mistral_name(entry).map(|i| &entry.aliases[i])
                     }
                     "nemotron-labs-diffusion-text-bf16" => entry.aliases.first(),

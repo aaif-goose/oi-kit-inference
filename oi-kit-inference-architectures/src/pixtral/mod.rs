@@ -149,6 +149,7 @@ pub struct ImageConfig {
     pub(crate) spatial_merge_size: u32,
     pub(crate) projector: std::sync::Arc<vision::specs::ProjectorSpec>,
     pub(crate) causal: bool,
+    pub(crate) image_break: u32,
 }
 /// Resolves the common image components of a multimodal architecture.
 pub trait ImageConfiguration {

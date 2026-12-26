@@ -395,7 +395,8 @@ def mistral3_model(config, weights):
         apply_static_fp8(model, weights, dequantize=config["quantization_config"].get("dequantize", False))
         bindings.load(model, weights)
         return model.float().eval()
-    cfg = transformers.Mistral3Config(**config)
+    original = config["model_type"] == "llava"
+    cfg = (transformers.LlavaConfig if original else transformers.Mistral3Config)(**config)
     cfg._attn_implementation = "eager"
     if "vision_config" not in config:
         from transformers import MistralForCausalLM
@@ -405,7 +406,7 @@ def mistral3_model(config, weights):
         unpack_mlx(weights, config["quantization"], "mistral3")
         bindings.load(model, {k.removeprefix("language_model."): v for k, v in weights.items()})
         return model.float().eval()
-    model = transformers.Mistral3ForConditionalGeneration(cfg)
+    model = (transformers.LlavaForConditionalGeneration if original else transformers.Mistral3ForConditionalGeneration)(cfg)
     mapped = {}
     for key, tensor in weights.items():
         if key.startswith("language_model.model."):

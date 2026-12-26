@@ -969,7 +969,9 @@ pub struct ResolvedModelIdentity {
 /// Resolves compatible family aliases and nested wrappers without parsing
 /// family geometry.
 pub fn resolve_model_identity(json: &Value) -> Result<ResolvedModelIdentity, ArtifactError> {
-    if crate::nemotron_labs_diffusion::FamilyConfig::is_consolidated(json) {
+    if crate::nemotron_labs_diffusion::FamilyConfig::is_consolidated(json)
+        || crate::nemotron_labs_diffusion::FamilyConfig::is_pixtral(json)
+    {
         let kind = ModelKind::Mistral3;
         return Ok(ResolvedModelIdentity {
             kind,

@@ -74,6 +74,16 @@ pub fn from_metadata(
         ("gemma2" | "gemma4" | "gemma4_assistant" | "gemma4-assistant" | "diffusion-gemma", _) => {
             build_gemma(tokens, metadata)?
         }
+        ("llama", "gpt2")
+            if matches!(
+                metadata
+                    .get("tokenizer.ggml.pre")
+                    .and_then(GgufMetadataValue::as_str),
+                Some("pixtral" | "tekken")
+            ) =>
+        {
+            build_gpt(tokens, metadata)?
+        }
         ("llama", _) => build_llama(tokens, metadata)?,
         (_, "llama") => build_llama(tokens, metadata)?,
         (_, "gpt2") => build_gpt(tokens, metadata)?,
@@ -235,22 +245,38 @@ fn build_llama(
         .and_then(GgufMetadataValue::as_strings)
     {
         Some(values) => parse_merges(values)?,
-        None => derive_merges(tokens, metadata)?,
+        None => derive_merges(tokens, &required_scores(metadata, tokens.len())?)?,
     };
-    let mut builder = BPE::builder()
-        .vocab_and_merges(vocab(tokens)?, merges)
-        .fuse_unk(true)
-        .byte_fallback(true);
-    if let Some(unknown) = special_token(metadata, tokens, "unknown_token_id")? {
-        builder = builder.unk_token(unknown);
-    }
-    let mut tokenizer = Tokenizer::new(builder.build()?);
     let is_llama3 = metadata
         .get("tokenizer.ggml.model")
         .and_then(GgufMetadataValue::as_str)
         != Some("llama");
     let add_prefix_space =
         metadata_bool(metadata, "tokenizer.ggml.add_space_prefix")?.unwrap_or(!is_llama3);
+    sentencepiece_bpe(
+        tokens,
+        merges,
+        special_token(metadata, tokens, "unknown_token_id")?,
+        is_llama3,
+        add_prefix_space,
+    )
+}
+
+fn sentencepiece_bpe(
+    tokens: &MetadataStrings,
+    merges: Vec<(String, String)>,
+    unknown: Option<String>,
+    is_llama3: bool,
+    add_prefix_space: bool,
+) -> Result<Tokenizer, Error> {
+    let mut builder = BPE::builder()
+        .vocab_and_merges(vocab(tokens)?, merges)
+        .fuse_unk(true)
+        .byte_fallback(true);
+    if let Some(unknown) = unknown {
+        builder = builder.unk_token(unknown);
+    }
+    let mut tokenizer = Tokenizer::new(builder.build()?);
     if is_llama3 {
         tokenizer.with_pre_tokenizer(Some(ByteLevel::new(false, false, true)));
     } else {
@@ -401,11 +427,43 @@ fn parse_merges(values: &MetadataStrings) -> Result<Vec<(String, String)>, Error
         .collect()
 }
 
-fn derive_merges(
-    tokens: &MetadataStrings,
-    metadata: &HashMap<String, GgufMetadataValue>,
-) -> Result<Vec<(String, String)>, Error> {
-    let scores = required_scores(metadata, tokens.len())?;
+/// Reconstruct a byte-fallback SentencePiece BPE with a leading metaspace.
+/// The native and GGUF layouts share scored merge construction and decoding.
+pub fn from_sentencepiece_bpe(bytes: &[u8]) -> Result<Tokenizer, Error> {
+    use sentencepiece_rs::{ModelType, PieceType, SentencePieceModel};
+    let model =
+        SentencePieceModel::from_slice(bytes).map_err(|e| tokenizer_error(e.to_string()))?;
+    if model.model_type() != ModelType::Bpe {
+        return Err(tokenizer_error("expected a SentencePiece BPE model"));
+    }
+    let pieces = model.pieces();
+    let tokens = pieces.iter().map(|p| &p.piece).collect::<MetadataStrings>();
+    let scores = pieces.iter().map(|p| p.score).collect::<Vec<_>>();
+    let unknown = tokens
+        .get(model.unk_id())
+        .ok_or_else(|| tokenizer_error("missing unknown token"))?;
+    let mut tokenizer = sentencepiece_bpe(
+        &tokens,
+        derive_merges(&tokens, &scores)?,
+        Some(unknown.into()),
+        false,
+        true,
+    )?;
+    tokenizer.add_special_tokens(
+        pieces
+            .iter()
+            .filter(|p| matches!(p.kind, PieceType::Control | PieceType::Unknown))
+            .map(|p| AddedToken::from(p.piece.clone(), true).normalized(false)),
+    )?;
+    tokenizer.add_tokens(
+        pieces
+            .iter()
+            .filter(|p| p.kind == PieceType::UserDefined)
+            .map(|p| AddedToken::from(p.piece.clone(), false).normalized(false)),
+    )?;
+    Ok(tokenizer)
+}
+fn derive_merges(tokens: &MetadataStrings, scores: &[f32]) -> Result<Vec<(String, String)>, Error> {
     let token_scores = tokens
         .iter()
         .zip(scores.iter().copied())
@@ -624,6 +682,19 @@ fn special_token(
     } else {
         special_id(metadata, name)?
     };
+    // Some original SentencePiece exports retain the conventional control
+    // pieces without duplicating their IDs as separate metadata fields.
+    let id = id.or_else(|| {
+        if metadata.get("tokenizer.ggml.model")?.as_str()? != "llama" {
+            return None;
+        }
+        let (index, piece) = match name {
+            "bos_token_id" => (1, "<s>"),
+            "eos_token_id" => (2, "</s>"),
+            _ => return None,
+        };
+        (tokens.get(index) == Some(piece)).then_some(index)
+    });
     id.map(|id| {
         tokens.get(id).map(str::to_owned).ok_or_else(|| {
             tokenizer_error(format!(

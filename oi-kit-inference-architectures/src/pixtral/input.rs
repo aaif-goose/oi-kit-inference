@@ -243,7 +243,9 @@ fn admit_part<T>(
             let token_ids = marker_ids(
                 (*height as u32, *width as u32),
                 config.spatial_merge_size,
-                config.causal,
+                config
+                    .causal
+                    .then(|| super::tokenizer::image_break(config.vocab as u64)),
             )
             .map_err(|e| config.reject_input(e.to_string()))?;
             let workspace = if native {

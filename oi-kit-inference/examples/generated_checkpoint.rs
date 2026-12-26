@@ -159,7 +159,9 @@ fn run() -> Result<()> {
         || voicechat
         || matches!(
             recipe,
-            "ministral3-bf16"
+            "pixtral-bf16"
+                | "pixtral-large-bf16"
+                | "ministral3-bf16"
                 | "mistral-small32-bf16"
                 | "ministral3-fp8"
                 | "ministral3-fp8-dequantized"

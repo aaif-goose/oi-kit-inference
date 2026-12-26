@@ -34,13 +34,13 @@ pub const IMAGE_TOKENS: [(&str, u32); 4] = [
 
 /// Complete published marker sequence for one aligned unmerged patch grid.
 pub fn image_token_ids(grid: (u32, u32), merge: u32) -> Result<Vec<u32>, ImagePreparationError> {
-    marker_ids(grid, merge, false)
+    marker_ids(grid, merge, None)
 }
 
 pub(crate) fn marker_ids(
     grid: (u32, u32),
     merge: u32,
-    causal: bool,
+    image_break: Option<u32>,
 ) -> Result<Vec<u32>, ImagePreparationError> {
     let (height, width) = grid;
     if merge == 0 || height == 0 || width == 0 || height % merge != 0 || width % merge != 0 {
@@ -53,10 +53,10 @@ pub(crate) fn marker_ids(
         .and_then(|v| v.checked_add(1))
         .ok_or_else(|| ImagePreparationError::invalid("image marker buffer overflow"))?;
     let mut tokens = Vec::with_capacity(count);
-    if !causal {
+    if image_break.is_none() {
         tokens.push(18);
     }
-    let (pad, end, line) = if causal { (10, 13, 12) } else { (19, 21, 20) };
+    let (pad, end, line) = image_break.map_or((19, 21, 20), |line| (10, line + 1, line));
     for row in 0..rows {
         tokens.extend(std::iter::repeat_n(pad, columns as usize));
         tokens.push(if row + 1 == rows { end } else { line });
@@ -72,6 +72,7 @@ pub struct ImageProcessor {
     longest_edge: u32,
     tower_extent: u32,
     pub(crate) causal: bool,
+    image_break: Option<u32>,
 }
 
 /// Prepared row-major patches and matching complete image marker sequence.
@@ -149,9 +150,15 @@ impl ImageProcessor {
         if metadata["image_token"] != "[IMG]"
             || metadata["image_break_token"] != "[IMG_BREAK]"
             || metadata["image_end_token"] != "[IMG_END]"
-            || metadata["spatial_merge_size"] != config.spatial_merge_size
+            || metadata
+                .get("spatial_merge_size")
+                .map_or(config.spatial_merge_size != 1, |m| {
+                    m != config.spatial_merge_size
+                })
             || metadata["patch_size"] != vision.patch_size
-            || image["patch_size"] != vision.patch_size
+            || (image["patch_size"] != vision.patch_size
+                && image["patch_size"]
+                    != serde_json::json!({"width": vision.patch_size, "height":vision.patch_size}))
             || image["resample"] != 3
             || image["image_mean"] != serde_json::json!([0.48145466, 0.4578275, 0.40821073])
             || image["image_std"] != serde_json::json!([0.26862954, 0.26130258, 0.27577711])
@@ -184,6 +191,7 @@ impl ImageProcessor {
             merge: config.spatial_merge_size,
             longest_edge,
             causal: config.causal,
+            image_break: config.causal.then_some(config.image_break),
             tower_extent: vision.image_size as u32,
         })
     }
@@ -284,7 +292,7 @@ impl ImageProcessor {
                 }
             }
         }
-        let token_ids = marker_ids((height, width), self.merge, self.causal)?;
+        let token_ids = marker_ids((height, width), self.merge, self.image_break)?;
         Ok(PreparedImage {
             patches,
             grid: (height, width),
