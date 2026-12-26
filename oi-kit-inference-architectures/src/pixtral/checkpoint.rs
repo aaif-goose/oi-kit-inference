@@ -1,8 +1,78 @@
-//! Layout conversions for interleaved Pixtral rotary pairs.
+//! Pixtral tensor geometry, MLX image storage and interleaved rotary pairs.
 use oi_kit_inference_checkpoint::{
     recipe::{ArtifactCatalog, DerivedWeightRecipe as Recipe, RecipeDtype},
-    StoredDtype,
+    schema::{SafetensorsTensorConstraint, StoredDtypeConstraint},
+    store::TensorSelection,
+    AffineQuantization, StoredDtype,
 };
+
+pub(crate) fn image_constraints(
+    name: &str,
+    mut shape: Vec<usize>,
+    affine: Option<AffineQuantization>,
+    dense_projector: bool,
+) -> Result<Vec<SafetensorsTensorConstraint>, String> {
+    if let Some(format) = affine {
+        if !dense_projector && name.starts_with("model.multi_modal_projector.") && shape.len() == 2
+        {
+            let mut inputs = oi_kit_inference_checkpoint::schema::matrix_for_packed_words(
+                name,
+                std::iter::empty::<String>(),
+                shape,
+                oi_kit_inference_checkpoint::WeightQuantization::Affine(format),
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+            for tensor in &mut inputs {
+                // Only the decoded matrix is a bound projector parameter.
+                tensor.role = oi_kit_inference_checkpoint::schema::TensorRole::RecipeInput;
+                tensor.linear_companion = None;
+                tensor.linear_format = None;
+            }
+            return Ok(inputs);
+        }
+        if name == "model.vision_tower.patch_conv.weight" {
+            shape[1..].rotate_left(1);
+        }
+    }
+    Ok(vec![SafetensorsTensorConstraint::required(
+        name,
+        shape,
+        StoredDtypeConstraint::OneOf(vec![StoredDtype::F32, StoredDtype::F16, StoredDtype::BF16]),
+    )])
+}
+
+/// MLX stores the patch kernel in OHWI order and can encode the projector
+/// as packed affine rows. The tower itself uses ordinary floating tensors.
+pub(crate) fn mlx_image_recipe(
+    canonical: &str,
+    key: &str,
+    format: AffineQuantization,
+    dense_projector: bool,
+) -> Option<Recipe> {
+    if canonical == "model.vision_tower.patch_conv.weight" {
+        return Some(Recipe::Transpose {
+            input: Box::new(Recipe::source(key, TensorSelection::Full)),
+            axes: vec![0, 3, 1, 2],
+        });
+    }
+    if !dense_projector
+        && canonical.starts_with("model.multi_modal_projector.")
+        && !canonical.ends_with(".norm.weight")
+    {
+        let prefix = key.strip_suffix(".weight")?;
+        return Some(Recipe::DecodeAffine {
+            format,
+            operands: Box::new(
+                ["weight", "scales", "biases"].map(|field| {
+                    Recipe::source(format!("{prefix}.{field}"), TensorSelection::Full)
+                }),
+            ),
+        });
+    }
+    None
+}
+
 pub(crate) fn split_rotary_pairs(
     input: oi_kit_inference_checkpoint::recipe::DerivedWeightRecipe,
     head_dim: usize,
@@ -85,8 +155,8 @@ pub(crate) fn image_recipes(
     source: &(impl ArtifactCatalog + ?Sized),
     physical: Option<fn(&str) -> Result<String, String>>,
     native: bool,
+    affine: Option<AffineQuantization>,
 ) -> Result<std::collections::BTreeMap<String, Recipe>, String> {
-    use oi_kit_inference_checkpoint::store::TensorSelection;
     use oi_kit_inference_nn::DeclareLogicalParameters;
     let mut recipes = std::collections::BTreeMap::new();
     let spec = super::vision::specs::VisionSpec::new(image).map_err(|e| e.to_string())?;
@@ -105,16 +175,25 @@ pub(crate) fn image_recipes(
                 name.to_owned(),
                 rotary_recipe(&image.vision, name, &key, source)?,
             );
-        } else if image.vision.tower.arithmetic.is_some()
+            continue;
+        }
+        let converted = affine.and_then(|format| mlx_image_recipe(name, &key, format, false));
+        let recipe = if image.vision.tower.arithmetic.is_some()
             || name == "model.vision_tower.patch_conv.weight"
         {
-            let recipe = Recipe::Cast {
-                input: Box::new(Recipe::source(key, TensorSelection::Full)),
+            Recipe::Cast {
+                input: Box::new(
+                    converted.unwrap_or_else(|| Recipe::source(key, TensorSelection::Full)),
+                ),
                 dtype: RecipeDtype::F32,
-            };
-            recipe.infer(source).map_err(|e| e.to_string())?;
-            recipes.insert(name.to_owned(), recipe);
-        }
+            }
+        } else if let Some(recipe) = converted {
+            recipe
+        } else {
+            continue;
+        };
+        recipe.infer(source).map_err(|e| e.to_string())?;
+        recipes.insert(name.to_owned(), recipe);
     }
     Ok(recipes)
 }

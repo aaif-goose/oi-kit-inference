@@ -30,6 +30,10 @@ pub(super) fn hf_name(key: &str) -> Result<String, String> {
         Ok(format!("language_model.{key}"))
     }
 }
+pub(super) fn mlx_name(key: &str) -> Result<String, String> {
+    Ok(hf_name(key)?.replacen("vision_tower.", "vision_tower.vision_model.", 1))
+}
+
 fn projection(tensors: &mut Vec<Constraint>, key: String, shape: Vec<usize>, static_fp8: bool) {
     let dtype = Dtype::OneOf(vec![StoredDtype::BF16, StoredDtype::F32, StoredDtype::F16]);
     if !static_fp8 {
@@ -77,7 +81,16 @@ pub(crate) fn plan(args: &MlaMoeArgs) -> Result<SafetensorsCheckpointPlan, Strin
             tensors.push(t)
         }
     }
-    if args.independent_experts {
+    if args.mlx_switch_mlp {
+        for group in base.layout_groups {
+            let mut variants = group.variants.into_iter();
+            let switch = variants
+                .next()
+                .filter(|v| v.id == "mlx switch" && variants.len() == 0)
+                .ok_or("missing MLX switch declarations")?;
+            tensors.extend(switch.tensors);
+        }
+    } else if args.independent_experts {
         for group in base.layout_groups {
             let split = group
                 .variants
@@ -118,12 +131,12 @@ pub(crate) fn plan(args: &MlaMoeArgs) -> Result<SafetensorsCheckpointPlan, Strin
     if let Some(image) = &args.image {
         let tower = VisionSpec::new(image).map_err(|e| e.to_string())?;
         for p in tower.logical_parameters().map_err(|e| e.to_string())? {
-            let tensor = Constraint::required(
-                p.parameter.id.to_string(),
+            tensors.extend(crate::pixtral::checkpoint::image_constraints(
+                p.parameter.id.as_str(),
                 p.shape,
-                Dtype::OneOf(vec![StoredDtype::BF16, StoredDtype::F32, StoredDtype::F16]),
-            );
-            tensors.push(tensor);
+                args.mlx_affine(),
+                false,
+            )?);
         }
     }
     for t in &mut tensors {

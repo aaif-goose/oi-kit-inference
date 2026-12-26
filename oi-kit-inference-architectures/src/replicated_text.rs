@@ -3186,6 +3186,7 @@ impl EligibleConfig<'_> {
                         source,
                         args.source_name,
                         args.independent_experts,
+                        args.mlx_affine(),
                     )?)?;
                 }
                 for ordinal in 0..(args.num_hidden_layers + args.num_nextn_predict_layers) as usize
