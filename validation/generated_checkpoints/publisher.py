@@ -1400,15 +1400,9 @@ def evaluate(source, destination):
 
 
 if __name__ == "__main__":
-    pins = dict(
-        requirement.split("==")
-        for requirement in Path(__file__).with_name("requirements.txt").read_text().splitlines()
-    )
-    if legacy:
-        pins.update({"transformers": "4.48.3", "tokenizers": "0.21.4", "huggingface-hub": "0.36.0"})
-    for package, pin in pins.items():
-        if version(package).split("+")[0] != pin:
-            raise RuntimeError(f"requires {package}=={pin}")
+    from pins import check_versions
+
+    check_versions(legacy=legacy)
     torch.set_num_threads(1)
     torch.set_default_dtype(torch.float32)
     torch.set_grad_enabled(False)

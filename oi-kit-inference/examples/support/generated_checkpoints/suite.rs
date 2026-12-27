@@ -1617,7 +1617,13 @@ fn affine_bits(width: &str) -> Result<i32> {
     Ok(width.parse()?)
 }
 
+#[path = "calibration.rs"]
+mod calibration;
+
 pub(super) fn run(args: &crate::Args) -> Result<()> {
+    if let Some(request) = &args.calibration {
+        return calibration::run(request);
+    }
     fixtures::select_distribution(args.stress);
     exercise(args)?;
     if args.stress {

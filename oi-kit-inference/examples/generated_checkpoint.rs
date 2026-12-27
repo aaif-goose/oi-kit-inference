@@ -114,8 +114,11 @@ impl Backend {
 #[cfg(any(feature = "candle", feature = "mlx", feature = "rocm"))]
 #[derive(Parser)]
 struct Args {
-    #[arg(required_unless_present_any = ["list_families", "check_device"])]
+    #[arg(required_unless_present_any = ["list_families", "check_device", "calibration"])]
     recipe: Option<String>,
+    /// Replay pinned causal controls against independent BF16 and FP32 rows.
+    #[arg(long, conflicts_with_all = ["recipe", "list_families", "check_device"])]
+    calibration: Option<std::path::PathBuf>,
     /// Generate fan-in scaled, heavy-tailed weights for numerical calibration.
     #[arg(long, requires = "recipe")]
     stress: bool,

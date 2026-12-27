@@ -1010,6 +1010,10 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/calibration.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/eager_backend.rs",
       "all": true
     },
