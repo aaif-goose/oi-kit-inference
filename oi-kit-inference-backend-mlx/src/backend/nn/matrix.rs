@@ -1366,7 +1366,6 @@ impl PreparedBf16BatchedProduct {
             || rhs.size() == 0
             || rhs.dtype() != safemlx::Dtype::Bfloat16
             || rhs.ndim() != 4
-            || (!values && rhs.dim(2) % 32 != 0 && reduction != BatchedDotReduction::Sequential)
             || stream.get_device()?.get_type()? != safemlx::DeviceType::Gpu
         {
             return Ok(None);
@@ -1377,7 +1376,11 @@ impl PreparedBf16BatchedProduct {
             } else {
                 rhs.clone()
             })
-        } else if query_rows > 1 && reduction == BatchedDotReduction::Row32 && rhs.dim(3) >= 64 {
+        } else if query_rows > 1
+            && reduction == BatchedDotReduction::Row32
+            && rhs.dim(2) % 32 == 0
+            && rhs.dim(3) >= 64
+        {
             Bf16BatchedLayout::TiledScores(
                 rhs.swap_axes(-1, -2, stream)?.contiguous(false, stream)?,
             )

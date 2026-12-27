@@ -795,6 +795,10 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/paged_bf16_scores.metal",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-backend-mlx/src/backend/nn/bf16_decode_values.metal",
       "all": true
     },

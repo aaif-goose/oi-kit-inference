@@ -56,7 +56,7 @@ impl OrderedBf16Attention {
         {
             use safemlx::fast::CustomKernelConfig;
             let sequential = reduction == super::matrix::BatchedDotReduction::Sequential;
-            if Self::supported(stream)? && (sequential || queries.dim(3) % 32 == 0) {
+            if Self::supported(stream)? {
                 let shape = [
                     queries.dim(0),
                     queries.dim(1),
@@ -67,6 +67,7 @@ impl OrderedBf16Attention {
                     .map_err(|_| unsupported())?;
                 let config = CustomKernelConfig::new()
                     .with_template_arg_int("SEQUENTIAL", i32::from(sequential))
+                    .with_template_arg_int("WIDTH", queries.dim(3))
                     .with_grid([32, shape[3], rows])
                     .with_thread_group([32, 1, 1])
                     .with_output_arg(shape, safemlx::Dtype::Bfloat16);
