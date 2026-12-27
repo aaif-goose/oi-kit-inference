@@ -1,0 +1,47 @@
+{%- macro call_id(id) -%}
+    {%- if not id or id|length != 9 -%}{{ raise_exception('Expected a nine-character tool call ID') }}{%- endif -%}
+    {{- id|tojson -}}
+{%- endmacro -%}
+{%- set state = namespace(last_user=-1, expect_user=true) -%}
+{%- for m in messages -%}
+    {%- if m.role == 'user' -%}{%- set state.last_user = loop.index0 -%}{%- endif -%}
+{%- endfor -%}
+{{- bos_token -}}
+{%- for m in messages -%}
+    {%- if m.role == 'system' and loop.first -%}
+        {%- set state.system = m.content -%}
+    {%- elif m.role == 'user' and state.expect_user -%}
+        {%- set state.expect_user = false -%}
+        {%- if tools and loop.index0 == state.last_user -%}
+            {{- '[AVAILABLE_TOOLS] [' -}}
+            {%- for t in tools -%}
+                {%- if not loop.first -%}{{ ', ' }}{%- endif -%}
+                {{- '{"type": "function", "function": {' -}}
+                {%- for key, value in t.function.items() if key != 'return' -%}
+                    {%- if not loop.first -%}{{ ', ' }}{%- endif -%}
+                    {{- key|tojson ~ ': ' ~ value|tojson -}}
+                {%- endfor -%}
+                {{- '}}' -}}
+            {%- endfor -%}
+            {{- '][/AVAILABLE_TOOLS]' -}}
+        {%- endif -%}
+        {{- '[INST] ' -}}
+        {%- if loop.last and state.system is defined -%}{{ state.system ~ '\n\n' }}{%- endif -%}
+        {{- m.content ~ '[/INST]' -}}
+    {%- elif m.role == 'assistant' and m.tool_calls -%}
+        {{- '[TOOL_CALLS] [' -}}
+        {%- for call in m.tool_calls -%}
+            {%- if not loop.first -%}{{ ', ' }}{%- endif -%}
+            {{- (call.function|tojson)[:-1] ~ ', "id": ' ~ call_id(call.id) ~ '}' -}}
+        {%- endfor -%}
+        {{- ']' ~ eos_token -}}
+    {%- elif m.role in ['tool', 'tool_results'] -%}
+        {{- '[TOOL_RESULTS] {"content": ' ~ (m.content.content|default(m.content)) -}}
+        {{- ', "call_id": ' ~ call_id(m.tool_call_id) ~ '}[/TOOL_RESULTS]' -}}
+    {%- elif m.role == 'assistant' and not state.expect_user -%}
+        {%- set state.expect_user = true -%}
+        {{- ' ' ~ m.content|trim ~ eos_token -}}
+    {%- else -%}
+        {{- raise_exception('Expected alternating user and assistant messages') -}}
+    {%- endif -%}
+{%- endfor -%}

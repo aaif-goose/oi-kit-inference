@@ -78,7 +78,7 @@ pub(crate) fn resolve(
         _ => None,
     };
     let checkpoint = prepared.as_ref().unwrap_or(checkpoint);
-    let (model, mut plan, validation, lfm2, lfm3, kimi, nemotron, dense, gpt_oss, qwen, k2) =
+    let (model, mut plan, validation, lfm2, lfm3, kimi, nemotron, dense, gpt_oss, gqa, k2) =
         resolve_family(architecture, checkpoint).map_err(ArtifactError::InvalidArtifact)?;
     if dense.is_some()
         || matches!(&model, GgufModelConfig::QwenHybrid(args) if !args.text.is_moe())
@@ -102,7 +102,7 @@ pub(crate) fn resolve(
             nemotron,
             dense,
             gpt_oss,
-            qwen,
+            gqa,
             k2,
         )
         .with_prepared_checkpoint(prepared),
@@ -277,9 +277,9 @@ fn canonical_tensor_mapping(
         GgufModelConfig::NemotronH(_) => {
             checkpoint.translated_outputs(crate::nemotron_h::translate_gguf_weight_name)
         }
-        GgufModelConfig::Qwen(args) => checkpoint.translated_outputs(|name| {
-            crate::qwen::translate_gguf_weight_name(name, args.is_moe())
-        }),
+        GgufModelConfig::Qwen(args) | GgufModelConfig::Mixtral(args) => {
+            checkpoint.translated_outputs(|name| crate::gqa::translated_parameter(name, args))
+        }
         GgufModelConfig::QwenHybrid(args) => {
             return crate::qwen::hybrid::gguf_tensor_mapping(checkpoint, plan, &args.text);
         }
@@ -347,10 +347,10 @@ fn direct_expert_formats(
 
 // Derived expert banks and embeddings need their exact physical format before
 // cold recipes and parameter topology are constructed, including composite roots.
-fn qwen_checkpoint_formats(
-    args: &crate::qwen::ModelArgs,
+fn gqa_checkpoint_formats(
+    args: &crate::gqa::ModelArgs,
     checkpoint: &Checkpoint,
-) -> Result<crate::qwen::ModelArgs, String> {
+) -> Result<crate::gqa::ModelArgs, String> {
     let mut formats = HashMap::new();
     for shard in checkpoint.shards() {
         for tensor in shard.tensors() {
@@ -360,21 +360,18 @@ fn qwen_checkpoint_formats(
             if let Some(format) = crate::linear_format::gguf_tensor_format(tensor, shard.endian())?
                 .weight_quantization()
             {
-                let name = crate::qwen::translate_gguf_weight_name(
-                    &tensor.descriptor().name,
-                    args.is_moe(),
-                );
+                let name = crate::gqa::translated_parameter(&tensor.descriptor().name, args);
                 let name = name.strip_prefix("model.").map_or_else(
                     || name.clone(),
                     |local| format!("{}.{local}", args.parameter_root),
                 );
                 if formats.insert(name.clone(), format).is_some() {
-                    return Err(format!("duplicate Qwen GGUF parameter format {name:?}"));
+                    return Err(format!("duplicate decoder GGUF parameter format {name:?}"));
                 }
             }
         }
     }
-    crate::qwen::with_checkpoint_formats(args, formats)
+    crate::gqa::with_checkpoint_formats(args, formats)
 }
 
 fn resolve_family(
@@ -391,7 +388,7 @@ fn resolve_family(
         Option<std::sync::Arc<crate::nemotron_h::Declaration>>,
         Option<std::sync::Arc<crate::decoder::DecoderDeclaration>>,
         Option<std::sync::Arc<crate::gpt_oss::Declaration>>,
-        Option<std::sync::Arc<crate::qwen::Declaration>>,
+        Option<std::sync::Arc<crate::gqa::Declaration>>,
         Option<std::sync::Arc<crate::k2_horizon::Declaration>>,
     ),
     String,
@@ -412,9 +409,41 @@ fn resolve_family(
     let mut nemotron = None;
     let mut dense = None;
     let mut gpt_oss = None;
-    let mut qwen = None;
+    let mut gqa = None;
     let mut k2 = None;
+    let mut grouped_query = || -> Result<_, String> {
+        use crate::gqa::TextConfigContext;
+        let context = match architecture {
+            GgufArchitecture::Qwen3Vl => TextConfigContext::Qwen3Vl,
+            GgufArchitecture::Qwen3VlMoe => TextConfigContext::Qwen3VlMoe,
+            _ => TextConfigContext::Standalone,
+        };
+        let args =
+            crate::gqa::model_args_from_gguf_catalog_with_context(checkpoint, &metadata, context)
+                .map_err(|error| error.to_string())?;
+        if context != TextConfigContext::Standalone
+            && args.is_moe() != (context == TextConfigContext::Qwen3VlMoe)
+        {
+            return Err("Qwen3-VL GGUF architecture and expert geometry disagree".into());
+        }
+        let args = gqa_checkpoint_formats(&args, checkpoint)?;
+        let declaration = std::sync::Arc::new(
+            crate::gqa::Declaration::new(args.clone())
+                .map_err(|e| e.to_string())?
+                .with_gguf_lookup(),
+        );
+        let plan = crate::gqa::gguf_plan(&declaration)?;
+        dense = (!args.is_moe()).then(|| declaration.common().clone());
+        gqa = Some(declaration);
+        let model = if args.is_mixtral() {
+            GgufModelConfig::Mixtral(args)
+        } else {
+            GgufModelConfig::Qwen(args)
+        };
+        Ok((model, plan, None))
+    };
     let result = match architecture {
+        GgufArchitecture::Llama if metadata.contains_key("llama.expert_count") => grouped_query(),
         GgufArchitecture::NemotronLabsDiffusion => {
             let admitted =
                 crate::nemotron_labs_diffusion::gguf::TextGgufPlan::from_checkpoint(checkpoint)
@@ -652,45 +681,11 @@ fn resolve_family(
             k2 = Some(declaration);
             Ok((GgufModelConfig::K2Horizon(args), plan, None))
         }
-        GgufArchitecture::Qwen2 | GgufArchitecture::Qwen3 | GgufArchitecture::Qwen3Moe => {
-            let args = crate::qwen::model_args_from_gguf_catalog(checkpoint, &metadata)
-                .map_err(|error| error.to_string())?;
-            let args = qwen_checkpoint_formats(&args, checkpoint)?;
-            let declaration = std::sync::Arc::new(
-                crate::qwen::Declaration::new(args.clone())
-                    .map_err(|e| e.to_string())?
-                    .with_gguf_lookup(),
-            );
-            let plan = crate::qwen::gguf_plan(&declaration)?;
-            dense = (!args.is_moe()).then(|| declaration.common().clone());
-            qwen = Some(declaration);
-            Ok((GgufModelConfig::Qwen(args), plan, None))
-        }
-        GgufArchitecture::Qwen3Vl | GgufArchitecture::Qwen3VlMoe => {
-            let is_moe = architecture == GgufArchitecture::Qwen3VlMoe;
-            let context = if is_moe {
-                crate::qwen::TextConfigContext::Qwen3VlMoe
-            } else {
-                crate::qwen::TextConfigContext::Qwen3Vl
-            };
-            let args = crate::qwen::model_args_from_gguf_catalog_with_context(
-                checkpoint, &metadata, context,
-            )
-            .map_err(|error| error.to_string())?;
-            if args.is_moe() != is_moe {
-                return Err("Qwen3-VL GGUF architecture and expert geometry disagree".into());
-            }
-            let args = qwen_checkpoint_formats(&args, checkpoint)?;
-            let declaration = std::sync::Arc::new(
-                crate::qwen::Declaration::new(args.clone())
-                    .map_err(|e| e.to_string())?
-                    .with_gguf_lookup(),
-            );
-            let plan = crate::qwen::gguf_plan(&declaration)?;
-            dense = (!args.is_moe()).then(|| declaration.common().clone());
-            qwen = Some(declaration);
-            Ok((GgufModelConfig::Qwen(args), plan, None))
-        }
+        GgufArchitecture::Qwen2
+        | GgufArchitecture::Qwen3
+        | GgufArchitecture::Qwen3Moe
+        | GgufArchitecture::Qwen3Vl
+        | GgufArchitecture::Qwen3VlMoe => grouped_query(),
         GgufArchitecture::Qwen35 | GgufArchitecture::Qwen35Moe | GgufArchitecture::Qwen3Next => {
             let (parsed, opaque_blocks) =
                 crate::qwen::hybrid::gguf_config_and_prediction_blocks(checkpoint, &metadata)
@@ -714,7 +709,7 @@ fn resolve_family(
     };
     result.map(|(model, plan, validation)| {
         (
-            model, plan, validation, lfm2, lfm3, kimi, nemotron, dense, gpt_oss, qwen, k2,
+            model, plan, validation, lfm2, lfm3, kimi, nemotron, dense, gpt_oss, gqa, k2,
         )
     })
 }

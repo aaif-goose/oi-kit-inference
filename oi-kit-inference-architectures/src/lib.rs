@@ -186,7 +186,9 @@ pub mod nemotron_h;
 /// Shared text and Pixtral geometry for Nemotron-Labs-Diffusion.
 pub mod nemotron_labs_diffusion;
 
-/// Qwen2, Qwen3, and Qwen3-MoE text decoder architecture.
+/// Grouped-query decoders with dense or top-k routed feed-forward layers.
+pub mod gqa;
+/// Qwen text, vision and hybrid architectures.
 pub mod qwen;
 
 /// Qwen4 experimental family equations and checkpoint contracts.

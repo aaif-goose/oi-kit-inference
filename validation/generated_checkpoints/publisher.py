@@ -262,6 +262,8 @@ def convert_weights(weights, config, quant, *, prediction=False):
             name = name.replace("backbone.", "model.")
         if config["model_type"] == "lfm3":
             name = name.replace(".self_attn.gate_proj.", ".self_attn.g_proj.")
+        if kind == "mixtral":
+            name = name.replace(".block_sparse_moe.", ".mlp.")
         if config["model_type"] == "kimi_linear":
             name = name.replace("_conv.conv.", "_conv1d.").replace(".kv_a_proj.", ".kv_a_proj_with_mqa.")
             name = name.replace(".kv_a_norm.", ".kv_a_layernorm.").replace(
@@ -269,10 +271,11 @@ def convert_weights(weights, config, quant, *, prediction=False):
             )
             if name.endswith(".A_log"):
                 value = value.reshape(1, 1, -1, 1)
-            for old, new in (("w1", "gate_proj"), ("w2", "down_proj"), ("w3", "up_proj")):
-                name = name.replace(f".{old}.", f".{new}.")
             for key in ("A_log", "dt_bias", "f_a_proj", "f_b_proj"):
                 name = name.replace("self_attn." + key, "self_attn.forget_gate." + key)
+        if kind in {"mixtral", "kimi_linear"}:
+            for old, new in (("w1", "gate_proj"), ("w2", "down_proj"), ("w3", "up_proj")):
+                name = name.replace(f".{old}.", f".{new}.")
         if config["model_type"] in ("lfm2", "lfm2_moe"):
             for proj, target in (("down", "w2"), ("gate", "w1"), ("up", "w3")):
                 name = name.replace(".feed_forward." + proj + "_proj.", ".feed_forward." + target + ".")
@@ -337,7 +340,7 @@ def convert_weights(weights, config, quant, *, prediction=False):
             def bank(projection, name=name, base=base):
                 if ".switch_mlp." in name:
                     return mapped.pop(f"{base}.switch_mlp.{projection}_proj.weight")
-                count = config.get("num_experts") or config["n_routed_experts"]
+                count = config.get("num_experts") or config.get("num_local_experts") or config["n_routed_experts"]
                 return torch.stack(
                     [mapped.pop(f"{base}.experts.{i}.{projection}_proj.weight") for i in range(count)]
                 )
@@ -349,7 +352,7 @@ def convert_weights(weights, config, quant, *, prediction=False):
 
 def load_mistral_mlx(model, weights, quant, *, stream):
     """Bind the MLX-VLM routed decoder and Pixtral companion to eager FP32."""
-    from mistral3_weights import ExpertBank, load_streamed
+    from streamed_experts import ExpertBank, load_streamed
 
     banks = {}
     for layer in range(model.config.text_config.num_hidden_layers):
@@ -972,6 +975,7 @@ def load_model(path, family):
     elif path.is_file() and family in {
         "deepseek_v4",
         "qwen3",
+        "mixtral",
         "llama",
         "muse_glimmer",
         "muse_spark",

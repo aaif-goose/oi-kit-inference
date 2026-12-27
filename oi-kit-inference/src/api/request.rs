@@ -2230,11 +2230,8 @@ pub(super) fn prepare_chat_from_parts_with_history(
     }
 
     let mut extra_template_kwargs = request.extra_template_kwargs;
-    let template_tools = if request.tool_choice == ToolChoice::None {
-        &[][..]
-    } else {
-        request.tools.as_slice()
-    };
+    let template_tools = (request.tool_choice != ToolChoice::None && !request.tools.is_empty())
+        .then_some(request.tools.as_slice());
     let add_generation_prompt = profile
         .generation_prompt_behavior
         .resolve(request.add_generation_prompt);
@@ -2266,7 +2263,7 @@ pub(super) fn prepare_chat_from_parts_with_history(
     let (without_generation_prompt, with_generation_prompt) = tokenizer.render_chat_prompt_pair(
         &selected_template,
         &request.messages,
-        Some(template_tools),
+        template_tools,
         model_id,
         Some(&extra_template_kwargs),
     )?;

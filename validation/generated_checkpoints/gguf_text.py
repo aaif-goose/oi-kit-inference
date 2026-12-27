@@ -64,7 +64,7 @@ def translate(reader, tensors, family):
         "ffn_gate_inp": "mlp.gate",
     }
     top = {"token_embd": "model.embed_tokens", "output": "lm_head", "output_norm": "model.norm"}
-    if family in {"qwen3", "llama"}:
+    if family in {"qwen3", "llama", "mixtral"}:
         head_dim = meta.get("attention.key_length", width // heads)
         rope = {
             "rope_type": meta.get("rope.scaling.type", "default"),
@@ -76,7 +76,9 @@ def translate(reader, tensors, family):
                 original_max_position_embeddings=meta["rope.scaling.original_context_length"],
             )
         config.update(head_dim=head_dim, rope_parameters=rope)
-        if experts:
+        if family == "mixtral":
+            config.update(num_local_experts=experts, num_experts_per_tok=meta["expert_used_count"], sliding_window=None)
+        elif experts:
             config.update(
                 model_type="qwen3_moe",
                 num_experts=experts,
@@ -84,7 +86,7 @@ def translate(reader, tensors, family):
                 num_experts_per_tok=meta["expert_used_count"],
                 moe_intermediate_size=meta["expert_feed_forward_length"],
             )
-        if family == "llama":
+        if family in {"llama", "mixtral"}:
             # The Llama converter interleaves adjacent real/imaginary rotary pairs.
             for layer in range(layers):
                 for axis, count in (("q", heads), ("k", kv)):
@@ -547,6 +549,11 @@ def translate(reader, tensors, family):
             k = tensors.pop(src + "attn_k_b.weight").transpose(1, 2)
             v = tensors.pop(src + "attn_v_b.weight")
             weights[dst + "self_attn.kv_b_proj.weight"] = torch.cat((k, v), 1).flatten(0, 1)
+        if family == "mixtral" and src + "ffn_gate.0.weight" in tensors:
+            for field in ("gate", "up", "down"):
+                tensors[src + f"ffn_{field}_exps.weight"] = torch.stack(
+                    [tensors.pop(src + f"ffn_{field}.{i}.weight") for i in range(experts)]
+                )
         if src + "ffn_down_exps.weight" in tensors:
             base = dst + {"gemma4": "", "lfm2": "feed_forward."}.get(family, "mlp.") + "experts."
             for suffix in ["weight", "bias"] if family == "gpt_oss" else ["weight"]:

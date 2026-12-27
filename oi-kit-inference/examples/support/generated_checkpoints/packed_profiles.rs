@@ -4,7 +4,7 @@ use super::{
 };
 use anyhow::{ensure, Context, Result};
 use half::bf16;
-use oi_kit_inference_architectures::configuration::resolve_model_config;
+use oi_kit_inference_architectures::configuration::{resolve_model_config, ModelKind};
 use oi_kit_inference_checkpoint::StoredDtype;
 use oi_kit_inference_core::ArtifactFormat;
 use oi_kit_inference_gguf::{GgmlType, MetadataArray, MetadataValue as V};
@@ -924,46 +924,55 @@ fn nemotron_published_gguf(root: &Path, recipe: &str) -> Result<Fixture> {
     })
 }
 
-pub(super) fn qwen3_moe_gguf(root: &Path, encoding: Encoding) -> Result<Fixture> {
-    use oi_kit_inference_architectures::qwen;
+pub(super) fn routed_gqa_gguf(root: &Path, family: ModelKind, encoding: Encoding) -> Result<Fixture> {
+    use oi_kit_inference_architectures::gqa;
+    let (arch, stem, width_field, experts) = match family {
+        ModelKind::Mixtral => ("llama", "mixtral", "feed_forward_length", 8),
+        ModelKind::Qwen3 => ("qwen3moe", "qwen3-moe", "expert_feed_forward_length", 4),
+        _ => anyhow::bail!("unexpected routed decoder"),
+    };
 
     const WIDTH: usize = 256;
     let (file_type, matrix) = match encoding {
         Encoding::GgufF16 => (1, GgmlType::F16),
         Encoding::Q8 => (7, GgmlType::Q8_0),
-        Encoding::Qwen3MoeQ4 => (15, GgmlType::Q4K),
-        _ => anyhow::bail!("unsupported Qwen3 MoE fixture encoding"),
+        Encoding::Q2K | Encoding::IndependentQ2 => (10, GgmlType::Q2K),
+        Encoding::RoutedQ4 => (15, GgmlType::Q4K),
+        _ => anyhow::bail!("unsupported routed decoder fixture encoding"),
     };
-    let mut metadata = text_gguf_metadata("qwen3moe", file_type, "qwen2");
+    let mut metadata = text_gguf_metadata(arch, file_type, "qwen2");
     for (field, value) in [
         ("embedding_length", WIDTH as u32),
-        ("expert_feed_forward_length", WIDTH as u32),
+        (width_field, WIDTH as u32),
         ("block_count", 2),
         ("attention.head_count", 4),
         ("attention.head_count_kv", 2),
         ("context_length", 128),
         ("vocab_size", 64),
-        ("expert_count", 4),
+        ("expert_count", experts),
         ("expert_used_count", 2),
     ] {
-        metadata.insert(format!("qwen3moe.{field}"), V::Uint32(value));
+        metadata.insert(format!("{arch}.{field}"), V::Uint32(value));
     }
     metadata.insert(
-        "qwen3moe.attention.layer_norm_rms_epsilon".into(),
+        format!("{arch}.attention.layer_norm_rms_epsilon"),
         V::Float32(1e-5),
     );
-    let outputs = std::collections::BTreeSet::from(["output.weight".into()]);
+    let mut outputs = std::collections::BTreeSet::from(["output.weight".into()]);
+    if matches!(encoding, Encoding::IndependentQ2) {
+        outputs.insert("blk.0.ffn_gate.0.weight".into());
+    }
     let args =
-        qwen::model_args_from_gguf_catalog(&outputs, &metadata.clone().into_iter().collect())?;
-    let declaration = qwen::Declaration::new(args)?;
-    let plan = qwen::gguf_plan(&declaration).map_err(anyhow::Error::msg)?;
-    let (checkpoint, second) = if matrix == GgmlType::F16 {
+        gqa::model_args_from_gguf_catalog(&outputs, &metadata.clone().into_iter().collect())?;
+    let declaration = gqa::Declaration::new(args)?;
+    let plan = gqa::gguf_plan(&declaration).map_err(anyhow::Error::msg)?;
+    let (checkpoint, second) = if matches!(encoding, Encoding::GgufF16 | Encoding::Q2K) {
         (
-            root.join("qwen3-moe-00001-of-00002.gguf"),
-            Some(root.join("qwen3-moe-00002-of-00002.gguf")),
+            root.join(format!("{stem}-00001-of-00002.gguf")),
+            Some(root.join(format!("{stem}-00002-of-00002.gguf"))),
         )
     } else {
-        (root.join("qwen3-moe.gguf"), None)
+        (root.join(format!("{stem}.gguf")), None)
     };
     super::fixtures::write_schema_gguf_shards(
         &checkpoint,
@@ -972,7 +981,13 @@ pub(super) fn qwen3_moe_gguf(root: &Path, encoding: Encoding) -> Result<Fixture>
         &plan,
         |tensor| {
             let key = tensor.key.as_str();
-            if tensor.shape.len() == 1 || key.ends_with("ffn_gate_inp.weight") {
+            if matrix == GgmlType::Q2K && key.ends_with("ffn_gate_inp.weight") {
+                GgmlType::F16
+            } else if matrix == GgmlType::Q2K && key.ends_with("ffn_down_exps.weight") {
+                GgmlType::Q3K
+            } else if matrix == GgmlType::Q2K && key.ends_with("attn_v.weight") {
+                GgmlType::Q8_0
+            } else if tensor.shape.len() == 1 || key.ends_with("ffn_gate_inp.weight") {
                 GgmlType::F32
             } else if matrix == GgmlType::Q4K
                 && matches!(
@@ -991,7 +1006,7 @@ pub(super) fn qwen3_moe_gguf(root: &Path, encoding: Encoding) -> Result<Fixture>
         checkpoint,
         format: ArtifactFormat::Gguf,
         encoding,
-        family: "qwen3",
+        family: family.canonical_name(),
         vocabulary: 64,
         shards: if second.is_some() { 2 } else { 1 },
     })

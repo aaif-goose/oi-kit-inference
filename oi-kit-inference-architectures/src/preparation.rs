@@ -415,7 +415,7 @@ pub fn prepared_safetensors_floating_state_dtype_source(
         SafetensorsModelConfig::Inkling(_) => "model.llm.embed.weight".into(),
         SafetensorsModelConfig::Inkling2Loop(args) => args.text().safetensors_embed_norm().into(),
         SafetensorsModelConfig::NemotronH(_) => "backbone.embeddings.weight".into(),
-        SafetensorsModelConfig::Qwen(args) => {
+        SafetensorsModelConfig::Qwen(args) | SafetensorsModelConfig::Mixtral(args) => {
             format!("{}.embed_tokens.weight", args.parameter_root)
         }
         SafetensorsModelConfig::QwenVl(args) => {
@@ -467,7 +467,7 @@ pub fn prepared_safetensors_floating_state_dtype_source(
         .map(|d| d.static_construction())
         .or_else(|| {
             architecture
-                .qwen
+                .gqa
                 .as_ref()
                 .map(|q| q.common().static_construction())
         })
@@ -535,6 +535,7 @@ pub fn prepared_gguf_floating_state_dtype_source(
         | GgufModelConfig::Muse(_)
         | GgufModelConfig::NemotronH(_)
         | GgufModelConfig::Qwen(_)
+        | GgufModelConfig::Mixtral(_)
         | GgufModelConfig::QwenHybrid(_)
         | GgufModelConfig::Qwen4Exp(_) => "token_embd.weight",
         GgufModelConfig::Inkling2Loop(_) => "token_embd_norm.weight",
@@ -552,6 +553,7 @@ pub fn prepared_gguf_floating_state_dtype_source(
         | GgufModelConfig::Lfm3(_)
         | GgufModelConfig::Muse(_)
         | GgufModelConfig::Qwen(_)
+        | GgufModelConfig::Mixtral(_)
         | GgufModelConfig::QwenHybrid(_) => TensorDtype::F32,
         GgufModelConfig::Qwen4Exp(plan) => plan
             .text_plan()
@@ -723,7 +725,9 @@ pub fn prepared_safetensors_capabilities(
                 capabilities
             }
             SafetensorsModelConfig::K2Horizon(args) => routed_text(args.is_moe()),
-            SafetensorsModelConfig::Qwen(args) => routed_text(args.is_moe()),
+            SafetensorsModelConfig::Qwen(args) | SafetensorsModelConfig::Mixtral(args) => {
+                routed_text(args.is_moe())
+            }
             SafetensorsModelConfig::Qwen4Exp(config, _) => (
                 routed_parallel(true),
                 true,
@@ -848,7 +852,7 @@ pub fn prepared_gguf_capabilities(
         GgufModelConfig::Lfm3(_) => false,
         GgufModelConfig::NemotronH(args) => args.has_sparse_moe_layers(),
         GgufModelConfig::K2Horizon(args) => args.is_moe(),
-        GgufModelConfig::Qwen(args) => args.is_moe(),
+        GgufModelConfig::Qwen(args) | GgufModelConfig::Mixtral(args) => args.is_moe(),
         GgufModelConfig::QwenHybrid(args) => args.text.is_moe(),
         GgufModelConfig::Qwen4Exp(_) => true,
         GgufModelConfig::VoiceChat(_) => false,

@@ -15,33 +15,47 @@ use crate::{
     GgufArchitecture, GgufTensorCatalog,
 };
 
-/// Invalid or unsupported Qwen text configuration.
+/// Invalid or unsupported text configuration.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     /// Configuration JSON could not be decoded.
-    #[error("invalid Qwen configuration: {0}")]
+    #[error("invalid configuration: {0}")]
     Json(#[from] serde_json::Error),
     /// Configuration changes unsupported execution semantics or has invalid geometry.
     #[error("{0}")]
     Invalid(String),
 }
 
-/// Exact supported Qwen text architecture generation.
+/// Exact supported text architecture generation.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub enum QwenVariant {
+pub enum Variant {
     /// Qwen2 and Qwen2.5 with biased Q/K/V projections.
     Qwen2,
     /// Dense Qwen3 with per-head Q/K RMS normalization.
     Qwen3,
     /// Qwen3 with top-k routed gated-product experts.
     Qwen3Moe,
+    /// Mixtral with the checkpoint's Q/K row order and expert grouping.
+    Mixtral(MixtralLayout),
 }
 
-impl QwenVariant {
+/// Physical conventions for Mixtral checkpoints.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum MixtralLayout {
+    /// Split-half Q/K with one gate, up and down tensor per expert.
+    Safetensors,
+    /// Interleaved Q/K with one bank per projection.
+    GgufBanks,
+    /// Interleaved Q/K with one tensor per expert and projection.
+    GgufExperts,
+}
+
+impl Variant {
     /// Canonical architecture family published by the model registry.
     pub const fn model_kind(self) -> crate::ModelKind {
         match self {
             Self::Qwen2 => crate::ModelKind::Qwen2,
+            Self::Mixtral(_) => crate::ModelKind::Mixtral,
             Self::Qwen3 | Self::Qwen3Moe => crate::ModelKind::Qwen3,
         }
     }
@@ -59,7 +73,7 @@ pub enum TextConfigContext {
 }
 
 impl TextConfigContext {
-    /// Selects the embedded Qwen text policy for a registry-resolved Qwen3-VL GGUF.
+    /// Selects the embedded text policy for a registry-resolved Qwen3-VL GGUF.
     pub fn from_qwen3_vl_gguf_architecture(
         architecture: GgufArchitecture,
     ) -> Result<Self, ConfigError> {
@@ -73,13 +87,13 @@ impl TextConfigContext {
     }
 }
 
-/// Normalized Qwen arguments shared by inspection, checkpoint planning, and execution.
+/// Normalized decoder arguments shared by inspection, checkpoint planning, and execution.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelArgs {
     /// Execute dense BF16 parameters with eager BF16 activation rounding.
     pub eager_bf16: bool,
     /// Exact supported architecture variant.
-    pub variant: QwenVariant,
+    pub variant: Variant,
     /// Canonical standalone text model type.
     pub model_type: String,
     /// Canonical parameter namespace of the text decoder in its enclosing artifact.
@@ -170,6 +184,30 @@ struct ModelArgsSource {
 }
 
 impl ModelArgs {
+    pub(crate) fn is_mixtral(&self) -> bool {
+        matches!(self.variant, Variant::Mixtral(_))
+    }
+
+    pub(super) fn has_individual_gguf_experts(&self) -> bool {
+        matches!(self.variant, Variant::Mixtral(MixtralLayout::GgufExperts))
+    }
+
+    fn feed_forward_field(&self) -> &'static str {
+        if self.is_mixtral() {
+            "block_sparse_moe"
+        } else {
+            "mlp"
+        }
+    }
+
+    pub(super) fn feed_forward_root(&self, layer: usize) -> String {
+        format!(
+            "{}.layers.{layer}.{}",
+            self.parameter_root,
+            self.feed_forward_field()
+        )
+    }
+
     /// Validates all derived geometry and supported execution policy.
     pub fn validate(&self) -> Result<(), ConfigError> {
         validate_model_args(self)
@@ -194,7 +232,7 @@ impl ModelArgs {
         self.is_routed_layer(layer).then(|| {
             oi_kit_inference_runtime::RoutedObservationPoints::new(
                 oi_kit_inference_runtime::RoutedBankId::new(0),
-                format!("{unit_path}.mlp"),
+                format!("{unit_path}.{}", self.feed_forward_field()),
                 self.num_experts,
             )
         })
@@ -274,10 +312,10 @@ impl Config for ModelArgs {
         self.vocab_size
     }
     fn attention_bias(&self, projection: AttentionProjection) -> bool {
-        self.variant == QwenVariant::Qwen2 && !matches!(projection, AttentionProjection::Output)
+        self.variant == Variant::Qwen2 && !matches!(projection, AttentionProjection::Output)
     }
     fn query_key_norm_epsilon(&self) -> Option<f32> {
-        (self.variant != QwenVariant::Qwen2).then_some(self.rms_norm_eps)
+        matches!(self.variant, Variant::Qwen3 | Variant::Qwen3Moe).then_some(self.rms_norm_eps)
     }
     fn mlp_bias(&self) -> bool {
         false
@@ -327,25 +365,28 @@ impl Config for ModelArgs {
             },
             dimensions,
             base: self.rope_theta,
-            traditional: false,
+            traditional: matches!(
+                self.variant,
+                Variant::Mixtral(MixtralLayout::GgufBanks | MixtralLayout::GgufExperts)
+            ),
             algorithm: crate::rotary::normalize_algorithm(self.rope_scaling.as_ref())
-                .expect("validated Qwen RoPE algorithm"),
+                .expect("validated RoPE algorithm"),
         }
     }
 }
 
-/// Reads and validates a standalone Hugging Face Qwen configuration.
+/// Reads and validates a standalone Hugging Face configuration.
 pub fn model_args_from_config_reader(reader: impl Read) -> Result<ModelArgs, ConfigError> {
     let value = serde_json::from_reader(reader)?;
     model_args_from_config_value(&value)
 }
 
-/// Parses a standalone Hugging Face Qwen configuration.
+/// Parses a standalone Hugging Face configuration.
 pub fn model_args_from_config_value(value: &Value) -> Result<ModelArgs, ConfigError> {
     model_args_from_text_config_value(value, TextConfigContext::Standalone)
 }
 
-/// Parses Qwen text policy in an explicit standalone or multimodal embedding context.
+/// Parses text policy in an explicit standalone or multimodal embedding context.
 pub fn model_args_from_text_config_value(
     value: &Value,
     context: TextConfigContext,
@@ -355,19 +396,45 @@ pub fn model_args_from_text_config_value(
     normalize_hf_rope(value, &mut source)?;
     let variant = match context {
         TextConfigContext::Standalone => match source.model_type.as_deref() {
-            Some("qwen2") => QwenVariant::Qwen2,
-            Some("qwen3") => QwenVariant::Qwen3,
-            Some("qwen3_moe") => QwenVariant::Qwen3Moe,
-            Some(other) => return Err(invalid(format!("unsupported Qwen model type {other:?}"))),
-            None => return Err(invalid("standalone Qwen config is missing model_type")),
+            Some("qwen2") => Variant::Qwen2,
+            Some("qwen3") => Variant::Qwen3,
+            Some("qwen3_moe") => Variant::Qwen3Moe,
+            Some("mixtral") => {
+                if !value["sliding_window"].is_null()
+                    || value.get("norm_topk_prob").is_some_and(|v| v != true)
+                    || value
+                        .get("num_experts")
+                        .is_some_and(|v| v != &value["num_local_experts"])
+                    || value
+                        .get("moe_intermediate_size")
+                        .is_some_and(|v| v != source.intermediate_size)
+                    || value
+                        .get("mlp_only_layers")
+                        .is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty()))
+                    || value.get("decoder_sparse_step").is_some_and(|v| v != 1)
+                {
+                    return Err(invalid(
+                        "Mixtral requires full attention and normalized routing at every layer",
+                    ));
+                }
+                source.num_experts = serde_json::from_value(value["num_local_experts"].clone())?;
+                source.moe_intermediate_size = source.intermediate_size;
+                source.norm_topk_prob = true;
+                Variant::Mixtral(MixtralLayout::Safetensors)
+            }
+            Some(other) => {
+                return Err(invalid(format!("unsupported decoder model type {other:?}")))
+            }
+            None => return Err(invalid("standalone config is missing model_type")),
         },
-        TextConfigContext::Qwen3Vl => QwenVariant::Qwen3,
-        TextConfigContext::Qwen3VlMoe => QwenVariant::Qwen3Moe,
+        TextConfigContext::Qwen3Vl => Variant::Qwen3,
+        TextConfigContext::Qwen3VlMoe => Variant::Qwen3Moe,
     };
     let canonical_model_type = match variant {
-        QwenVariant::Qwen2 => "qwen2",
-        QwenVariant::Qwen3 => "qwen3",
-        QwenVariant::Qwen3Moe => "qwen3_moe",
+        Variant::Qwen2 => "qwen2",
+        Variant::Qwen3 => "qwen3",
+        Variant::Qwen3Moe => "qwen3_moe",
+        Variant::Mixtral(_) => "mixtral",
     };
     if context == TextConfigContext::Standalone {
         validate_declared_architectures(value, canonical_model_type)?;
@@ -393,7 +460,7 @@ pub fn model_args_from_text_config_value(
     let quantization = match (source.quantization, source.quantization_config) {
         (Some(first), Some(second)) if first != second => {
             return Err(invalid(
-                "Qwen quantization and quantization_config disagree",
+                "decoder quantization and quantization_config disagree",
             ));
         }
         (Some(value), _) | (_, Some(value)) => Some(value),
@@ -401,7 +468,7 @@ pub fn model_args_from_text_config_value(
     };
     let layers = attention_schedule.len();
     let routed_layers = match (variant, context) {
-        (QwenVariant::Qwen3Moe, TextConfigContext::Standalone) => {
+        (Variant::Qwen3Moe, TextConfigContext::Standalone) => {
             #[derive(Deserialize)]
             struct MoeSchedule {
                 decoder_sparse_step: Option<std::num::NonZeroUsize>,
@@ -427,7 +494,7 @@ pub fn model_args_from_text_config_value(
                 })
                 .collect()
         }
-        (QwenVariant::Qwen3Moe, _) => (0..layers).collect(),
+        (Variant::Qwen3Moe | Variant::Mixtral(_), _) => (0..layers).collect(),
         _ => BTreeSet::new(),
     };
     let args = ModelArgs {
@@ -467,7 +534,7 @@ pub fn model_args_from_text_config_value(
 
 fn hf_attention_schedule(
     value: &Value,
-    variant: QwenVariant,
+    variant: Variant,
     layers: usize,
 ) -> Result<LayerSchedule<AttentionPolicy>, ConfigError> {
     if layers == 0 {
@@ -479,7 +546,7 @@ fn hf_attention_schedule(
             .as_bool()
             .ok_or_else(|| invalid("use_sliding_window must be boolean"))?,
     };
-    if variant != QwenVariant::Qwen2 && enabled {
+    if variant != Variant::Qwen2 && enabled {
         return Err(invalid(
             "Qwen3 does not use Qwen2 sliding-window configuration",
         ));
@@ -501,8 +568,8 @@ fn hf_attention_schedule(
             .enumerate()
             .map(|(layer, kind)| match kind.as_str() {
                 Some("full_attention") => Ok(AttentionPolicy::Full),
-                Some("sliding_attention") if variant != QwenVariant::Qwen2 => {
-                    Err(invalid("Qwen3 requires full attention in every layer"))
+                Some("sliding_attention") if variant != Variant::Qwen2 => {
+                    Err(invalid("decoder requires full attention in every layer"))
                 }
                 Some("sliding_attention") if !enabled => Err(invalid(
                     "sliding_attention requires use_sliding_window=true",
@@ -593,7 +660,7 @@ fn normalize_hf_rope(value: &Value, source: &mut ModelArgsSource) -> Result<(), 
     Ok(())
 }
 
-/// Parses normalized Qwen arguments from pure GGUF catalog metadata.
+/// Parses normalized decoder arguments from pure GGUF catalog metadata.
 pub fn model_args_from_gguf_catalog(
     arrays: &impl GgufTensorCatalog,
     metadata: &HashMap<String, MetadataValue>,
@@ -601,7 +668,7 @@ pub fn model_args_from_gguf_catalog(
     model_args_from_gguf_catalog_with_context(arrays, metadata, TextConfigContext::Standalone)
 }
 
-/// Parses normalized Qwen arguments from GGUF in an explicit embedding context.
+/// Parses normalized decoder arguments from GGUF in an explicit embedding context.
 pub fn model_args_from_gguf_catalog_with_context(
     arrays: &impl GgufTensorCatalog,
     metadata: &HashMap<String, MetadataValue>,
@@ -611,14 +678,33 @@ pub fn model_args_from_gguf_catalog_with_context(
     let architecture = GgufArchitecture::resolve(&declared_architecture)
         .map_err(|error| invalid(error.to_string()))?;
     let variant = match (context, architecture) {
-        (TextConfigContext::Standalone, GgufArchitecture::Qwen2) => QwenVariant::Qwen2,
-        (TextConfigContext::Standalone, GgufArchitecture::Qwen3) => QwenVariant::Qwen3,
-        (TextConfigContext::Standalone, GgufArchitecture::Qwen3Moe) => QwenVariant::Qwen3Moe,
-        (TextConfigContext::Qwen3Vl, GgufArchitecture::Qwen3Vl) => QwenVariant::Qwen3,
-        (TextConfigContext::Qwen3VlMoe, GgufArchitecture::Qwen3VlMoe) => QwenVariant::Qwen3Moe,
+        (TextConfigContext::Standalone, GgufArchitecture::Llama)
+            if metadata.contains_key("llama.expert_count") =>
+        {
+            if metadata.contains_key("llama.attention.sliding_window")
+                || metadata.contains_key("llama.expert_shared_count")
+                || (arrays.contains("blk.0.ffn_gate.0.weight")
+                    && arrays.contains("blk.0.ffn_gate_exps.weight"))
+                || !arrays.contains("output.weight")
+            {
+                return Err(invalid(
+                    "invalid Mixtral attention, expert layout or output policy",
+                ));
+            }
+            Variant::Mixtral(if arrays.contains("blk.0.ffn_gate.0.weight") {
+                MixtralLayout::GgufExperts
+            } else {
+                MixtralLayout::GgufBanks
+            })
+        }
+        (TextConfigContext::Standalone, GgufArchitecture::Qwen2) => Variant::Qwen2,
+        (TextConfigContext::Standalone, GgufArchitecture::Qwen3) => Variant::Qwen3,
+        (TextConfigContext::Standalone, GgufArchitecture::Qwen3Moe) => Variant::Qwen3Moe,
+        (TextConfigContext::Qwen3Vl, GgufArchitecture::Qwen3Vl) => Variant::Qwen3,
+        (TextConfigContext::Qwen3VlMoe, GgufArchitecture::Qwen3VlMoe) => Variant::Qwen3Moe,
         (_, other) => {
             return Err(invalid(format!(
-                "unsupported Qwen GGUF architecture {other:?} for {context:?}"
+                "unsupported GGUF architecture {other:?} for {context:?}"
             )))
         }
     };
@@ -658,20 +744,21 @@ pub fn model_args_from_gguf_catalog_with_context(
     }
     let layers = usize::try_from(num_hidden_layers)
         .map_err(|_| invalid(format!("invalid GGUF block count {num_hidden_layers}")))?;
-    let attention_schedule = if variant == QwenVariant::Qwen2 {
+    let attention_schedule = if variant == Variant::Qwen2 {
         gguf_qwen2_schedule(metadata, architecture, layers)?
     } else {
         LayerSchedule::all_full(layers).map_err(|error| invalid(error.to_string()))?
     };
     let vocab_size = gguf_i32(metadata, &key("vocab_size"))?;
-    let is_moe = variant == QwenVariant::Qwen3Moe;
+    let is_moe = matches!(variant, Variant::Qwen3Moe | Variant::Mixtral(_));
     let args = ModelArgs {
         eager_bf16: false,
         variant,
         model_type: match variant {
-            QwenVariant::Qwen2 => "qwen2",
-            QwenVariant::Qwen3 => "qwen3",
-            QwenVariant::Qwen3Moe => "qwen3_moe",
+            Variant::Qwen2 => "qwen2",
+            Variant::Qwen3 => "qwen3",
+            Variant::Qwen3Moe => "qwen3_moe",
+            Variant::Mixtral(_) => "mixtral",
         }
         .into(),
         parameter_root: match context {
@@ -700,7 +787,9 @@ pub fn model_args_from_gguf_catalog_with_context(
         tie_word_embeddings: !arrays.contains("output.weight"),
         rope_scaling: gguf_rope_scaling(metadata, architecture)?,
         attention_schedule,
-        moe_intermediate_size: if is_moe {
+        moe_intermediate_size: if matches!(variant, Variant::Mixtral(_)) {
+            gguf_i32(metadata, &key("feed_forward_length"))?
+        } else if is_moe {
             gguf_i32(metadata, &key("expert_feed_forward_length"))?
         } else {
             0
@@ -729,7 +818,7 @@ pub fn model_args_from_gguf_catalog_with_context(
     Ok(args)
 }
 
-/// Returns the stable cache-compatibility fingerprint for normalized Qwen policy.
+/// Returns the stable cache-compatibility fingerprint for normalized decoder policy.
 pub fn prompt_cache_architecture_fingerprint(args: &ModelArgs) -> String {
     let rope_scaling = args.rope_scaling.as_ref().map_or_else(
         || "none".to_string(),
@@ -805,40 +894,39 @@ pub fn prompt_cache_architecture_fingerprint(args: &ModelArgs) -> String {
         ]
         .into_iter()
         .chain(
-            (args.variant == QwenVariant::Qwen3Moe
+            (args.variant == Variant::Qwen3Moe
                 && args.routed_layers.len() != args.num_hidden_layers as usize)
                 .then(|| ("routed_layers", format!("{:?}", args.routed_layers))),
         ),
     )
 }
 
-fn validate_source_policy(
-    variant: QwenVariant,
-    source: &ModelArgsSource,
-) -> Result<(), ConfigError> {
+fn validate_source_policy(variant: Variant, source: &ModelArgsSource) -> Result<(), ConfigError> {
     if source.hidden_act != "silu" {
         return Err(invalid(format!(
-            "Qwen requires hidden_act=\"silu\", got {:?}",
+            "requires hidden_act=\"silu\", got {:?}",
             source.hidden_act
         )));
     }
     if source.attention_dropout != 0.0 {
         return Err(invalid(format!(
-            "Qwen inference requires attention_dropout=0, got {}",
+            "inference requires attention_dropout=0, got {}",
             source.attention_dropout
         )));
     }
     match (variant, source.attention_bias) {
-        (QwenVariant::Qwen2, Some(false)) => {
+        (Variant::Qwen2, Some(false)) => {
             return Err(invalid("Qwen2 requires learned Q/K/V projection biases"));
         }
-        (QwenVariant::Qwen3 | QwenVariant::Qwen3Moe, Some(true)) => {
-            return Err(invalid("Qwen3 does not support biased Q/K/V projections"));
+        (Variant::Qwen3 | Variant::Qwen3Moe | Variant::Mixtral(_), Some(true)) => {
+            return Err(invalid("unexpected biased Q/K/V projections"));
         }
         _ => {}
     }
     if source.mlp_bias == Some(true) {
-        return Err(invalid("Qwen does not support biased SwiGLU projections"));
+        return Err(invalid(
+            "decoder does not support biased SwiGLU projections",
+        ));
     }
     Ok(())
 }
@@ -850,7 +938,7 @@ fn validate_model_args(args: &ModelArgs) -> Result<(), ConfigError> {
         || args.parameter_root.split('.').any(str::is_empty)
     {
         return Err(invalid(format!(
-            "invalid Qwen parameter root {:?}",
+            "invalid parameter root {:?}",
             args.parameter_root
         )));
     }
@@ -880,7 +968,7 @@ fn validate_model_args(args: &ModelArgs) -> Result<(), ConfigError> {
     args.num_key_value_heads
         .checked_mul(args.head_dim)
         .ok_or_else(|| invalid("key/value projection width overflows i32"))?;
-    if args.variant == QwenVariant::Qwen2 && query_width != args.hidden_size {
+    if args.variant == Variant::Qwen2 && query_width != args.hidden_size {
         return Err(invalid(format!(
             "Qwen2 hidden_size {} does not equal query width {query_width}",
             args.hidden_size
@@ -903,25 +991,33 @@ fn validate_model_args(args: &ModelArgs) -> Result<(), ConfigError> {
             "attention schedule length does not match decoder layers",
         ));
     }
-    if args.variant != QwenVariant::Qwen2
+    if args.variant != Variant::Qwen2
         && args
             .attention_schedule
             .iter()
             .any(|policy| *policy != AttentionPolicy::Full)
     {
-        return Err(invalid("Qwen3 requires full attention in every layer"));
+        return Err(invalid("decoder requires full attention in every layer"));
     }
     validate_rope_scaling(args.rope_scaling.as_ref())?;
+    if args.is_mixtral()
+        && (!args.norm_topk_prob
+            || args.routed_layers.len() != args.num_hidden_layers as usize
+            || args.moe_intermediate_size != args.intermediate_size
+            || args.tie_word_embeddings)
+    {
+        return Err(invalid(
+            "Mixtral requires independent output weights and normalized routing at every layer",
+        ));
+    }
     if args.num_experts < 0
-        || (args.variant != QwenVariant::Qwen3Moe && args.is_moe())
+        || (!matches!(args.variant, Variant::Qwen3Moe | Variant::Mixtral(_)) && args.is_moe())
         || args
             .routed_layers
             .last()
             .is_some_and(|&i| i >= args.num_hidden_layers as usize)
     {
-        return Err(invalid(
-            "invalid Qwen routed layer schedule or expert count",
-        ));
+        return Err(invalid("invalid routed layer schedule or expert count"));
     }
     if args.is_moe() {
         for (name, value) in [
@@ -958,18 +1054,18 @@ fn validate_execution_fields(value: &Value) -> Result<(), ConfigError> {
     ] {
         if value.get(field).is_some() {
             return Err(invalid(format!(
-                "Qwen config field {field:?} changes decoder execution and is unsupported"
+                "config field {field:?} changes decoder execution and is unsupported"
             )));
         }
     }
     if let Some(factor) = value.get("partial_rotary_factor") {
         if factor.as_f64() != Some(1.0) {
-            return Err(invalid("Qwen requires partial_rotary_factor=1"));
+            return Err(invalid("requires partial_rotary_factor=1"));
         }
     }
     if let Some(interleaved) = value.get("rope_interleaved") {
         if interleaved.as_bool() != Some(false) {
-            return Err(invalid("Qwen requires rope_interleaved=false"));
+            return Err(invalid("requires rope_interleaved=false"));
         }
     }
     Ok(())
@@ -986,6 +1082,7 @@ fn validate_declared_architectures(value: &Value, model_type: &str) -> Result<()
         "qwen2" => "Qwen2ForCausalLM",
         "qwen3" => "Qwen3ForCausalLM",
         "qwen3_moe" => "Qwen3MoeForCausalLM",
+        "mixtral" => "MixtralForCausalLM",
         _ => unreachable!(),
     };
     if declared.is_empty() || declared.iter().any(|item| item.as_str() != Some(expected)) {
@@ -1009,13 +1106,13 @@ fn validate_rope_scaling(scaling: Option<&HashMap<String, RopeValue>>) -> Result
         })
         .ok_or_else(|| invalid("rope_scaling requires string type or rope_type"))?;
     if !matches!(kind, "default" | "linear" | "yarn") {
-        return Err(invalid(format!("unsupported Qwen RoPE scaling {kind:?}")));
+        return Err(invalid(format!("unsupported RoPE scaling {kind:?}")));
     }
     if matches!(kind, "linear" | "yarn") {
         let factor = rope_number(scaling, "factor")
-            .ok_or_else(|| invalid("scaled Qwen RoPE requires a numeric factor"))?;
+            .ok_or_else(|| invalid("scaled RoPE requires a numeric factor"))?;
         if factor <= 0.0 {
-            return Err(invalid("scaled Qwen RoPE factor must be positive"));
+            return Err(invalid("scaled RoPE factor must be positive"));
         }
     }
     if kind == "yarn"
@@ -1114,9 +1211,7 @@ fn gguf_rope_scaling(
             // rounds the two correction bounds outwards in that case.
             ("truncate".into(), RopeValue::Bool(true)),
         ]))),
-        other => Err(invalid(format!(
-            "unsupported Qwen GGUF RoPE scaling {other:?}"
-        ))),
+        other => Err(invalid(format!("unsupported GGUF RoPE scaling {other:?}"))),
     }
 }
 

@@ -573,36 +573,43 @@ where
     )
 }
 
-fn qwen_routed_args(
+fn gqa_routed_args(
     architecture: &crate::processor_plan::ArtifactArchitecturePlan,
-) -> Option<&crate::qwen::ModelArgs> {
+) -> Option<&crate::gqa::ModelArgs> {
     match (
         architecture.safetensors_architecture(),
         architecture.gguf_plan(),
     ) {
         (Some(plan), None) => match plan.model() {
-            crate::configuration::SafetensorsModelConfig::Qwen(args) if args.is_moe() => Some(args),
+            crate::configuration::SafetensorsModelConfig::Qwen(args)
+            | crate::configuration::SafetensorsModelConfig::Mixtral(args)
+                if args.is_moe() =>
+            {
+                Some(args)
+            }
             _ => None,
         },
         (None, Some(plan)) => match plan.model() {
-            crate::configuration::GgufModelConfig::Qwen(args) if args.is_moe() => Some(args),
+            crate::configuration::GgufModelConfig::Qwen(args)
+            | crate::configuration::GgufModelConfig::Mixtral(args)
+                if args.is_moe() =>
+            {
+                Some(args)
+            }
             _ => None,
         },
         _ => None,
     }
 }
 
-fn prepare_qwen_routed_text_architecture<B, S>(
+fn prepare_gqa_routed_text_architecture<B, S>(
     inspection: &oi_kit_inference_core::ArtifactInspection<
         crate::processor_plan::ArtifactArchitecturePlan,
     >,
     selected: SelectedRoutedTextRealization,
     store: oi_kit_inference_checkpoint::store::SharedCheckpointSource,
     context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
-) -> Result<
-    PreparedRoutedTextArchitecture<crate::qwen::RoutedLayeredModel<B>>,
-    PreparedExecutionError,
->
+) -> Result<PreparedRoutedTextArchitecture<crate::gqa::RoutedLayeredModel<B>>, PreparedExecutionError>
 where
     B: oi_kit_inference_nn::GroupedNeuralBackend,
     S: oi_kit_inference_runtime::LayerRuntimeState<B>,
@@ -619,7 +626,7 @@ where
         oi_kit_inference_runtime::SourceHandoffScope::Primary,
     )
     .map_err(PreparedExecutionError::architecture)?;
-    let args = qwen_routed_args(inspection.architecture_plan())
+    let args = gqa_routed_args(inspection.architecture_plan())
         .ok_or(RoutedTextPreparationError::Ineligible)?;
     let (text, bank_residency, banks, rows) = selected.into_parts();
     let rows = bind_row_sources(rows, None).map_err(PreparedExecutionError::architecture)?;
@@ -629,22 +636,22 @@ where
             "selected grouped equation differs from the admitted architecture",
         ));
     };
-    let selected_args = crate::replicated_text::selected_qwen_args(args, &text)
+    let selected_args = crate::replicated_text::selected_gqa_args(args, &text)
         .map_err(PreparedExecutionError::architecture)?;
     let prompt_cache_architecture_identity =
-        crate::qwen::prompt_cache_architecture_fingerprint(&selected_args);
+        crate::gqa::prompt_cache_architecture_fingerprint(&selected_args);
     let source_declaration = inspection
         .architecture_plan()
-        .qwen_declaration(args)
+        .gqa_declaration(args)
         .map_err(PreparedExecutionError::architecture)?;
     let target_declaration = inspection
         .architecture_plan()
-        .qwen_declaration(&selected_args)
+        .gqa_declaration(&selected_args)
         .map_err(PreparedExecutionError::architecture)?;
     let (architecture, source_architecture) = crate::replicated_text::materialize_decoder::<
         B,
-        crate::qwen::ModelArgs,
-        crate::qwen::RoutedQwenBlockFactory,
+        crate::gqa::ModelArgs,
+        crate::gqa::RoutedBlockFactory,
     >(
         args,
         selected_args,
@@ -655,16 +662,16 @@ where
         Some((
             source_declaration
                 .projections()
-                .expect("routed Qwen source"),
+                .expect("routed decoder source"),
             target_declaration
                 .projections()
-                .expect("routed Qwen selected"),
+                .expect("routed decoder selected"),
         )),
         &text,
         context,
     )
     .map_err(PreparedExecutionError::mechanism)?;
-    let capability_estimate = crate::capability::qwen(&source_declaration)
+    let capability_estimate = crate::capability::gqa(&source_declaration)
         .map_err(PreparedExecutionError::architecture)?;
     let targets =
         addressable_parameter_targets::<GatedProductOperation>(bank_residency, &plan, &catalog);
@@ -1939,10 +1946,10 @@ where
         (Some(plan), None)
             if matches!(
                 plan.model(),
-                crate::configuration::SafetensorsModelConfig::Qwen(args) if args.is_moe()
+                crate::configuration::SafetensorsModelConfig::Qwen(args) | crate::configuration::SafetensorsModelConfig::Mixtral(args) if args.is_moe()
             ) =>
         {
-            prepare_qwen_routed_text_architecture::<B, S>(
+            prepare_gqa_routed_text_architecture::<B, S>(
                 inspection,
                 selected,
                 store.clone(),
@@ -1953,10 +1960,10 @@ where
         (None, Some(plan))
             if matches!(
                 plan.model(),
-                crate::configuration::GgufModelConfig::Qwen(args) if args.is_moe()
+                crate::configuration::GgufModelConfig::Qwen(args) | crate::configuration::GgufModelConfig::Mixtral(args) if args.is_moe()
             ) =>
         {
-            prepare_qwen_routed_text_architecture::<B, S>(
+            prepare_gqa_routed_text_architecture::<B, S>(
                 inspection,
                 selected,
                 store.clone(),
@@ -3036,7 +3043,7 @@ fn derive_routed_text_requirements(
         return RoutedTextRequirements::new(text, banks, source.as_ref());
     }
     enum Family<'a> {
-        Qwen(&'a crate::qwen::ModelArgs),
+        Gqa(&'a crate::gqa::ModelArgs),
         GptOss(&'a crate::gpt_oss::ModelArgs),
         NemotronH(&'a crate::nemotron_h::ModelArgs),
         Lfm2(&'a crate::lfm2::ModelArgs),
@@ -3050,8 +3057,11 @@ fn derive_routed_text_requirements(
         architecture.gguf_plan(),
     ) {
         (Some(plan), None) => match plan.model() {
-            crate::configuration::SafetensorsModelConfig::Qwen(args) if args.is_moe() => {
-                Family::Qwen(args)
+            crate::configuration::SafetensorsModelConfig::Qwen(args)
+            | crate::configuration::SafetensorsModelConfig::Mixtral(args)
+                if args.is_moe() =>
+            {
+                Family::Gqa(args)
             }
             crate::configuration::SafetensorsModelConfig::GptOss(args) => Family::GptOss(args),
             crate::configuration::SafetensorsModelConfig::NemotronH(args)
@@ -3089,8 +3099,11 @@ fn derive_routed_text_requirements(
             _ => return Err(RoutedTextRequirementsError::Ineligible),
         },
         (None, Some(plan)) => match plan.model() {
-            crate::configuration::GgufModelConfig::Qwen(args) if args.is_moe() => {
-                Family::Qwen(args)
+            crate::configuration::GgufModelConfig::Qwen(args)
+            | crate::configuration::GgufModelConfig::Mixtral(args)
+                if args.is_moe() =>
+            {
+                Family::Gqa(args)
             }
             crate::configuration::GgufModelConfig::GptOss(args) => Family::GptOss(args),
             crate::configuration::GgufModelConfig::NemotronH(args)
@@ -3128,7 +3141,7 @@ fn derive_routed_text_requirements(
         _ => return Err(RoutedTextRequirementsError::Ineligible),
     };
     let routes_per_token = usize::try_from(match &family {
-        Family::Qwen(args) => args.num_experts_per_tok,
+        Family::Gqa(args) => args.num_experts_per_tok,
         Family::GptOss(args) => args.num_experts_per_tok,
         Family::NemotronH(args) => args.num_experts_per_tok,
         Family::Lfm2(args) => args.num_experts_per_tok,
@@ -3145,9 +3158,9 @@ fn derive_routed_text_requirements(
         )
     })?;
     let declared_routed_units = match &family {
-        Family::Qwen(args) => inspection
+        Family::Gqa(args) => inspection
             .architecture_plan()
-            .qwen_declaration(args)
+            .gqa_declaration(args)
             .map_err(RoutedTextRequirementsError::Invalid)?
             .expert_banks()
             .map(|banks| banks.into_keys().collect::<Vec<_>>()),
@@ -3227,23 +3240,23 @@ fn derive_routed_text_requirements(
         );
     }
     let (text, plan, catalog) = match family {
-        Family::Qwen(args) => {
+        Family::Gqa(args) => {
             let declaration = inspection
                 .architecture_plan()
-                .qwen_declaration(args)
+                .gqa_declaration(args)
                 .map_err(RoutedTextRequirementsError::Invalid)?;
             (
-                crate::replicated_text::qwen_replicated_text_requirements(inspection, args),
-                crate::qwen::expert_realization_plan(&declaration, None, replicated_rank)
+                crate::replicated_text::gqa_replicated_text_requirements(inspection, args),
+                crate::gqa::expert_realization_plan(&declaration, None, replicated_rank)
                     .map_err(|error| RoutedTextRequirementsError::Invalid(error.to_string()))
                     .and_then(|plan| {
                         plan.ok_or_else(|| {
                             RoutedTextRequirementsError::Invalid(
-                                "routed Qwen has no declared bank".into(),
+                                "routed decoder has no declared bank".into(),
                             )
                         })
                     }),
-                crate::qwen::expert_residency_catalog(recipe_source.as_ref(), &declaration)
+                crate::gqa::expert_residency_catalog(recipe_source.as_ref(), &declaration)
                     .map_err(RoutedTextRequirementsError::Invalid),
             )
         }

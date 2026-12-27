@@ -952,28 +952,14 @@ fn direct_partitioned_state_layout(
         }
         (Some(crate::configuration::SafetensorsModelConfig::Qwen(args)), None)
         | (None, Some(crate::configuration::GgufModelConfig::Qwen(args)))
-            if args.is_moe() =>
-        {
-            routed_decoder_partitioned_state_layout(
-                args,
-                rank,
-                inspection
-                    .architecture_plan()
-                    .qwen_declaration(args)?
-                    .common(),
-            )
-            .map(Some)
-        }
-        (Some(crate::configuration::SafetensorsModelConfig::Qwen(args)), None)
-        | (None, Some(crate::configuration::GgufModelConfig::Qwen(args))) => {
-            dense_decoder_partitioned_state_layout(
-                args,
-                rank,
-                inspection
-                    .architecture_plan()
-                    .qwen_declaration(args)?
-                    .common(),
-            )
+        | (Some(crate::configuration::SafetensorsModelConfig::Mixtral(args)), None)
+        | (None, Some(crate::configuration::GgufModelConfig::Mixtral(args))) => {
+            let declaration = inspection.architecture_plan().gqa_declaration(args)?;
+            if args.is_moe() {
+                routed_decoder_partitioned_state_layout(args, rank, declaration.common())
+            } else {
+                dense_decoder_partitioned_state_layout(args, rank, declaration.common())
+            }
             .map(Some)
         }
         (Some(crate::configuration::SafetensorsModelConfig::GptOss(args)), None)
@@ -3074,26 +3060,26 @@ where
             let source_args = selected
                 .base()
                 .uses_weight_transform()
-                .then(|| crate::replicated_text::source_qwen_args(args, selected.base()))
+                .then(|| crate::replicated_text::source_gqa_args(args, selected.base()))
                 .transpose()
                 .map_err(PreparedExecutionError::architecture)?;
-            let selected_args = crate::replicated_text::selected_qwen_args(args, selected.base())
+            let selected_args = crate::replicated_text::selected_gqa_args(args, selected.base())
                 .map_err(PreparedExecutionError::architecture)?;
             let source_declaration = inspection
                 .architecture_plan()
-                .qwen_declaration(source_args.as_ref().unwrap_or(args))
+                .gqa_declaration(source_args.as_ref().unwrap_or(args))
                 .map_err(PreparedExecutionError::architecture)?;
             let declaration = inspection
                 .architecture_plan()
-                .qwen_declaration(&selected_args)
+                .gqa_declaration(&selected_args)
                 .map_err(PreparedExecutionError::architecture)?;
             let dense_scopes = crate::replicated_text::DecoderConstructionScopes {
                 source: source_declaration.common().clone(),
                 selected: declaration.common().clone(),
             };
-            let capability_estimate = crate::capability::qwen(&declaration)
+            let capability_estimate = crate::capability::gqa(&declaration)
                 .map_err(PreparedExecutionError::architecture)?;
-            prepare_dense_decoder_partition::<B, S, _, crate::qwen::QwenBlockFactory, V>(
+            prepare_dense_decoder_partition::<B, S, _, crate::gqa::DenseBlockFactory, V>(
                 selected_args.model_type.clone(),
                 selected_args,
                 source_args,
@@ -4426,7 +4412,9 @@ pub fn is_supported_routed_decoder_partition(plan: &ArtifactArchitecturePlan) ->
         (Some(crate::configuration::SafetensorsModelConfig::K2Horizon(args)), None)
         | (None, Some(crate::configuration::GgufModelConfig::K2Horizon(args))) => args.is_moe(),
         (Some(crate::configuration::SafetensorsModelConfig::Qwen(args)), None)
-        | (None, Some(crate::configuration::GgufModelConfig::Qwen(args))) => args.is_moe(),
+        | (None, Some(crate::configuration::GgufModelConfig::Qwen(args)))
+        | (Some(crate::configuration::SafetensorsModelConfig::Mixtral(args)), None)
+        | (None, Some(crate::configuration::GgufModelConfig::Mixtral(args))) => args.is_moe(),
         (Some(crate::configuration::SafetensorsModelConfig::GptOss(_)), None)
         | (None, Some(crate::configuration::GgufModelConfig::GptOss(_))) => true,
         (Some(crate::configuration::SafetensorsModelConfig::Lfm2(args)), None)
@@ -4750,18 +4738,20 @@ where
         }
         (Some(crate::configuration::SafetensorsModelConfig::Qwen(args)), None)
         | (None, Some(crate::configuration::GgufModelConfig::Qwen(args)))
+        | (Some(crate::configuration::SafetensorsModelConfig::Mixtral(args)), None)
+        | (None, Some(crate::configuration::GgufModelConfig::Mixtral(args)))
             if args.is_moe() =>
         {
             let selected_args =
-                crate::replicated_text::selected_qwen_args(args, selected.base().text())
+                crate::replicated_text::selected_gqa_args(args, selected.base().text())
                     .map_err(PreparedExecutionError::architecture)?;
             let declaration = inspection
                 .architecture_plan()
-                .qwen_declaration(&selected_args)
+                .gqa_declaration(&selected_args)
                 .map_err(PreparedExecutionError::architecture)?;
-            let capability = crate::capability::qwen(&declaration)
+            let capability = crate::capability::gqa(&declaration)
                 .map_err(PreparedExecutionError::architecture)?;
-            prepare_routed_decoder_partition::<B, S, _, crate::qwen::RoutedQwenBlockFactory, V>(
+            prepare_routed_decoder_partition::<B, S, _, crate::gqa::RoutedBlockFactory, V>(
                 selected_args.model_type.clone(),
                 declaration.common().clone(),
                 declaration.projections().cloned(),
@@ -6467,12 +6457,12 @@ trait RoutedPartitionedConfig<S>: crate::decoder::PartitionedConfig {
     >;
 }
 
-impl RoutedPartitionedConfig<crate::qwen::FeedForwardParameters> for crate::qwen::ModelArgs {
+impl RoutedPartitionedConfig<crate::gqa::FeedForwardParameters> for crate::gqa::ModelArgs {
     fn partition_expert_plans(
         &self,
         common: Option<&std::sync::Arc<crate::decoder::DecoderDeclaration>>,
         declarations: Option<
-            &crate::decoder::ProjectionDeclarations<crate::qwen::FeedForwardParameters>,
+            &crate::decoder::ProjectionDeclarations<crate::gqa::FeedForwardParameters>,
         >,
         layout: &oi_kit_inference_runtime::LocalModelLayout,
         topology: ParallelRankTopology,
@@ -6480,19 +6470,21 @@ impl RoutedPartitionedConfig<crate::qwen::FeedForwardParameters> for crate::qwen
         BTreeMap<oi_kit_inference_runtime::RoutedBankId, crate::routed_text::RoutedGroupedPlan>,
         oi_kit_inference_nn::Error,
     > {
-        let declaration = crate::qwen::Declaration::from_scopes(
+        let declaration = crate::gqa::Declaration::from_scopes(
             self.clone(),
             common
-                .ok_or_else(|| oi_kit_inference_nn::Error::backend("missing Qwen common scopes"))?
+                .ok_or_else(|| {
+                    oi_kit_inference_nn::Error::backend("missing decoder common scopes")
+                })?
                 .clone(),
             declarations.cloned(),
         )?;
-        let geometry = crate::qwen::local_geometry(&declaration, layout)
+        let geometry = crate::gqa::local_geometry(&declaration, layout)
             .map_err(oi_kit_inference_nn::Error::invalid_input_source)?;
-        let plan = crate::qwen::expert_realization_plan(&declaration, Some(&geometry), topology)?
+        let plan = crate::gqa::expert_realization_plan(&declaration, Some(&geometry), topology)?
             .ok_or_else(|| {
-            oi_kit_inference_nn::Error::backend("partitioned Qwen has no routed bank")
-        })?;
+                oi_kit_inference_nn::Error::backend("partitioned decoder has no routed bank")
+            })?;
         Ok(BTreeMap::from([(
             oi_kit_inference_runtime::RoutedBankId::new(0),
             plan.into(),
@@ -6503,7 +6495,7 @@ impl RoutedPartitionedConfig<crate::qwen::FeedForwardParameters> for crate::qwen
         &self,
         common: Option<&std::sync::Arc<crate::decoder::DecoderDeclaration>>,
         declarations: Option<
-            &crate::decoder::ProjectionDeclarations<crate::qwen::FeedForwardParameters>,
+            &crate::decoder::ProjectionDeclarations<crate::gqa::FeedForwardParameters>,
         >,
         layout: &oi_kit_inference_runtime::LocalModelLayout,
         owned_units: Range<usize>,
@@ -6516,19 +6508,19 @@ impl RoutedPartitionedConfig<crate::qwen::FeedForwardParameters> for crate::qwen
         crate::decoder::PartitionLocalGeometry<Self>,
         oi_kit_inference_runtime::ParallelPlanError,
     > {
-        let declaration = crate::qwen::Declaration::from_scopes(
+        let declaration = crate::gqa::Declaration::from_scopes(
             self.clone(),
             common
                 .ok_or_else(|| {
                     oi_kit_inference_runtime::ParallelPlanError::InvalidGroup(
-                        "missing Qwen common scopes".into(),
+                        "missing decoder common scopes".into(),
                     )
                 })?
                 .clone(),
             declarations.cloned(),
         )
         .map_err(|e| oi_kit_inference_runtime::ParallelPlanError::InvalidGroup(e.to_string()))?;
-        crate::qwen::partition_local_routed_geometry(
+        crate::gqa::partition_local_routed_geometry(
             &declaration,
             layout,
             owned_units,

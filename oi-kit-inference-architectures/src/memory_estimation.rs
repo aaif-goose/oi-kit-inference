@@ -359,15 +359,20 @@ fn architecture_capability(
                     detail: "missing admitted dense scopes".into(),
                 })?,
         )?,
-        (Some(SafetensorsModelConfig::Qwen(args)), None)
-        | (None, Some(GgufModelConfig::Qwen(args))) => crate::capability::qwen(
-            plan.qwen_declaration(args)
-                .map_err(|detail| CapabilityError::InvalidConfiguration {
-                    field: "qwen_declaration",
-                    detail,
-                })?
-                .as_ref(),
-        )?,
+        (
+            Some(SafetensorsModelConfig::Qwen(args) | SafetensorsModelConfig::Mixtral(args)),
+            None,
+        )
+        | (None, Some(GgufModelConfig::Qwen(args) | GgufModelConfig::Mixtral(args))) => {
+            crate::capability::gqa(
+                plan.gqa_declaration(args)
+                    .map_err(|detail| CapabilityError::InvalidConfiguration {
+                        field: "gqa_declaration",
+                        detail,
+                    })?
+                    .as_ref(),
+            )?
+        }
         (Some(SafetensorsModelConfig::Nanbeige(args)), None)
         | (None, Some(GgufModelConfig::Nanbeige(args))) => crate::capability::nanbeige(
             args,

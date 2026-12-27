@@ -4,6 +4,8 @@ from functools import partial
 
 import torch
 
+from streamed_experts import ExpertBank, load_streamed
+
 
 def _static_linear(layer, activation, weight_scale, inputs):
     """CPU equivalent of kernels-community/finegrained-fp8 tensor-scale matmul.
@@ -125,37 +127,6 @@ def native_config(params):
                 image_token_index=10, spatial_merge_size=vision["spatial_merge_size"],
                 projector_hidden_act="gelu", multimodal_projector_bias=False,
                 tie_word_embeddings=False, vision_feature_layer=-1)
-
-
-class ExpertBank:
-    """Keep the publisher's eager expert forward and decode just the indexed matrix."""
-
-    def __init__(self, shape, decode):
-        self.shape = shape
-        self.decode = decode
-
-    def __getitem__(self, expert):
-        matrix = self.decode(int(expert))
-        if matrix.shape != self.shape[1:] or matrix.dtype != torch.float32 or matrix.device.type != "cpu":
-            raise ValueError(f"invalid FP32 expert {expert} for bank {self.shape}")
-        return matrix
-
-
-def load_streamed(model, state, banks):
-    """Strictly bind all keys, including the geometry of every mapped expert bank."""
-    # The eager publisher forward indexes one expert at a time. Automatic
-    # dispatch can choose a batched matmul that expects a dense bank.
-    model.config.get_text_config()._experts_implementation = "eager"
-    for key, bank in banks.items():
-        if key in state or model.get_parameter(key).shape != bank.shape:
-            raise ValueError(f"unexpected expert bank {key} {bank.shape}")
-        state[key] = torch.empty(bank.shape, device="meta")
-    model.load_state_dict(state, strict=True, assign=True)
-    for key, bank in banks.items():
-        path, field = key.rsplit(".", 1)
-        layer = model.get_submodule(path)
-        delattr(layer, field)
-        setattr(layer, field, bank)
 
 
 def native_model(params, weights, bind=None, *, stream=False):

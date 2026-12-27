@@ -1,4 +1,4 @@
-//! Immutable common and provider parameter scopes for Qwen text decoders.
+//! Immutable common and provider parameter scopes for text decoders.
 use super::{FeedForwardParameters, ModelArgs};
 use crate::decoder::{Config, DecoderDeclaration, ProjectionDeclarations};
 use oi_kit_inference_nn::{DeclareLogicalParameters, Error};
@@ -46,12 +46,14 @@ impl Declaration {
         common.validate_for(&args)?;
         if args.is_moe() != projections.is_some() {
             return Err(Error::backend(
-                "Qwen declaration changes its feed-forward equation",
+                "decoder declaration changes its feed-forward equation",
             ));
         }
         for layer in 0..args.num_hidden_layers as usize {
             if common.block_parameters(layer).feed_forward.is_some() == args.is_moe() {
-                return Err(Error::backend("Qwen common and provider scopes conflict"));
+                return Err(Error::backend(
+                    "decoder common and provider scopes conflict",
+                ));
             }
         }
         if let Some(scopes) = &projections {
@@ -60,7 +62,7 @@ impl Declaration {
                 if matches!(scopes.parameters(owner)?, FeedForwardParameters::Routed(_))
                     != args.is_routed_layer(owner)
                 {
-                    return Err(Error::backend("Qwen routed scope changes its equation"));
+                    return Err(Error::backend("routed scope changes its equation"));
                 }
             }
         }
@@ -144,12 +146,12 @@ impl Declaration {
         match self
             .projections
             .as_ref()
-            .ok_or_else(|| Error::backend("dense Qwen has no routed declaration"))?
+            .ok_or_else(|| Error::backend("dense decoder has no routed declaration"))?
             .parameters(layer)?
         {
             FeedForwardParameters::Routed(spec) => Ok(spec),
             _ => Err(Error::backend(
-                "Qwen routed declaration contains dense provider slots",
+                "routed declaration contains dense provider slots",
             )),
         }
     }
@@ -187,7 +189,7 @@ impl Declaration {
             != logical(self.args.clone()).architecture_fingerprint()
         {
             return Err(Error::backend(
-                "Qwen format projection changes retained architecture policy",
+                "decoder format projection changes retained architecture policy",
             ));
         }
         let common = Arc::new(self.common.with_formats(&args)?);

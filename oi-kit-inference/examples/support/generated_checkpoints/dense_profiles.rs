@@ -420,6 +420,12 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
             ][..],
             None,
         ),
+        "mixtral-bf16" => (
+            "mixtral", ModelKind::Mixtral, 2,
+            json!({"rope_theta": 1000000.0, "num_local_experts": 8, "num_experts_per_tok": 2, "sliding_window": null, "tie_word_embeddings": false}),
+            &["model.layers.0.block_sparse_moe.gate.weight", "model.layers.0.block_sparse_moe.experts.0.gate_proj.weight"][..],
+            Some("split"),
+        ),
         "qwen3-moe-bf16" => (
             "qwen3_moe",
             ModelKind::Qwen3,
@@ -1137,6 +1143,17 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
                 "fixture exceeds its compact weight budget"
             );
             let mut values = fixtures::dense_values(&entry.key, &entry.shape, 64, index);
+            if recipe == "mixtral-bf16" && entry.key.ends_with(".gate.weight") {
+                // Give each embedding channel a distinct expert pair. A clear
+                // cutoff keeps BF16 rounding from changing the top-two set.
+                let [experts, width] = entry.shape[..] else { anyhow::bail!("expected a router matrix") };
+                for channel in 0..width {
+                    let first = channel % experts;
+                    let second = (first + 1 + channel / experts % (experts - 1)) % experts;
+                    values[first * width + channel] += 0.5;
+                    values[second * width + channel] += 0.375;
+                }
+            }
             if recipe == "mistral-bf16" && entry.key == "lm_head.weight" {
                 for token in 0..64 {
                     values[token * 64 + token] += 0.125;
@@ -1166,6 +1183,7 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
                     "pixtral-bf16" | "pixtral-large-bf16" | "ministral3-bf16" | "mistral-small32-bf16" => {
                         mistral_name(entry).map(|i| &entry.aliases[i])
                     }
+                    "mixtral-bf16" if entry.key.contains(".experts.") => entry.aliases.first(),
                     "nemotron-labs-diffusion-text-bf16" => entry.aliases.first(),
                     "diffusion-gemma-text-bf16" => entry.aliases.iter().find(|name| {
                         name.starts_with("model.decoder.layers.")

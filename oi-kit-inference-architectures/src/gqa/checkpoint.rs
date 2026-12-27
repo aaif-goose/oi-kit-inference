@@ -1,4 +1,4 @@
-//! Pure checkpoint schemas, name translation, and recipes for Qwen text models.
+//! Pure checkpoint schemas, name translation, and recipes for text models.
 
 use oi_kit_inference_nn::DeclareLogicalParameters;
 use std::collections::{BTreeMap, HashMap};
@@ -21,7 +21,7 @@ use oi_kit_inference_checkpoint::{
 
 use super::ModelArgs;
 
-/// Derives a Qwen configuration whose physical matrix formats reflect
+/// Derives a configuration whose physical matrix formats reflect
 /// load-time quantization.
 pub fn load_time_quantization(
     args: &ModelArgs,
@@ -36,7 +36,7 @@ pub fn load_time_quantization(
     Ok(target)
 }
 
-/// Applies canonical checkpoint format metadata to a complete Qwen
+/// Applies canonical checkpoint format metadata to a complete decoder
 /// configuration.
 pub fn with_checkpoint_formats(
     args: &ModelArgs,
@@ -50,6 +50,16 @@ pub fn with_checkpoint_formats(
         let packed = bank
             .packed_parameters()
             .map_err(|error| error.to_string())?;
+        if args.has_individual_gguf_experts() {
+            visit_independent_expert_sources(&packed, |logical, key, _, _| {
+                crate::format_references::rehome_matrix_format(
+                    &mut formats,
+                    &logical.parameter.id,
+                    &key,
+                )
+            })?;
+            continue;
+        }
         let prefix = expert_source_root(&packed)?;
         crate::format_references::rehome_split_matrix_format(
             &mut formats,
@@ -73,7 +83,7 @@ pub fn with_checkpoint_formats(
     Ok(target)
 }
 
-/// Resolves the MLX Qwen router and expert-bank layouts from exact stored matrices.
+/// Resolves the MLX router and expert-bank layouts from exact stored matrices.
 pub(crate) fn resolve_mlx_catalog(
     args: &ModelArgs,
     config: &serde_json::Value,
@@ -90,7 +100,7 @@ pub(crate) fn resolve_mlx_catalog(
     }
     let default = args
         .quantization
-        .ok_or("MLX Qwen MoE requires quantization metadata")?;
+        .ok_or("MLX MoE requires quantization metadata")?;
     let mut formats = HashMap::new();
     for tensor in catalog
         .descriptors()
@@ -99,7 +109,7 @@ pub(crate) fn resolve_mlx_catalog(
         let module = tensor
             .name
             .strip_suffix(".weight")
-            .ok_or_else(|| format!("unexpected packed Qwen tensor {}", tensor.name))?;
+            .ok_or_else(|| format!("unexpected packed decoder tensor {}", tensor.name))?;
         let mut format = None;
         for key in ["quantization", "quantization_config"] {
             let Some(value) = config[key].get(module) else {
@@ -109,7 +119,7 @@ pub(crate) fn resolve_mlx_catalog(
                 serde_json::Value::Bool(true) => default,
                 serde_json::Value::Bool(false) => {
                     return Err(format!(
-                        "Qwen matrix {module} is packed despite its dense declaration"
+                        "decoder matrix {module} is packed despite its dense declaration"
                     ));
                 }
                 _ => serde_json::from_value(value.clone()).map_err(|error| error.to_string())?,
@@ -119,7 +129,7 @@ pub(crate) fn resolve_mlx_catalog(
                 .is_some_and(|prior| prior != candidate)
             {
                 return Err(format!(
-                    "Qwen matrix {module} has conflicting quantization declarations"
+                    "decoder matrix {module} has conflicting quantization declarations"
                 ));
             }
         }
@@ -132,7 +142,7 @@ pub(crate) fn resolve_mlx_catalog(
     with_checkpoint_formats(&dense, formats).map(Some)
 }
 
-/// Builds the canonical Qwen SafeTensors catalog with its published layout alternatives.
+/// Builds the canonical decoder SafeTensors catalog with its published layout alternatives.
 pub fn safetensors_plan(
     declaration: &super::Declaration,
     allow_derived_expert_layouts: bool,
@@ -219,7 +229,7 @@ pub fn safetensors_plan(
     .map_err(|error| error.to_string())
 }
 
-pub(super) fn expert_source_root<'a>(
+pub(crate) fn expert_source_root<'a>(
     source: &'a oi_kit_inference_nn::PackedGatedProductParameters<'_>,
 ) -> Result<&'a str, String> {
     source
@@ -228,10 +238,10 @@ pub(super) fn expert_source_root<'a>(
         .id
         .as_str()
         .strip_suffix(".gate_up_proj")
-        .ok_or_else(|| "Qwen expert bank has no declared source root".into())
+        .ok_or_else(|| "expert bank has no declared source root".into())
 }
 
-pub(super) fn expert_binding_target(
+pub(crate) fn expert_binding_target(
     source: &oi_kit_inference_nn::PackedGatedProductParameters<'_>,
     binding: &str,
 ) -> Result<String, String> {
@@ -243,7 +253,7 @@ pub(super) fn expert_binding_target(
                 .strip_prefix("down_proj")
                 .map(|suffix| (source.down(), suffix))
         })
-        .ok_or_else(|| format!("undeclared Qwen expert binding {binding}"))?;
+        .ok_or_else(|| format!("undeclared expert binding {binding}"))?;
     if suffix.is_empty() {
         return Ok(primary.parameter.id.to_string());
     }
@@ -256,7 +266,7 @@ pub(super) fn expert_binding_target(
         "_global_scale" => format.global_scale(),
         _ => None,
     }
-    .ok_or_else(|| format!("undeclared Qwen expert binding {binding}"))?;
+    .ok_or_else(|| format!("undeclared expert binding {binding}"))?;
     Ok(parameter.id.to_string())
 }
 
@@ -269,12 +279,12 @@ pub fn expert_recipes<C: RecipeCatalog + ?Sized>(
 ) -> Result<GatedProductExpertRecipes, String> {
     let args = declaration.args();
     if !args.is_moe() {
-        return Err("Qwen expert recipes require Qwen3-MoE arguments".into());
+        return Err("expert recipes require routed decoder arguments".into());
     }
     let layer_count = dimension(args.num_hidden_layers, "num_hidden_layers")?;
     if layer >= layer_count {
         return Err(format!(
-            "Qwen expert recipe layer {layer} is outside {layer_count} layers"
+            "expert recipe layer {layer} is outside {layer_count} layers"
         ));
     }
     let bank = declaration
@@ -323,7 +333,7 @@ pub fn expert_recipes<C: RecipeCatalog + ?Sized>(
     resolve_gated_product_expert_recipes(catalog, &names).map_err(|error| error.to_string())
 }
 
-/// Returns architecture-owned recipes for one rank-local Qwen expert bank.
+/// Returns architecture-owned recipes for one rank-local expert bank.
 ///
 /// Expert identity is resolved through canonical per-expert recipes and then
 /// assembled in rank order, preserving packed companions and adapting to
@@ -335,14 +345,14 @@ pub fn rank_local_expert_recipes<C: RecipeCatalog + ?Sized>(
     group_indices: &[usize],
 ) -> Result<BTreeMap<String, DerivedWeightRecipe>, String> {
     if group_indices.is_empty() {
-        return Err("rank-local Qwen expert recipes require at least one expert".into());
+        return Err("rank-local expert recipes require at least one expert".into());
     }
     let mut unique = std::collections::BTreeSet::new();
     let mut grouped = BTreeMap::<String, Vec<DerivedWeightRecipe>>::new();
     for &expert in group_indices {
         if !unique.insert(expert) {
             return Err(format!(
-                "rank-local Qwen expert recipe contains duplicate expert {expert}"
+                "rank-local expert recipe contains duplicate expert {expert}"
             ));
         }
         for (binding, recipe) in expert_unit_recipes(catalog, declaration, layer, expert)? {
@@ -407,11 +417,11 @@ fn split_expert_source<C: RecipeCatalog + ?Sized>(
         .map(|projection| format!("{prefix}.{expert}.{projection}.weight"))
         .find(|key| catalog.tensor_metadata(key).is_ok())
         .ok_or_else(|| {
-            format!("Qwen checkpoint is missing split expert {expert} projection {projections:?}")
+            format!("checkpoint is missing split expert {expert} projection {projections:?}")
         })
 }
 
-/// Returns neutral lazy-loading recipes for one Qwen routed expert.
+/// Returns neutral lazy-loading recipes for one routed expert.
 pub fn expert_unit_recipes<C: RecipeCatalog + ?Sized>(
     catalog: &C,
     declaration: &super::Declaration,
@@ -420,12 +430,12 @@ pub fn expert_unit_recipes<C: RecipeCatalog + ?Sized>(
 ) -> Result<BTreeMap<String, DerivedWeightRecipe>, String> {
     let args = declaration.args();
     if !args.is_moe() {
-        return Err("Qwen expert recipes require Qwen3-MoE arguments".into());
+        return Err("expert recipes require routed decoder arguments".into());
     }
     let layers = dimension(args.num_hidden_layers, "num_hidden_layers")?;
     if layer >= layers {
         return Err(format!(
-            "Qwen expert recipe layer {layer} is outside {layers} layers"
+            "expert recipe layer {layer} is outside {layers} layers"
         ));
     }
     let bank = declaration
@@ -437,7 +447,7 @@ pub fn expert_unit_recipes<C: RecipeCatalog + ?Sized>(
     let experts = source.group_count();
     if expert >= experts {
         return Err(format!(
-            "Qwen expert {expert} is outside {experts} experts in layer {layer}"
+            "expert {expert} is outside {experts} experts in layer {layer}"
         ));
     }
     let prefix = expert_source_root(&source)?;
@@ -489,16 +499,16 @@ pub fn expert_unit_recipes<C: RecipeCatalog + ?Sized>(
             DerivedWeightRecipe::source(down, selection),
         );
     }
+    // GGML blocks already carry their quantization. Stacking the physical
+    // rows requires no per-expert load-time conversion or extra companions.
     if source
         .encodings()
         .map_err(|error| error.to_string())?
         .iter()
-        .any(|format| format.weight_quantization().is_some())
+        .filter_map(|format| format.weight_quantization())
+        .any(|encoding| !matches!(encoding, WeightQuantization::GgufIQuant { .. }))
     {
-        return Err(
-            "split Qwen experts cannot be lazily load-time quantized; use checkpoint-native packed expert weights"
-                .into(),
-        );
+        return Err("lazy split experts require dense weights or native GGML blocks".into());
     }
     let gate = split_expert_source(catalog, prefix, expert, &["gate_proj", "w1"])?;
     let up = split_expert_source(catalog, prefix, expert, &["up_proj", "w3"])?;
@@ -529,7 +539,7 @@ pub fn expert_residency_catalog<C: RecipeCatalog + ?Sized>(
 ) -> Result<crate::ExpertResidencyCatalog, String> {
     let args = declaration.args();
     if !args.is_moe() {
-        return Err("Qwen expert residency requires Qwen3-MoE arguments".into());
+        return Err("expert residency requires routed decoder arguments".into());
     }
     let banks = declaration
         .expert_banks()
@@ -537,7 +547,7 @@ pub fn expert_residency_catalog<C: RecipeCatalog + ?Sized>(
     let capacity = banks.values().try_fold(0usize, |capacity, bank| {
         capacity
             .checked_add(bank.group_count() as usize)
-            .ok_or_else(|| "Qwen expert residency catalog size overflowed".to_owned())
+            .ok_or_else(|| "expert residency catalog size overflowed".to_owned())
     })?;
     let owner_group = oi_kit_inference_runtime::ExecutionGroupId::new("text_decoder")
         .map_err(|error| error.to_string())?;
@@ -719,7 +729,7 @@ pub(super) fn tied_output_source(
         .map_err(|error| error.to_string())?
         .into_iter()
         .next()
-        .ok_or("Qwen embedding declaration is missing")?
+        .ok_or("decoder embedding declaration is missing")?
         .shape;
     Ok(("lm_head.weight".into(), shape))
 }
@@ -798,7 +808,7 @@ fn matrix_constraints(
         .map_err(|error| error.to_string())
 }
 
-/// Builds the canonical Qwen GGUF catalog plan.
+/// Builds the canonical GGUF catalog plan.
 pub fn gguf_plan(declaration: &super::Declaration) -> Result<GgufCheckpointPlan, String> {
     let args = declaration.args();
     let declarations = super::parallel::parameter_description(
@@ -831,19 +841,34 @@ pub fn gguf_plan(declaration: &super::Declaration) -> Result<GgufCheckpointPlan,
             .packed_parameters()
             .map_err(|error| error.to_string())?;
         let block = format!("blk.{layer}");
-        for (field, shape) in [
-            ("ffn_gate_exps.weight", source.unfused_shape()),
-            ("ffn_up_exps.weight", source.unfused_shape()),
-            ("ffn_down_exps.weight", source.down().shape.clone()),
-        ] {
-            tensors.push(gguf_tensor(
-                format!("{block}.{field}"),
-                shape,
-                TensorOperation::Matrix,
-            ));
+        for (field, _, down) in EXPERT_PROJECTIONS {
+            let shape = if down {
+                source.down().shape.clone()
+            } else {
+                source.unfused_shape()
+            };
+            if args.has_individual_gguf_experts() {
+                for expert in 0..source.group_count() {
+                    tensors.push(gguf_tensor(
+                        format!("{block}.{field}.{expert}.weight"),
+                        shape[1..].to_vec(),
+                        TensorOperation::Matrix,
+                    ));
+                }
+            } else {
+                tensors.push(gguf_tensor(
+                    format!("{block}.{field}_exps.weight"),
+                    shape,
+                    TensorOperation::Matrix,
+                ));
+            }
         }
     }
-    let mut policy = CatalogPolicy::non_strict();
+    let mut policy = if args.is_mixtral() {
+        CatalogPolicy::strict()
+    } else {
+        CatalogPolicy::non_strict()
+    };
     policy.allowed_prefixes.push("rope_freqs.".into());
     GgufCheckpointPlan::new(
         format!("{:?} GGUF", args.variant),
@@ -866,18 +891,23 @@ fn dimension(value: i32, name: &str) -> Result<usize, String> {
     usize::try_from(value)
         .ok()
         .filter(|value| *value > 0)
-        .ok_or_else(|| format!("Qwen {name} must be positive, got {value}"))
+        .ok_or_else(|| format!("decoder {name} must be positive, got {value}"))
 }
 
 fn checked_mul(left: usize, right: usize, name: &str) -> Result<usize, String> {
     left.checked_mul(right)
-        .ok_or_else(|| format!("Qwen {name} geometry overflows"))
+        .ok_or_else(|| format!("decoder {name} geometry overflows"))
 }
 
 const GGUF_ROOT_NAMES: &[(&str, &str)] = &[
     ("token_embd", "model.embed_tokens"),
     ("output_norm", "model.norm"),
     ("output", "lm_head"),
+];
+const EXPERT_PROJECTIONS: [(&str, &str, bool); 3] = [
+    ("ffn_gate", "gate_proj", false),
+    ("ffn_up", "up_proj", false),
+    ("ffn_down", "down_proj", true),
 ];
 const GGUF_EXPERT_NAMES: &[(&str, &str)] = &[
     ("ffn_gate_inp", "mlp.gate"),
@@ -906,7 +936,7 @@ fn has_prefix(name: &str, prefix: &str) -> bool {
             .is_some_and(|suffix| suffix.starts_with('.'))
 }
 
-/// Translates one GGUF tensor name into the canonical Qwen parameter identity.
+/// Translates one GGUF tensor name into the canonical parameter identity.
 pub fn translate_gguf_weight_name(name: &str, is_moe: bool) -> String {
     for &(source, target) in GGUF_ROOT_NAMES {
         if has_prefix(name, source) {
@@ -934,6 +964,28 @@ pub fn translate_gguf_weight_name(name: &str, is_moe: bool) -> String {
     name.to_owned()
 }
 
+pub(crate) fn translated_parameter(name: &str, args: &ModelArgs) -> String {
+    if args.has_individual_gguf_experts() {
+        if let Some((layer, field)) = name.strip_prefix("blk.").and_then(|s| s.split_once('.')) {
+            for (physical, projection, _) in EXPERT_PROJECTIONS {
+                if let Some(expert) = field
+                    .strip_prefix(physical)
+                    .and_then(|s| s.strip_prefix('.'))
+                    .and_then(|s| s.strip_suffix(".weight"))
+                {
+                    return format!("model.layers.{layer}.block_sparse_moe.experts.{expert}.{projection}.weight");
+                }
+            }
+        }
+    }
+    let name = translate_gguf_weight_name(name, args.is_moe());
+    if args.is_mixtral() {
+        name.replacen(".mlp.", ".block_sparse_moe.", 1)
+    } else {
+        name
+    }
+}
+
 fn gguf_parameter_name(name: &str, root: &str) -> Result<String, String> {
     for &(physical, canonical) in GGUF_ROOT_NAMES {
         let canonical = canonical.replacen("model", root, 1);
@@ -945,6 +997,13 @@ fn gguf_parameter_name(name: &str, root: &str) -> Result<String, String> {
         .strip_prefix(&format!("{root}.layers."))
         .and_then(|rest| rest.split_once('.'))
     {
+        let normalized;
+        let parameter = if let Some(suffix) = parameter.strip_prefix("block_sparse_moe.") {
+            normalized = format!("mlp.{suffix}");
+            normalized.as_str()
+        } else {
+            parameter
+        };
         for &(physical, canonical) in GGUF_EXPERT_NAMES.iter().chain(GGUF_LAYER_NAMES) {
             if has_prefix(parameter, canonical) {
                 return Ok(format!(
@@ -954,5 +1013,5 @@ fn gguf_parameter_name(name: &str, root: &str) -> Result<String, String> {
             }
         }
     }
-    Err(format!("Qwen GGUF has no storage declaration for {name}"))
+    Err(format!("GGUF has no storage declaration for {name}"))
 }

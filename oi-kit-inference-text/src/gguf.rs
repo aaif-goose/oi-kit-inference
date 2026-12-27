@@ -236,6 +236,21 @@ fn build_gpt(
     Ok(tokenizer)
 }
 
+/// Identifies the SentencePiece v3 control block, including older conversions
+/// that mark all the instruction and tool delimiters as normal pieces.
+pub fn has_mistral_v3_controls(metadata: &HashMap<String, GgufMetadataValue>) -> bool {
+    metadata
+        .get("tokenizer.ggml.tokens")
+        .and_then(GgufMetadataValue::as_strings)
+        .is_some_and(|tokens| {
+            tokens.get(3) == Some("[INST]")
+                && tokens.get(4) == Some("[/INST]")
+                && tokens.get(5) == Some("[TOOL_CALLS]")
+                && tokens.get(9) == Some("[/TOOL_RESULTS]")
+                && tokens.get(771) == Some("<0x00>")
+        })
+}
+
 fn build_llama(
     tokens: &MetadataStrings,
     metadata: &HashMap<String, GgufMetadataValue>,
@@ -253,13 +268,19 @@ fn build_llama(
         != Some("llama");
     let add_prefix_space =
         metadata_bool(metadata, "tokenizer.ggml.add_space_prefix")?.unwrap_or(!is_llama3);
-    sentencepiece_bpe(
+    let mut tokenizer = sentencepiece_bpe(
         tokens,
         merges,
         special_token(metadata, tokens, "unknown_token_id")?,
         is_llama3,
         add_prefix_space,
-    )
+    )?;
+    if has_mistral_v3_controls(metadata) {
+        // The template supplies spaces after control tokens. Only plain text
+        // at the start of the input gets a dummy prefix.
+        tokenizer.with_pre_tokenizer(Some(Metaspace::new('▁', PrependScheme::First, false)));
+    }
+    Ok(tokenizer)
 }
 
 fn sentencepiece_bpe(
@@ -519,6 +540,9 @@ fn register_special_tokens(
     metadata: &HashMap<String, GgufMetadataValue>,
 ) -> Result<(), Error> {
     let mut ids = HashSet::new();
+    if has_mistral_v3_controls(metadata) {
+        ids.extend(0..771);
+    }
     let mut user_defined = Vec::new();
     if let Some(types) = metadata
         .get("tokenizer.ggml.token_type")

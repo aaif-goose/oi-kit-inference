@@ -1099,12 +1099,12 @@ where
                 store,
             )
         }
-        EligibleConfig::Qwen(args, declaration) => {
-            let capability_estimate = crate::capability::qwen(&declaration)
+        EligibleConfig::Gqa(args, declaration) => {
+            let capability_estimate = crate::capability::gqa(&declaration)
                 .map_err(PreparedExecutionError::architecture)?;
             let effective_model_type = args.model_type.clone();
-            let selected_args = selected_qwen_args(args, &selected)
-                .map_err(PreparedExecutionError::architecture)?;
+            let selected_args =
+                selected_gqa_args(args, &selected).map_err(PreparedExecutionError::architecture)?;
             let selected_declaration = declaration
                 .with_formats(selected_args.clone())
                 .map_err(PreparedExecutionError::mechanism)?;
@@ -1113,8 +1113,8 @@ where
                 selected: selected_declaration.common().clone(),
             };
             let prompt_cache_architecture_identity =
-                crate::qwen::prompt_cache_architecture_fingerprint(&selected_args);
-            visit_prepared_decoder::<B, S, _, crate::qwen::QwenBlockFactory, _>(
+                crate::gqa::prompt_cache_architecture_fingerprint(&selected_args);
+            visit_prepared_decoder::<B, S, _, crate::gqa::DenseBlockFactory, _>(
                 args,
                 selected_args,
                 decoder_scopes,
@@ -1447,11 +1447,14 @@ fn projected_component(
                     .project_parameters_with_unit_paths(parameters)
                     .map_err(|error| error.to_string())?
             }
-            (Some(SafetensorsModelConfig::Qwen(args)), None)
-            | (None, Some(GgufModelConfig::Qwen(args))) => {
-                let target = selected_qwen_args(args, selected)?;
-                let declaration = plan.qwen_declaration(&target)?;
-                let parameters = crate::qwen::parameter_description(
+            (
+                Some(SafetensorsModelConfig::Qwen(args) | SafetensorsModelConfig::Mixtral(args)),
+                None,
+            )
+            | (None, Some(GgufModelConfig::Qwen(args) | GgufModelConfig::Mixtral(args))) => {
+                let target = selected_gqa_args(args, selected)?;
+                let declaration = plan.gqa_declaration(&target)?;
+                let parameters = crate::gqa::parameter_description(
                     &declaration,
                     crate::decoder::ParameterEncoding::Stored,
                 )
@@ -1643,27 +1646,27 @@ pub(crate) fn source_k2_horizon_args(
     )
 }
 
-pub(crate) fn selected_qwen_args(
-    args: &crate::qwen::ModelArgs,
+pub(crate) fn selected_gqa_args(
+    args: &crate::gqa::ModelArgs,
     selected: &SelectedReplicatedTextRealization,
-) -> Result<crate::qwen::ModelArgs, String> {
+) -> Result<crate::gqa::ModelArgs, String> {
     let formats = selected.quantized_formats();
     if formats.is_empty() {
         Ok(args.clone())
     } else {
-        crate::qwen::with_checkpoint_formats(args, formats)
+        crate::gqa::with_checkpoint_formats(args, formats)
     }
 }
 
-pub(crate) fn source_qwen_args(
-    args: &crate::qwen::ModelArgs,
+pub(crate) fn source_gqa_args(
+    args: &crate::gqa::ModelArgs,
     selected: &SelectedReplicatedTextRealization,
-) -> Result<crate::qwen::ModelArgs, String> {
+) -> Result<crate::gqa::ModelArgs, String> {
     let formats = selected.requirements().native_quantized_formats();
     if formats.is_empty() {
         Ok(args.clone())
     } else {
-        crate::qwen::with_checkpoint_formats(args, formats)
+        crate::gqa::with_checkpoint_formats(args, formats)
     }
 }
 
@@ -2063,7 +2066,7 @@ where
         | EligibleConfig::Llama(_, _)
         | EligibleConfig::Nanbeige(_, _)
         | EligibleConfig::K2Horizon(_, _)
-        | EligibleConfig::Qwen(_, _)
+        | EligibleConfig::Gqa(_, _)
         | EligibleConfig::GptOss(_, _)
         | EligibleConfig::MlaMoe(_)
         | EligibleConfig::DeepSeekV4(_)
@@ -2384,7 +2387,7 @@ where
             | EligibleConfig::Llama(_, _)
             | EligibleConfig::Nanbeige(_, _)
             | EligibleConfig::K2Horizon(_, _)
-            | EligibleConfig::Qwen(_, _)
+            | EligibleConfig::Gqa(_, _)
     ) {
         visit_replicated_text_architecture(plan, selected, store, context, visitor)
     } else {
@@ -2627,7 +2630,7 @@ where
             | EligibleConfig::Llama(_, _)
             | EligibleConfig::Nanbeige(_, _)
             | EligibleConfig::K2Horizon(_, _)
-            | EligibleConfig::Qwen(_, _)
+            | EligibleConfig::Gqa(_, _)
     );
     let access = selected.state().access();
     match (ordinary, access) {
@@ -2861,7 +2864,7 @@ enum EligibleConfig<'a> {
         &'a crate::nanbeige::ModelArgs,
         Arc<crate::decoder::DecoderDeclaration>,
     ),
-    Qwen(&'a crate::qwen::ModelArgs, Arc<crate::qwen::Declaration>),
+    Gqa(&'a crate::gqa::ModelArgs, Arc<crate::gqa::Declaration>),
     Lfm2(Arc<crate::lfm2::Declaration>),
     Lfm3(Arc<crate::lfm3::Declaration>),
     KimiLinear(Arc<crate::kimi_linear::Declaration>),
@@ -2898,9 +2901,9 @@ impl EligibleConfig<'_> {
             Self::Nanbeige(args, declaration) => declaration.execution_topology(*args)?,
             Self::Gemma2(args, declaration) => declaration.execution_topology(*args)?,
             Self::K2Horizon(_, declaration) => declaration.execution_topology()?,
-            Self::Qwen(args, declaration) => {
+            Self::Gqa(args, declaration) => {
                 if args.is_moe() {
-                    crate::qwen::execution_topology(declaration)?
+                    crate::gqa::execution_topology(declaration)?
                 } else {
                     declaration.common().execution_topology(*args)?
                 }
@@ -2933,7 +2936,7 @@ impl EligibleConfig<'_> {
             Self::Llama(_, _)
             | Self::NemotronLabsDiffusion(_)
             | Self::Nanbeige(_, _)
-            | Self::Qwen(_, _)
+            | Self::Gqa(_, _)
             | Self::Gemma2(_, _)
             | Self::K2Horizon(_, _)
             | Self::GptOss(_, _) => crate::decoder::CHUNKED_TEXT_PREFILL,
@@ -2986,7 +2989,7 @@ impl EligibleConfig<'_> {
                     .embedding_spec()
                     .dimensions,
             ),
-            Self::Qwen(_, declaration) => standard(
+            Self::Gqa(_, declaration) => standard(
                 declaration
                     .common()
                     .static_construction()
@@ -3118,9 +3121,9 @@ impl EligibleConfig<'_> {
                     }
                 }
             }
-            Self::Qwen(args, declaration) if args.is_moe() => {
+            Self::Gqa(args, declaration) if args.is_moe() => {
                 for &layer in &args.routed_layers {
-                    let expert = crate::qwen::expert_recipes(source, declaration, layer)?;
+                    let expert = crate::gqa::expert_recipes(source, declaration, layer)?;
                     extend(
                         oi_kit_inference_checkpoint::expert::gated_product_materialization_recipes(
                             source, &expert,
@@ -3128,7 +3131,7 @@ impl EligibleConfig<'_> {
                     )?;
                 }
             }
-            Self::Qwen(_, _) => {}
+            Self::Gqa(_, _) => {}
             Self::Lfm2(declaration) => {
                 for layer in 0..declaration.definition().parameters().unit_layout().len() {
                     extend(crate::lfm2::unit_recipes(source, declaration, layer)?)?;
@@ -3371,7 +3374,7 @@ impl EligibleConfig<'_> {
             Self::K2Horizon(args, _) => {
                 crate::k2_horizon::prompt_cache_architecture_fingerprint(args)
             }
-            Self::Qwen(args, _) => crate::qwen::prompt_cache_architecture_fingerprint(args),
+            Self::Gqa(args, _) => crate::gqa::prompt_cache_architecture_fingerprint(args),
             Self::Lfm2(declaration) => {
                 crate::lfm2::prompt_cache_architecture_fingerprint(declaration.args())
             }
@@ -3464,7 +3467,7 @@ impl EligibleConfig<'_> {
             Self::Gemma2(args, _) => crate::decoder::operator_requirements(*args),
             Self::Llama(args, _) => crate::decoder::operator_requirements(*args),
             Self::Nanbeige(_, _)
-            | Self::Qwen(_, _)
+            | Self::Gqa(_, _)
             | Self::Lfm2(_)
             | Self::Lfm3(_)
             | Self::GptOss(_, _) => NeuralOperatorCapabilities::NONE,
@@ -3532,7 +3535,7 @@ impl EligibleConfig<'_> {
             Self::Nanbeige(args, declaration) => declaration.component_definition(*args),
             Self::Gemma2(args, declaration) => declaration.component_definition(*args),
             Self::K2Horizon(_, declaration) => declaration.component_definition(),
-            Self::Qwen(_, declaration) => declaration.component_definition(),
+            Self::Gqa(_, declaration) => declaration.component_definition(),
             Self::GptOss(_, declaration) => declaration.component_definition(),
             Self::Lfm2(declaration) => Ok(declaration.definition().as_ref().clone()),
             Self::Lfm3(declaration) => Ok(declaration.definition().as_ref().clone()),
@@ -3569,7 +3572,7 @@ impl EligibleConfig<'_> {
             Self::K2Horizon(_, declaration) => {
                 return Ok(declaration.common().state_layout().len());
             }
-            Self::Qwen(_, declaration) => return Ok(declaration.common().state_layout().len()),
+            Self::Gqa(_, declaration) => return Ok(declaration.common().state_layout().len()),
             Self::Lfm2(declaration) => return Ok(declaration.blocks.len()),
             Self::Lfm3(declaration) => return Ok(declaration.blocks.len()),
             Self::KimiLinear(declaration) => return Ok(declaration.blocks.len()),
@@ -3642,7 +3645,7 @@ impl EligibleConfig<'_> {
                 Ok(declaration.state_layout().clone())
             }
             Self::K2Horizon(_, declaration) => Ok(declaration.common().state_layout().clone()),
-            Self::Qwen(_, declaration) => Ok(declaration.common().state_layout().clone()),
+            Self::Gqa(_, declaration) => Ok(declaration.common().state_layout().clone()),
             Self::Lfm2(declaration) => Ok(declaration.definition().state_layout().clone()),
             Self::Lfm3(declaration) => Ok(declaration.definition().state_layout().clone()),
             Self::KimiLinear(declaration) => Ok(declaration.definition().state_layout().clone()),
@@ -3746,7 +3749,7 @@ impl EligibleConfig<'_> {
                 }
                 Ok(shapes)
             }
-            Self::Qwen(_, declaration) => {
+            Self::Gqa(_, declaration) => {
                 let mut shapes = BTreeMap::new();
                 insert_declared_linear_shapes(
                     &mut shapes,
@@ -4039,7 +4042,7 @@ impl EligibleConfig<'_> {
                             replicated_expert_topology()?,
                         )
                         .map_err(|error| error.to_string())?
-                        .ok_or("conditional routed Qwen has no declared bank")?,
+                        .ok_or("conditional routed decoder has no declared bank")?,
                     )?;
                 }
                 Ok(shapes)
@@ -4101,7 +4104,7 @@ impl EligibleConfig<'_> {
             Self::K2Horizon(_, declaration) => {
                 return Ok(declaration.common().static_construction().clone());
             }
-            Self::Qwen(_, declaration) => {
+            Self::Gqa(_, declaration) => {
                 return Ok(declaration.common().static_construction().clone());
             }
             Self::GptOss(_, declaration) => {
@@ -4158,8 +4161,8 @@ impl EligibleConfig<'_> {
             Self::K2Horizon(_, declaration) => {
                 crate::k2_horizon::parameter_description(declaration)
             }
-            Self::Qwen(_, declaration) => {
-                crate::qwen::parameter_description(declaration, ParameterEncoding::Logical)
+            Self::Gqa(_, declaration) => {
+                crate::gqa::parameter_description(declaration, ParameterEncoding::Logical)
             }
             Self::GptOss(_, declaration) => {
                 crate::gpt_oss::parameter_description(declaration, ParameterEncoding::Logical)
@@ -4772,17 +4775,17 @@ pub(crate) fn k2_horizon_replicated_text_requirements(
     )
 }
 
-pub(crate) fn qwen_replicated_text_requirements(
+pub(crate) fn gqa_replicated_text_requirements(
     inspection: &ArtifactInspection<ArtifactArchitecturePlan>,
-    args: &crate::qwen::ModelArgs,
+    args: &crate::gqa::ModelArgs,
 ) -> Result<ReplicatedTextRequirements, ReplicatedTextRequirementsError> {
     replicated_text_requirements_for_config(
         inspection,
-        EligibleConfig::Qwen(
+        EligibleConfig::Gqa(
             args,
             inspection
                 .architecture_plan()
-                .qwen_declaration(args)
+                .gqa_declaration(args)
                 .map_err(ReplicatedTextRequirementsError::InvalidArchitecture)?,
         ),
     )
@@ -5960,11 +5963,17 @@ fn safetensors_eligible_config(
             args,
             architecture.k2.clone().expect("admitted K2 scopes"),
         )),
-        SafetensorsModelConfig::Qwen(args) if !args.is_moe() => Ok(EligibleConfig::Qwen(
-            args,
-            architecture.qwen.clone().expect("admitted Qwen scopes"),
-        )),
-        SafetensorsModelConfig::Qwen(_) => Err(ReplicatedTextIneligibility::Routed),
+        SafetensorsModelConfig::Qwen(args) | SafetensorsModelConfig::Mixtral(args)
+            if !args.is_moe() =>
+        {
+            Ok(EligibleConfig::Gqa(
+                args,
+                architecture.gqa.clone().expect("admitted decoder scopes"),
+            ))
+        }
+        SafetensorsModelConfig::Qwen(_) | SafetensorsModelConfig::Mixtral(_) => {
+            Err(ReplicatedTextIneligibility::Routed)
+        }
         SafetensorsModelConfig::QwenHybrid(args) if args.vision.is_some() => {
             Err(ReplicatedTextIneligibility::CompositeInput)
         }
@@ -6072,18 +6081,20 @@ fn gguf_eligible_config(
             args,
             architecture.dense.clone().expect("admitted dense scopes"),
         )),
-        GgufModelConfig::Qwen(args)
+        GgufModelConfig::Qwen(args) | GgufModelConfig::Mixtral(args)
             if matches!(
                 architecture.architecture(),
                 GgufArchitecture::Qwen2 | GgufArchitecture::Qwen3
             ) && !args.is_moe() =>
         {
-            Ok(EligibleConfig::Qwen(
+            Ok(EligibleConfig::Gqa(
                 args,
-                architecture.qwen.clone().expect("admitted Qwen scopes"),
+                architecture.gqa.clone().expect("admitted decoder scopes"),
             ))
         }
-        GgufModelConfig::Qwen(_) => Err(ReplicatedTextIneligibility::Routed),
+        GgufModelConfig::Qwen(_) | GgufModelConfig::Mixtral(_) => {
+            Err(ReplicatedTextIneligibility::Routed)
+        }
         GgufModelConfig::QwenHybrid(args) if args.vision.is_some() => {
             Err(ReplicatedTextIneligibility::CompositeInput)
         }
@@ -6173,7 +6184,7 @@ fn ordinary_eligible_config(
         | EligibleConfig::Llama(_, _)
         | EligibleConfig::Nanbeige(_, _)
         | EligibleConfig::K2Horizon(_, _)
-        | EligibleConfig::Qwen(_, _)) => Ok(config),
+        | EligibleConfig::Gqa(_, _)) => Ok(config),
         EligibleConfig::Lfm2(_)
         | EligibleConfig::Lfm3(_)
         | EligibleConfig::KimiLinear(_)
@@ -7412,9 +7423,12 @@ pub(crate) fn partitioned_boundary_schema(
             plan.k2_declaration(args)
                 .map_err(ReplicatedTextRequirementsError::InvalidArchitecture)?,
         ),
-        (Some(SafetensorsModelConfig::Qwen(args)), None) if args.is_moe() => EligibleConfig::Qwen(
+        (
+            Some(SafetensorsModelConfig::Qwen(args) | SafetensorsModelConfig::Mixtral(args)),
+            None,
+        ) if args.is_moe() => EligibleConfig::Gqa(
             args,
-            plan.qwen_declaration(args)
+            plan.gqa_declaration(args)
                 .map_err(ReplicatedTextRequirementsError::InvalidArchitecture)?,
         ),
         (Some(SafetensorsModelConfig::QwenHybrid(args)), None)
@@ -7475,11 +7489,15 @@ pub(crate) fn partitioned_boundary_schema(
         ),
         (Some(SafetensorsModelConfig::MlaMoe(args)), None) => EligibleConfig::MlaMoe(args),
         (Some(SafetensorsModelConfig::DeepSeekV4(args)), None) => EligibleConfig::DeepSeekV4(args),
-        (None, Some(GgufModelConfig::Qwen(args))) if args.is_moe() => EligibleConfig::Qwen(
-            args,
-            plan.qwen_declaration(args)
-                .map_err(ReplicatedTextRequirementsError::InvalidArchitecture)?,
-        ),
+        (None, Some(GgufModelConfig::Qwen(args) | GgufModelConfig::Mixtral(args)))
+            if args.is_moe() =>
+        {
+            EligibleConfig::Gqa(
+                args,
+                plan.gqa_declaration(args)
+                    .map_err(ReplicatedTextRequirementsError::InvalidArchitecture)?,
+            )
+        }
         (None, Some(GgufModelConfig::GptOss(args))) => EligibleConfig::GptOss(
             args,
             plan.gpt_oss_declaration(args)
@@ -7734,7 +7752,7 @@ fn composite_execution_requirements(
                     "Qwen3-VL routed parameters have no declared bank".into(),
                 )
             })?;
-            let catalog = crate::qwen::expert_residency_catalog(
+            let catalog = crate::gqa::expert_residency_catalog(
                 recipe_source.as_ref(),
                 args.text_declaration(),
             )
@@ -7763,7 +7781,7 @@ fn composite_execution_requirements(
             })?
             .ok_or_else(|| {
                 ReplicatedTextRequirementsError::InvalidArchitecture(
-                    "conditional routed Qwen has no declared bank".into(),
+                    "conditional routed decoder has no declared bank".into(),
                 )
             })?;
             let catalog =

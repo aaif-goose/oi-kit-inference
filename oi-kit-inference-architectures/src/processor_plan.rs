@@ -677,10 +677,10 @@ impl ArtifactArchitecturePlan {
     ) -> Option<&std::sync::Arc<crate::decoder::DecoderDeclaration>> {
         self.safetensors_architecture()
             .and_then(|plan| {
-                // Qwen owns its common declaration. Catalog admission can change
+                // The grouped-query decoder owns its common declaration. Catalog admission can change
                 // lookup arithmetic, so never retain a second Arc to the old scopes.
                 plan.dense.as_ref().or_else(|| {
-                    plan.qwen
+                    plan.gqa
                         .as_ref()
                         .filter(|q| !q.args().is_moe())
                         .map(|q| q.common())
@@ -730,7 +730,7 @@ impl ArtifactArchitecturePlan {
                         source.clone(),
                         // The primary GGUF owns the text scopes, including the
                         // lookup precision and any projected weight formats.
-                        self.qwen_declaration(&source.text)?,
+                        self.gqa_declaration(&source.text)?,
                         projector
                             .qwen_vision_declaration()
                             .ok_or("missing VL vision declaration")?
@@ -750,15 +750,15 @@ impl ArtifactArchitecturePlan {
             .map_err(|e| e.to_string())
     }
 
-    pub(crate) fn qwen_declaration(
+    pub(crate) fn gqa_declaration(
         &self,
-        args: &crate::qwen::ModelArgs,
-    ) -> Result<std::sync::Arc<crate::qwen::Declaration>, String> {
+        args: &crate::gqa::ModelArgs,
+    ) -> Result<std::sync::Arc<crate::gqa::Declaration>, String> {
         let retained = self
             .safetensors_architecture()
-            .and_then(|p| p.qwen.as_ref())
-            .or_else(|| self.gguf_plan().and_then(|p| p.qwen.as_ref()))
-            .ok_or("architecture has no admitted Qwen declaration")?;
+            .and_then(|p| p.gqa.as_ref())
+            .or_else(|| self.gguf_plan().and_then(|p| p.gqa.as_ref()))
+            .ok_or("architecture has no admitted decoder declaration")?;
         if crate::decoder::Config::architecture_fingerprint(retained.args())
             == crate::decoder::Config::architecture_fingerprint(args)
         {

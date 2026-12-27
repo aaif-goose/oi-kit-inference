@@ -16,13 +16,12 @@ use oi_kit_inference_core::{
 use oi_kit_inference_runtime::StateLayout as RuntimeStateLayout;
 
 use crate::{
-    gemma4, gpt_oss, kimi_linear, lfm2, lfm3,
+    gemma4, gpt_oss,
+    gqa::ModelArgs as GqaModelArgs,
+    kimi_linear, lfm2, lfm3,
     llama::ModelArgs as LlamaModelArgs,
     nemotron_h,
-    qwen::{
-        hybrid::{HybridConfig as QwenHybridConfig, HybridLayerPolicy as QwenHybridLayerPolicy},
-        ModelArgs as QwenModelArgs, QwenVariant,
-    },
+    qwen::hybrid::{HybridConfig as QwenHybridConfig, HybridLayerPolicy as QwenHybridLayerPolicy},
 };
 use oi_kit_inference_core::attention::AttentionPolicy;
 
@@ -162,20 +161,45 @@ fn llama_spec(
     multimodal: bool,
     state: StateMemoryLayout,
 ) -> Result<Spec, CapabilityError> {
-    let context = context_from_rope(args.max_position_embeddings, args.rope_scaling.as_ref())?;
-    let layers = positive(args.num_hidden_layers, "num_hidden_layers")?;
-    if args.attention_schedule.len() != layers as usize {
+    decoder_spec(
+        context_from_rope(args.max_position_embeddings, args.rope_scaling.as_ref())?,
+        args.num_hidden_layers,
+        &args.attention_schedule,
+        multimodal,
+        state,
+    )
+}
+
+fn gqa_spec(
+    args: &GqaModelArgs,
+    multimodal: bool,
+    state: StateMemoryLayout,
+) -> Result<Spec, CapabilityError> {
+    decoder_spec(
+        context_from_rope(args.max_position_embeddings, args.rope_scaling.as_ref())?,
+        args.num_hidden_layers,
+        &args.attention_schedule,
+        multimodal,
+        state,
+    )
+}
+
+fn decoder_spec(
+    context: (Observed<u64>, Observed<u64>),
+    num_hidden_layers: i32,
+    attention_schedule: &oi_kit_inference_core::LayerSchedule<AttentionPolicy>,
+    multimodal: bool,
+    state: StateMemoryLayout,
+) -> Result<Spec, CapabilityError> {
+    let layers = positive(num_hidden_layers, "num_hidden_layers")?;
+    if attention_schedule.len() != layers as usize {
         return Err(CapabilityError::InvalidConfiguration {
             field: "attention_schedule",
-            detail: format!(
-                "has {} layers, expected {layers}",
-                args.attention_schedule.len()
-            ),
+            detail: format!("has {} layers, expected {layers}", attention_schedule.len()),
         });
     }
-    let full = args.attention_schedule.full_layer_count() as u64;
-    let sliding = args
-        .attention_schedule
+    let full = attention_schedule.full_layer_count() as u64;
+    let sliding = attention_schedule
         .sliding_windows()
         .into_iter()
         .map(|(window, layers)| SlidingWindowLayerCount {
@@ -217,66 +241,6 @@ fn llama_spec(
         },
         state,
     ))
-}
-
-fn qwen_spec(
-    args: &QwenModelArgs,
-    multimodal: bool,
-    state: StateMemoryLayout,
-) -> Result<Spec, CapabilityError> {
-    let mut spec = llama_spec(
-        &LlamaModelArgs {
-            model_type: args.model_type.clone(),
-            hidden_size: args.hidden_size,
-            num_hidden_layers: args.num_hidden_layers,
-            intermediate_size: args.intermediate_size,
-            num_attention_heads: args.num_attention_heads,
-            rms_norm_eps: args.rms_norm_eps,
-            vocab_size: args.vocab_size,
-            num_key_value_heads: args.num_key_value_heads,
-            max_position_embeddings: args.max_position_embeddings,
-            rope_theta: args.rope_theta,
-            packed_activation_dots: false,
-            rotary_arithmetic: oi_kit_inference_nn::RotaryArithmetic::Native,
-            attention_arithmetic: oi_kit_inference_nn::AttentionArithmetic::Fused,
-            rope_traditional: false,
-            head_dim: args.head_dim,
-            tie_word_embeddings: args.tie_word_embeddings,
-            attention_bias: args.variant == QwenVariant::Qwen2,
-            mlp_bias: false,
-            rope_scaling: args.rope_scaling.clone(),
-            rope_frequency_factors: None,
-            attention_schedule: args.attention_schedule.clone(),
-            quantization: None,
-            quantized_weights: None,
-            quantized_weight_configs: None,
-        },
-        multimodal,
-        state,
-    )?;
-    let full_layers = args.attention_schedule.full_layer_count() as u64;
-    let sliding = args
-        .attention_schedule
-        .sliding_windows()
-        .into_iter()
-        .map(|(window, layers)| SlidingWindowLayerCount {
-            window: u64::from(window.get()),
-            layers: layers as u64,
-        })
-        .collect::<Vec<_>>();
-    if !sliding.is_empty() {
-        spec.2 = if full_layers == 0 && sliding.len() == 1 {
-            CacheStateStrategy::SlidingKv {
-                window: sliding[0].window,
-            }
-        } else {
-            CacheStateStrategy::MixedKv {
-                full_layers,
-                sliding: sliding.clone(),
-            }
-        };
-    }
-    Ok(spec)
 }
 
 fn muse_spec(args: &crate::muse::DecoderConfig) -> Result<Spec, CapabilityError> {
@@ -1116,8 +1080,11 @@ pub fn k2_horizon(
     ))
 }
 
-/// Derives Qwen text capabilities from normalized architecture policy.
-pub fn qwen(declaration: &crate::qwen::Declaration) -> Result<CapabilityEstimate, CapabilityError> {
+/// Qwen text capability projection.
+pub use gqa as qwen;
+
+/// Derives grouped-query decoder capabilities from normalized architecture policy.
+pub fn gqa(declaration: &crate::gqa::Declaration) -> Result<CapabilityEstimate, CapabilityError> {
     let args = declaration.args();
     let state = state_memory_layout_from_layout(
         declaration.common().state_layout().clone(),
@@ -1131,7 +1098,7 @@ pub fn qwen(declaration: &crate::qwen::Declaration) -> Result<CapabilityEstimate
     )?;
     Ok(finish(
         args.model_type.clone(),
-        qwen_spec(args, false, state)?,
+        gqa_spec(args, false, state)?,
     ))
 }
 
@@ -1148,7 +1115,7 @@ pub fn qwen_vl(
     )?;
     Ok(finish(
         args.effective_model_type().into(),
-        qwen_spec(&args.text, true, state)?,
+        gqa_spec(&args.text, true, state)?,
     ))
 }
 

@@ -270,7 +270,9 @@ struct TemplateKwargs<'defaults, 'overrides> {
 #[derive(Serialize)]
 struct TemplateContext<'a, M> {
     messages: M,
-    tools: &'a [serde_json::Value],
+    // Templates can distinguish absent tools from an explicitly empty list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<&'a [serde_json::Value]>,
     documents: &'a [Document],
     #[serde(skip_serializing_if = "Option::is_none")]
     add_generation_prompt: Option<bool>,
@@ -440,7 +442,7 @@ impl Tokenizer {
         let template = select_chat_template(&mut self.env, model_template, tools, model_id, None)?;
         let inputs = minijinja::Value::from(Serde(TemplateContext {
             messages,
-            tools: tools.unwrap_or_default(),
+            tools,
             documents: &[],
             add_generation_prompt: None,
             defaults: Some(&self.template_kwargs),
@@ -779,7 +781,7 @@ where
         .map(|messages| {
             Ok(template.render(Serde(TemplateContext {
                 messages: messages.as_ref(),
-                tools: tools.unwrap_or_default(),
+                tools,
                 documents: &[],
                 add_generation_prompt: Some(add_generation_prompt),
                 defaults: template_kwargs.defaults,
@@ -926,7 +928,7 @@ where
 
         let mut rendered_chat = template.render(Serde(TemplateContext {
             messages,
-            tools: tools.unwrap_or_default(),
+            tools,
             documents: documents.unwrap_or_default(),
             add_generation_prompt: Some(add_generation_prompt),
             defaults: template_kwargs.defaults,

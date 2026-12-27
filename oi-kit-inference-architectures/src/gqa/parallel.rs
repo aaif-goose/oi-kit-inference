@@ -1,4 +1,4 @@
-//! Semantic tensor-parallel placement for Qwen decoder blocks.
+//! Semantic tensor-parallel placement for decoder blocks.
 
 use oi_kit_inference_runtime::ParallelPlanError;
 
@@ -20,7 +20,7 @@ pub fn parameter_description(
         if !args.is_routed_layer(layer) {
             return Ok(None);
         }
-        let root = format!("{}.layers.{layer}.mlp", args.parameter_root);
+        let root = args.feed_forward_root(layer);
         Ok(Some(crate::decoder::RoutedBlockParameters {
             selector_name: format!("{root}.gate"),
             bank_name: format!("{root}.experts.intermediate"),
@@ -29,7 +29,7 @@ pub fn parameter_description(
     })
 }
 
-/// Derives rank-local Qwen construction geometry from a semantic placement plan.
+/// Derives rank-local construction geometry from a semantic placement plan.
 pub fn local_block_args(
     args: &ModelArgs,
     bank: Option<&oi_kit_inference_nn::GroupedGatedProductSpec>,
@@ -50,20 +50,20 @@ pub fn local_block_args(
     let query = tensor("self_attn.q_proj")?;
     let key = tensor("self_attn.k_proj")?;
     let query_width = i32::try_from(*query.local_shape().first().ok_or_else(|| {
-        ParallelPlanError::InvalidTensor("local Qwen query projection is scalar".into())
+        ParallelPlanError::InvalidTensor("local query projection is scalar".into())
     })?)
-    .map_err(|_| ParallelPlanError::InvalidTensor("local Qwen query width exceeds i32".into()))?;
+    .map_err(|_| ParallelPlanError::InvalidTensor("local query width exceeds i32".into()))?;
     let key_width = i32::try_from(*key.local_shape().first().ok_or_else(|| {
-        ParallelPlanError::InvalidTensor("local Qwen key projection is scalar".into())
+        ParallelPlanError::InvalidTensor("local key projection is scalar".into())
     })?)
-    .map_err(|_| ParallelPlanError::InvalidTensor("local Qwen key width exceeds i32".into()))?;
+    .map_err(|_| ParallelPlanError::InvalidTensor("local key width exceeds i32".into()))?;
     if query_width <= 0
         || key_width <= 0
         || query_width % args.head_dim != 0
         || key_width % args.head_dim != 0
     {
         return Err(ParallelPlanError::InvalidTensor(format!(
-            "local Qwen attention widths q={query_width}, k={key_width} split head dimension {}",
+            "local attention widths q={query_width}, k={key_width} split head dimension {}",
             args.head_dim
         )));
     }
@@ -71,8 +71,8 @@ pub fn local_block_args(
     local.num_attention_heads = query_width / args.head_dim;
     local.num_key_value_heads = key_width / args.head_dim;
     if args.is_routed_layer(layer) {
-        let bank = bank
-            .ok_or_else(|| ParallelPlanError::InvalidGroup("missing declared Qwen bank".into()))?;
+        let bank =
+            bank.ok_or_else(|| ParallelPlanError::InvalidGroup("missing declared bank".into()))?;
         let declared = bank
             .packed_parameters()
             .map_err(|error| ParallelPlanError::InvalidGroup(error.to_string()))?;
@@ -85,42 +85,44 @@ pub fn local_block_args(
                 ))
             })?;
         let fused_width = *gate_up.local_shape().get(1).ok_or_else(|| {
-            ParallelPlanError::InvalidTensor(
-                "local Qwen expert gate/up tensor has rank below 2".into(),
-            )
+            ParallelPlanError::InvalidTensor("local expert gate/up tensor has rank below 2".into())
         })?;
         if !fused_width.is_multiple_of(2) {
             return Err(ParallelPlanError::InvalidTensor(format!(
-                "local Qwen expert gate/up width {fused_width} is not even"
+                "local expert gate/up width {fused_width} is not even"
             )));
         }
         local.moe_intermediate_size = i32::try_from(fused_width / 2).map_err(|_| {
-            ParallelPlanError::InvalidTensor("local Qwen expert width exceeds i32".into())
+            ParallelPlanError::InvalidTensor("local expert width exceeds i32".into())
         })?;
+        if args.is_mixtral() {
+            // Mixtral has only routed layers and a single intermediate width.
+            local.intermediate_size = local.moe_intermediate_size;
+        }
         if local.moe_intermediate_size <= 0 {
             return Err(ParallelPlanError::InvalidTensor(
-                "local Qwen expert width must be positive".into(),
+                "local expert width must be positive".into(),
             ));
         }
     } else {
         let gate = tensor("mlp.gate_proj")?;
         local.intermediate_size = i32::try_from(*gate.local_shape().first().ok_or_else(|| {
-            ParallelPlanError::InvalidTensor("local Qwen gate projection is scalar".into())
+            ParallelPlanError::InvalidTensor("local gate projection is scalar".into())
         })?)
-        .map_err(|_| ParallelPlanError::InvalidTensor("local Qwen MLP width exceeds i32".into()))?;
+        .map_err(|_| ParallelPlanError::InvalidTensor("local MLP width exceeds i32".into()))?;
         if local.intermediate_size <= 0 {
             return Err(ParallelPlanError::InvalidTensor(
-                "local Qwen MLP width must be positive".into(),
+                "local MLP width must be positive".into(),
             ));
         }
     }
     Ok(local)
 }
 
-/// Complete rank-local geometry for the canonical neutral Qwen text model.
+/// Complete rank-local geometry for the canonical neutral text model.
 pub type LocalGeometry = crate::decoder::LocalGeometry<ModelArgs>;
 
-/// Derives Qwen unit, vocabulary, and state geometry from one typed plan.
+/// Derives decoder unit, vocabulary, and state geometry from one typed plan.
 pub fn local_geometry(
     declaration: &super::Declaration,
     layout: &oi_kit_inference_runtime::LocalModelLayout,
@@ -155,7 +157,7 @@ pub fn partition_local_routed_geometry(
     let args = declaration.args();
     if !args.is_moe() {
         return Err(ParallelPlanError::InvalidGroup(
-            "partition-local routed Qwen geometry requires Qwen3-MoE".into(),
+            "partition-local expert geometry requires a routed decoder".into(),
         ));
     }
     validate_routed_realization(declaration, layout, topology, realization)?;
@@ -197,7 +199,9 @@ fn validate_routed_realization(
     let global_experts = banks
         .values()
         .next()
-        .ok_or_else(|| ParallelPlanError::InvalidGroup("routed Qwen has no declared banks".into()))?
+        .ok_or_else(|| {
+            ParallelPlanError::InvalidGroup("routed decoder has no declared banks".into())
+        })?
         .group_count() as usize;
     let expected_local = oi_kit_inference_core::balanced_contiguous_range(
         global_experts,
@@ -213,12 +217,12 @@ fn validate_routed_realization(
         || realization.local_global_group_indices() != expected_local
     {
         return Err(ParallelPlanError::InvalidGroup(
-            "selected routed Qwen expert ownership differs from the Cartesian rank".into(),
+            "selected routed expert ownership differs from the Cartesian rank".into(),
         ));
     }
     if realization.unit_specs().len() != banks.len() {
         return Err(ParallelPlanError::InvalidGroup(
-            "selected routed Qwen realization unit schedule drifted".into(),
+            "selected routed decoder realization unit schedule drifted".into(),
         ));
     }
     let local_count = i32::try_from(expected_local.len())
@@ -241,7 +245,7 @@ fn validate_routed_realization(
             != Some(&expected)
         {
             return Err(ParallelPlanError::InvalidGroup(format!(
-                "selected routed Qwen bank declaration drifted at unit {layer}"
+                "selected routed bank declaration drifted at unit {layer}"
             )));
         }
     }

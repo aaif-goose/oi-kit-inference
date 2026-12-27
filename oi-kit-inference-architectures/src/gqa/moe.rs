@@ -1,4 +1,4 @@
-//! Qwen dense and routed gated-product feed-forward policy.
+//! Dense and routed gated-product feed-forward layers.
 
 use std::collections::BTreeMap;
 
@@ -54,7 +54,7 @@ impl oi_kit_inference_nn::DeclareLogicalParameters for FeedForwardParameters {
     }
 }
 
-/// Qwen3 top-k router and packed expert bank.
+/// Softmax top-k router and packed expert bank.
 #[derive(Debug, Clone, Parameterized)]
 #[parameterized(tensor = "B::Tensor")]
 pub struct RoutedGatedProduct<B: GroupedNeuralBackend> {
@@ -68,7 +68,7 @@ pub struct RoutedGatedProduct<B: GroupedNeuralBackend> {
 }
 
 impl<B: GroupedNeuralBackend> RoutedGatedProduct<B> {
-    /// Builds one unloaded Qwen3-MoE feed-forward block.
+    /// Builds one unloaded routed feed-forward block.
     pub fn new(
         args: &ModelArgs,
         layer: usize,
@@ -86,7 +86,7 @@ impl<B: GroupedNeuralBackend> RoutedGatedProduct<B> {
     ) -> Result<Self, Error> {
         if !local.is_moe() {
             return Err(Error::backend(
-                "partitioned routed Qwen construction requires Qwen3-MoE",
+                "partitioned routed construction requires a routed decoder",
             ));
         }
         Self::from_spec(
@@ -137,18 +137,16 @@ pub(crate) fn routed_spec(
     layer: usize,
 ) -> Result<oi_kit_inference_nn::RoutedGatedProductSpec, Error> {
     if !args.is_routed_layer(layer) {
-        return Err(Error::backend(
-            "routed Qwen declaration requires Qwen3-MoE args",
-        ));
+        return Err(Error::backend("expert banks require a routed decoder"));
     }
     args.validate().map_err(Error::invalid_input_source)?;
     let layers = usize::try_from(args.num_hidden_layers).map_err(Error::backend)?;
     if layer >= layers {
         return Err(Error::backend(format!(
-            "Qwen expert layer {layer} is outside {layers} declared layers"
+            "expert layer {layer} is outside {layers} declared layers"
         )));
     }
-    let prefix = format!("{}.layers.{layer}.mlp", args.parameter_root);
+    let prefix = args.feed_forward_root(layer);
     let router_name = format!("{prefix}.gate.weight");
     let selector = TopKGroupSelectorSpec::new(
         args.hidden_size,
@@ -164,7 +162,7 @@ pub(crate) fn routed_spec(
         scores: oi_kit_inference_nn::RoutingPrecision::Float32,
         coefficients: oi_kit_inference_nn::RoutingPrecision::Input,
     });
-    let experts_prefix = format!("{}.layers.{layer}.mlp.experts", args.parameter_root);
+    let experts_prefix = format!("{prefix}.experts");
     let gate_up_name = format!("{experts_prefix}.gate_up_proj");
     let down_name = format!("{experts_prefix}.down_proj");
     let experts = GroupedGatedProductSpec::new(
@@ -212,7 +210,7 @@ pub fn expert_realization_plan(
     let global_experts = banks
         .values()
         .next()
-        .ok_or_else(|| Error::backend("routed Qwen has no declared expert banks"))?
+        .ok_or_else(|| Error::backend("routed decoder has no declared expert banks"))?
         .group_count() as usize;
     let local_experts = i32::try_from(
         oi_kit_inference_core::balanced_contiguous_range(
@@ -307,13 +305,13 @@ impl<
     }
 }
 
-/// One Qwen feed-forward policy used by the single decoder block type.
+/// Dense or routed feed-forward policy for the shared decoder block.
 #[derive(Debug, Clone, Parameterized)]
 #[parameterized(tensor = "B::Tensor")]
 pub enum FeedForward<B: GroupedNeuralBackend> {
     /// Dense SwiGLU used by Qwen2 and dense Qwen3.
     Dense(Mlp<B>),
-    /// Top-k routed gated-product used by Qwen3-MoE.
+    /// Top-k routed gated-product used by Mixtral and Qwen3-MoE.
     Routed(RoutedGatedProduct<B>),
 }
 
@@ -653,17 +651,17 @@ impl FeedForwardParameters {
                     spec.with_intermediate_dimensions(local.intermediate_size)?,
                 )),
                 _ => Err(Error::backend(
-                    "Qwen projection declaration changes its equation",
+                    "projection declaration changes its equation",
                 )),
             };
         }
         if global.is_routed_layer(layer) {
             return Err(Error::backend(
-                "routed Qwen requires retained projection declarations",
+                "routed layers require retained projection declarations",
             ));
         }
         Ok(Self::Dense(dense.cloned().ok_or_else(|| {
-            Error::backend("dense Qwen requires retained feed-forward slots")
+            Error::backend("dense layers require retained feed-forward slots")
         })?))
     }
 }

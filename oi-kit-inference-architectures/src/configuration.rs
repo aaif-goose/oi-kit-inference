@@ -425,6 +425,8 @@ pub enum ModelKind {
     NemotronH,
     /// Nemotron-Labs-Diffusion shared text backbone and optional Pixtral context.
     NemotronLabsDiffusion,
+    /// Mixtral sparse grouped-query decoder.
+    Mixtral,
     /// Causal Mistral and Ministral decoders with a Pixtral tower.
     Mistral3,
     /// Moshi-family realtime speech architecture, including PersonaPlex.
@@ -468,7 +470,7 @@ impl<'de> Deserialize<'de> for ModelKind {
 
 impl ModelKind {
     /// Every architecture family implemented by this crate.
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 32] = [
         Self::DeepSeekV3,
         Self::Glm4MoeLite,
         Self::DeepSeekV4,
@@ -490,6 +492,7 @@ impl ModelKind {
         Self::Lfm3Vl,
         Self::NemotronH,
         Self::NemotronLabsDiffusion,
+        Self::Mixtral,
         Self::Mistral3,
         Self::Moshi,
         Self::VoiceChat,
@@ -526,6 +529,7 @@ impl ModelKind {
             Self::Lfm3Vl => "lfm3_vl",
             Self::NemotronH => "nemotron_h",
             Self::NemotronLabsDiffusion => "nemotron_labs_diffusion",
+            Self::Mixtral => "mixtral",
             Self::Mistral3 => "mistral3",
             Self::Moshi => "moshi",
             Self::VoiceChat => "nemotron_voicechat",
@@ -550,7 +554,7 @@ impl ModelKind {
             Self::Inkling | Self::Inkling2Loop => &["thinkingmachines"],
             Self::K2Horizon => &["IFM"],
             Self::KimiLinear => &["moonshotai"],
-            Self::Mistral3 => &["mistralai"],
+            Self::Mixtral | Self::Mistral3 => &["mistralai"],
             Self::Llama => &["meta-llama", "mistralai", "microsoft", "HuggingFaceTB"],
             Self::Nanbeige => &["Nanbeige"],
             Self::MuseGlimmer | Self::MuseSpark => &["meta-models"],
@@ -614,6 +618,7 @@ impl ModelKind {
             "lfm3_audio" => Ok(Self::Lfm3Audio),
             "lfm3_vl" => Ok(Self::Lfm3Vl),
             "nemotron_h" => Ok(Self::NemotronH),
+            "mixtral" => Ok(Self::Mixtral),
             "mistral3" | "ministral3" => Ok(Self::Mistral3),
             "nemotron_labs_diffusion" | "nemotron_labs_diffusion_vlm" => {
                 Ok(Self::NemotronLabsDiffusion)
@@ -764,6 +769,7 @@ impl GgufArchitecture {
             Self::Inkling2Loop => ModelKind::Inkling2Loop,
             Self::DiffusionGemma => ModelKind::DiffusionGemma,
             Self::Gemma4 => ModelKind::Gemma4,
+            Self::Llama if matches!(model, GgufModelConfig::Mixtral(_)) => ModelKind::Mixtral,
             Self::Llama | Self::Mistral | Self::Phi3 => ModelKind::Llama,
             Self::Nanbeige => ModelKind::Nanbeige,
             Self::Gemma2 => ModelKind::Gemma2,
@@ -1113,8 +1119,10 @@ pub enum SafetensorsModelConfig {
     Moshi(crate::moshi::MoshiConfig),
     /// Complete coupled realtime speech geometry.
     VoiceChat(crate::voicechat::config::VoiceChatConfig),
+    /// Mixtral decoder geometry.
+    Mixtral(crate::gqa::ModelArgs),
     /// Qwen2/Qwen3 family geometry.
-    Qwen(crate::qwen::ModelArgs),
+    Qwen(crate::gqa::ModelArgs),
     /// Qwen hybrid-family geometry.
     QwenHybrid(crate::qwen::hybrid::ParsedHybridConfig),
     /// Retained Flash-Next parameter ownership and exact SafeTensors encoding policy.
@@ -1142,7 +1150,7 @@ pub struct SafetensorsArchitecturePlan {
     pub(crate) nemotron: Option<std::sync::Arc<crate::nemotron_h::Declaration>>,
     pub(crate) dense: Option<std::sync::Arc<crate::decoder::DecoderDeclaration>>,
     pub(crate) gpt_oss: Option<std::sync::Arc<crate::gpt_oss::Declaration>>,
-    pub(crate) qwen: Option<std::sync::Arc<crate::qwen::Declaration>>,
+    pub(crate) gqa: Option<std::sync::Arc<crate::gqa::Declaration>>,
     pub(crate) k2: Option<std::sync::Arc<crate::k2_horizon::Declaration>>,
     pub(crate) vl: Option<std::sync::Arc<crate::qwen::vl::Declaration>>,
 }
@@ -1186,8 +1194,10 @@ pub enum GgufModelConfig {
     NemotronH(crate::nemotron_h::ModelArgs),
     /// Complete coupled realtime speech geometry.
     VoiceChat(crate::voicechat::config::VoiceChatConfig),
+    /// Mixtral decoder geometry.
+    Mixtral(crate::gqa::ModelArgs),
     /// Qwen2/Qwen3 family geometry, including Qwen3-VL text checkpoints.
-    Qwen(crate::qwen::ModelArgs),
+    Qwen(crate::gqa::ModelArgs),
     /// Qwen hybrid-family geometry.
     QwenHybrid(crate::qwen::hybrid::ParsedHybridConfig),
     /// Exact Flash-Next header, representations and target geometry.
@@ -1217,7 +1227,7 @@ impl SafetensorsModelConfig {
             Self::Lfm2(args) => args.num_experts > 0,
             Self::Lfm3(_) | Self::Lfm3Vl(_) => false,
             Self::NemotronH(args) => args.n_routed_experts > 0,
-            Self::Qwen(args) => args.is_moe(),
+            Self::Qwen(args) | Self::Mixtral(args) => args.is_moe(),
             Self::QwenHybrid(args) => args.text.num_experts > 0,
             Self::QwenVl(args) => args.text.num_experts > 0,
             Self::Qwen4Exp(config, _) => config.experts.count > 0,
@@ -1244,7 +1254,7 @@ impl GgufModelConfig {
             Self::Gemma2(_) | Self::Llama(_) | Self::Nanbeige(_) | Self::VoiceChat(_) => false,
             Self::Muse(args) => args.num_experts > 0,
             Self::NemotronH(args) => args.n_routed_experts > 0,
-            Self::Qwen(args) => args.is_moe(),
+            Self::Qwen(args) | Self::Mixtral(args) => args.is_moe(),
             Self::QwenHybrid(args) => args.text.num_experts > 0,
             Self::Qwen4Exp(plan) => plan.text_plan().config().experts.count > 0,
         }
@@ -1268,7 +1278,7 @@ pub struct GgufArchitecturePlan {
     pub(crate) nemotron: Option<std::sync::Arc<crate::nemotron_h::Declaration>>,
     pub(crate) dense: Option<std::sync::Arc<crate::decoder::DecoderDeclaration>>,
     pub(crate) gpt_oss: Option<std::sync::Arc<crate::gpt_oss::Declaration>>,
-    pub(crate) qwen: Option<std::sync::Arc<crate::qwen::Declaration>>,
+    pub(crate) gqa: Option<std::sync::Arc<crate::gqa::Declaration>>,
     pub(crate) k2: Option<std::sync::Arc<crate::k2_horizon::Declaration>>,
 }
 
@@ -1403,7 +1413,7 @@ impl GgufArchitecturePlan {
         nemotron: Option<std::sync::Arc<crate::nemotron_h::Declaration>>,
         dense: Option<std::sync::Arc<crate::decoder::DecoderDeclaration>>,
         gpt_oss: Option<std::sync::Arc<crate::gpt_oss::Declaration>>,
-        qwen: Option<std::sync::Arc<crate::qwen::Declaration>>,
+        gqa: Option<std::sync::Arc<crate::gqa::Declaration>>,
         k2: Option<std::sync::Arc<crate::k2_horizon::Declaration>>,
     ) -> Self {
         Self {
@@ -1419,7 +1429,7 @@ impl GgufArchitecturePlan {
             nemotron,
             dense,
             gpt_oss,
-            qwen,
+            gqa,
             k2,
         }
     }
@@ -1733,7 +1743,7 @@ impl SafetensorsArchitecturePlan {
                     nemotron: nemotron.clone(),
                     dense: None,
                     gpt_oss: None,
-                    qwen: None,
+                    gqa: None,
                     k2: None,
                     vl: None,
                 };
@@ -1763,7 +1773,7 @@ impl SafetensorsArchitecturePlan {
                 nemotron,
                 dense: None,
                 gpt_oss: None,
-                qwen: None,
+                gqa: None,
                 k2: None,
                 vl: None,
             },
@@ -1897,7 +1907,7 @@ impl SafetensorsArchitecturePlan {
         let eager = eligible && precision != Some(DenseActivationPrecision::Float32);
         match &mut self.model {
             SafetensorsModelConfig::Qwen(args) => {
-                let packed = crate::qwen::resolve_mlx_catalog(args, source, tensors)
+                let packed = crate::gqa::resolve_mlx_catalog(args, source, tensors)
                     .map_err(ArtifactError::InvalidArchitecturePlan)?;
                 if let Some(resolved) = packed {
                     *args = resolved;
@@ -1906,11 +1916,11 @@ impl SafetensorsArchitecturePlan {
                 } else {
                     return Ok(());
                 }
-                let declaration = crate::qwen::Declaration::new(args.clone())
+                let declaration = crate::gqa::Declaration::new(args.clone())
                     .map_err(|error| invalid_configuration(self.kind, error))?;
-                self.checkpoint = crate::qwen::safetensors_plan(&declaration, true)
+                self.checkpoint = crate::gqa::safetensors_plan(&declaration, true)
                     .map_err(ArtifactError::InvalidArchitecturePlan)?;
-                self.qwen = Some(std::sync::Arc::new(declaration));
+                self.gqa = Some(std::sync::Arc::new(declaration));
             }
             SafetensorsModelConfig::Lfm2(args) if eager => {
                 args.eager_bf16 = true;
@@ -2074,8 +2084,10 @@ impl SafetensorsArchitecturePlan {
                     std::sync::Arc::make_mut(decoder).set_f32_lookup();
                 }
             }
-            SafetensorsModelConfig::Qwen(args) if !args.is_moe() && !args.eager_bf16 => {
-                let text = self.qwen.as_mut().expect("admitted Qwen scopes");
+            SafetensorsModelConfig::Qwen(args) | SafetensorsModelConfig::Mixtral(args)
+                if args.is_mixtral() || (!args.is_moe() && !args.eager_bf16) =>
+            {
+                let text = self.gqa.as_mut().expect("admitted grouped-query scopes");
                 if bf16_lookup(text.common().static_construction())? {
                     std::sync::Arc::make_mut(text).set_f32_lookup();
                 }
@@ -2704,7 +2716,10 @@ fn resolve_safetensors_architecture(
         ModelKind::K2Horizon => crate::k2_horizon::model_args_from_config_value(json)
             .map(SafetensorsModelConfig::K2Horizon)
             .map_err(|error| invalid_configuration(kind, error)),
-        ModelKind::Qwen2 | ModelKind::Qwen3 => crate::qwen::model_args_from_config_value(json)
+        ModelKind::Mixtral => crate::gqa::model_args_from_config_value(json)
+            .map(SafetensorsModelConfig::Mixtral)
+            .map_err(|error| invalid_configuration(kind, error)),
+        ModelKind::Qwen2 | ModelKind::Qwen3 => crate::gqa::model_args_from_config_value(json)
             .map(SafetensorsModelConfig::Qwen)
             .map_err(|error| invalid_configuration(kind, error)),
         ModelKind::Qwen4Exp => crate::qwen4_exp::config::Config::from_json(json)
@@ -2774,8 +2789,10 @@ fn resolve_safetensors_architecture(
     .transpose()
     .map_err(|e| invalid_configuration(kind, e))?
     .map(std::sync::Arc::new);
-    let qwen = match &model {
-        SafetensorsModelConfig::Qwen(args) => Some(crate::qwen::Declaration::new(args.clone())),
+    let gqa = match &model {
+        SafetensorsModelConfig::Qwen(args) | SafetensorsModelConfig::Mixtral(args) => {
+            Some(crate::gqa::Declaration::new(args.clone()))
+        }
         _ => None,
     }
     .transpose()
@@ -2894,9 +2911,12 @@ fn resolve_safetensors_architecture(
             crate::k2_horizon::safetensors_plan(k2.as_deref().expect("admitted K2 scopes"))
                 .map_err(|error| invalid_configuration(kind, error))?
         }
-        SafetensorsModelConfig::Qwen(_) => {
-            crate::qwen::safetensors_plan(qwen.as_deref().expect("admitted Qwen declaration"), true)
-                .map_err(|error| invalid_configuration(kind, error))?
+        SafetensorsModelConfig::Qwen(_) | SafetensorsModelConfig::Mixtral(_) => {
+            crate::gqa::safetensors_plan(
+                gqa.as_deref().expect("admitted decoder declaration"),
+                true,
+            )
+            .map_err(|error| invalid_configuration(kind, error))?
         }
         SafetensorsModelConfig::QwenHybrid(args) => {
             crate::qwen::hybrid::composite_safetensors_plan(args)
@@ -2926,7 +2946,7 @@ fn resolve_safetensors_architecture(
         nemotron,
         dense,
         gpt_oss,
-        qwen,
+        gqa,
         k2,
         vl,
         qwen4_exp_target: None,

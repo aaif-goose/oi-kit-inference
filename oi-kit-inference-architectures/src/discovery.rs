@@ -76,7 +76,7 @@ impl ArtifactArchitecturePlan {
                 &mut graph,
                 projector.model(),
                 primary.model(),
-                primary.qwen.as_deref(),
+                primary.gqa.as_deref(),
             );
             return graph;
         }
@@ -105,12 +105,14 @@ impl ArtifactArchitecturePlan {
                         .expect("admitted K2 declaration")
                         .as_ref(),
                 ),
-                SafetensorsModelConfig::Qwen(c) => families::qwen(
-                    &mut graph,
-                    self.qwen_declaration(c)
-                        .expect("admitted Qwen declaration")
-                        .as_ref(),
-                ),
+                SafetensorsModelConfig::Qwen(c) | SafetensorsModelConfig::Mixtral(c) => {
+                    families::gqa(
+                        &mut graph,
+                        self.gqa_declaration(c)
+                            .expect("admitted decoder declaration")
+                            .as_ref(),
+                    )
+                }
                 SafetensorsModelConfig::GptOss(c) => families::gpt_oss(
                     &mut graph,
                     self.gpt_oss_declaration(c)
@@ -169,10 +171,10 @@ impl ArtifactArchitecturePlan {
                         .expect("admitted K2 declaration")
                         .as_ref(),
                 ),
-                GgufModelConfig::Qwen(c) => families::qwen(
+                GgufModelConfig::Qwen(c) | GgufModelConfig::Mixtral(c) => families::gqa(
                     &mut graph,
-                    self.qwen_declaration(c)
-                        .expect("admitted Qwen declaration")
+                    self.gqa_declaration(c)
+                        .expect("admitted decoder declaration")
                         .as_ref(),
                 ),
                 GgufModelConfig::GptOss(c) => families::gpt_oss(

@@ -30,6 +30,7 @@
     "lfm3-vl-safetensors-bf16",
     "phi4-safetensors-bf16",
     "pixtral-safetensors-bf16",
+    "mixtral-safetensors-bf16",
     "moshi-safetensors-bf16",
     "muse-glimmer-text-safetensors-bf16",
     "muse-spark-gguf-bf16",
@@ -19614,6 +19615,58 @@
       ]
     },
     {
+      "id": "mixtral-safetensors-bf16",
+      "family": "mixtral",
+      "profile": "mixtral-v0-1",
+      "format": "safetensors",
+      "quantization": "BF16",
+      "recipe": "mixtral-bf16",
+      "reference_inputs": ["text"],
+      "tags": [
+        "storage-text",
+        "ring-loopback",
+        "mixtral-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "official",
+          "repository": "mistralai/Mixtral-8x7B-v0.1",
+          "revision": "fc7ac94680e38d7348cfa806e51218e6273104b0",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json"
+          ]
+        },
+        {
+          "publisher": "official",
+          "repository": "mistralai/Mixtral-8x7B-Instruct-v0.1",
+          "revision": "602298b38fe326f77cfaa480a57cd0494aaf3bfb",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json"
+          ]
+        },
+        {
+          "publisher": "official",
+          "repository": "mistralai/Mixtral-8x22B-v0.1",
+          "revision": "e1cd34ff1747406fb2277635ed25242803009bc2",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json"
+          ]
+        },
+        {
+          "publisher": "official",
+          "repository": "mistralai/Mixtral-8x22B-Instruct-v0.1",
+          "revision": "cc88a6cc19fbd17d9f1c0ee0b0d70a748dce698d",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json"
+          ]
+        }
+      ]
+    },
+    {
       "id": "qwen3-moe-safetensors-bf16",
       "family": "qwen3",
       "profile": "qwen3-moe-split-experts",
@@ -27135,6 +27188,104 @@
           "revision": "41e8a94d15d62070b36cf4553a0250717ecf46b8",
           "files": [
             "gpt-oss-20b-MXFP4.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "mixtral-gguf-q4-k-m",
+      "family": "mixtral",
+      "profile": "mixtral-v0-1",
+      "format": "gguf",
+      "quantization": "Q4_K_M",
+      "recipe": "mixtral-gguf-q4-k-m",
+      "reference_inputs": ["text"],
+      "tags": [
+        "ring-loopback",
+        "ring-pipeline",
+        "mixtral-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "official",
+          "repository": "mistralai/Mixtral-8x7B-v0.1",
+          "revision": "fc7ac94680e38d7348cfa806e51218e6273104b0",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json"
+          ]
+        },
+        {
+          "publisher": "official",
+          "repository": "mistralai/Mixtral-8x7B-Instruct-v0.1",
+          "revision": "602298b38fe326f77cfaa480a57cd0494aaf3bfb",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "mixtral-gguf-individual-q2-k",
+      "family": "mixtral",
+      "profile": "mixtral-v0-1-individual",
+      "format": "gguf",
+      "quantization": "Q2_K",
+      "recipe": "mixtral-gguf-individual-q2-k",
+      "reference_inputs": ["text"],
+      "tags": [
+        "mixtral-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "official",
+          "repository": "mistralai/Mixtral-8x7B-v0.1",
+          "revision": "fc7ac94680e38d7348cfa806e51218e6273104b0",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json"
+          ]
+        },
+        {
+          "publisher": "official",
+          "repository": "mistralai/Mixtral-8x7B-Instruct-v0.1",
+          "revision": "602298b38fe326f77cfaa480a57cd0494aaf3bfb",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "mixtral-gguf-q2-k",
+      "family": "mixtral",
+      "profile": "mixtral-v0-1",
+      "format": "gguf",
+      "quantization": "Q2_K",
+      "recipe": "mixtral-gguf-q2-k",
+      "reference_inputs": ["text"],
+      "tags": [
+        "mixtral-checkpoint"
+      ],
+      "sources": [
+        {
+          "publisher": "official",
+          "repository": "mistralai/Mixtral-8x22B-v0.1",
+          "revision": "e1cd34ff1747406fb2277635ed25242803009bc2",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json"
+          ]
+        },
+        {
+          "publisher": "official",
+          "repository": "mistralai/Mixtral-8x22B-Instruct-v0.1",
+          "revision": "cc88a6cc19fbd17d9f1c0ee0b0d70a748dce698d",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json"
           ]
         }
       ]

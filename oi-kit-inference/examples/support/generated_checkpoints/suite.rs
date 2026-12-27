@@ -48,6 +48,7 @@ mod speculative;
 use anyhow::{ensure, Context, Result};
 use backend::{NativeTensor, Runtime, TextDriver};
 use oi_kit_inference::api::{inspect_artifact, ArtifactSource, PreparedTextModel};
+use oi_kit_inference_architectures::configuration::ModelKind;
 use oi_kit_inference_core::{
     ArtifactFormat, ExecutionPlan, InputModality, PreparedInputPart, PreparedInputPayload,
 };
@@ -104,7 +105,8 @@ enum Encoding {
     NanbeigeOptiQ,
     GptOssGguf,
     PublishedTextGguf(&'static str),
-    Qwen3MoeQ4,
+    RoutedQ4,
+    IndependentQ2,
     Qwen3MoeMlx(&'static str),
     Inkling2Mixed,
     Inkling2Mlx(inkling2::MlxLayout),
@@ -217,7 +219,7 @@ impl Encoding {
             Self::NanbeigeOptiQ => "MLX-OPTIQ4-G64",
             Self::GptOssGguf => "MXFP4",
             Self::PublishedTextGguf(label) => label,
-            Self::Qwen3MoeQ4 => "Q4_K_M",
+            Self::RoutedQ4 => "Q4_K_M",
             Self::Qwen3MoeMlx(profile) => match profile {
                 "3bit" => "MLX-AFFINE3-G64",
                 "4bit" => "MLX-AFFINE4-G64",
@@ -314,7 +316,7 @@ impl Encoding {
             Self::Q8 => "Q8_0",
             Self::Q4Zero => "Q4_0",
             Self::Q5Zero => "Q5_0",
-            Self::Q2K => "Q2_K",
+            Self::Q2K | Self::IndependentQ2 => "Q2_K",
             Self::Q3Km => "Q3_K_M",
             Self::Q4Km => "Q4_K_M",
             Self::Q5Km => "Q5_K_M",
@@ -468,7 +470,7 @@ impl Encoding {
                 }
                 return Ok(());
             }
-            Self::Qwen3MoeQ4 => &[
+            Self::RoutedQ4 => &[
                 ("blk.0.ffn_gate_exps.weight", GgmlType::Q4K),
                 ("blk.0.ffn_down_exps.weight", GgmlType::Q6K),
                 ("blk.1.ffn_down_exps.weight", GgmlType::Q4K),
@@ -524,6 +526,27 @@ impl Encoding {
                 (projection, GgmlType::Q5_0),
                 ("token_embd.weight", GgmlType::Q6K),
             ],
+            Self::IndependentQ2 => &[
+                ("blk.0.ffn_gate.0.weight", GgmlType::Q2K),
+                ("blk.0.ffn_up.3.weight", GgmlType::Q2K),
+                ("blk.1.ffn_down.7.weight", GgmlType::Q2K),
+            ],
+            Self::Q2K if family == "mixtral" => {
+                let checkpoint = inspection.gguf_checkpoint().context("missing Mixtral GGUF catalog")?;
+                ensure!(
+                    checkpoint.tensors().any(|tensor| {
+                        let descriptor = tensor.descriptor();
+                        descriptor.name == "blk.0.ffn_gate_inp.weight"
+                            && descriptor.ggml_type == GgmlType::F16
+                    }),
+                    "expected an F16 Mixtral router"
+                );
+                &[
+                    ("blk.0.ffn_gate_exps.weight", GgmlType::Q2K),
+                    ("blk.0.ffn_down_exps.weight", GgmlType::Q3K),
+                    ("blk.0.attn_v.weight", GgmlType::Q8_0),
+                ]
+            }
             Self::Q2K => &[
                 (projection, GgmlType::Q2K),
                 ("blk.0.ffn_down.weight", GgmlType::Q3K),
@@ -2327,11 +2350,28 @@ fn exercise(args: &crate::Args) -> Result<()> {
         "qwen3-moe-mlx-8bit" => packed_profiles::qwen3_moe_mlx(scratch.path(), "8bit")?,
         "qwen3-moe-mlx-odwq-4bit" => packed_profiles::qwen3_moe_mlx(scratch.path(), "odwq")?,
         "qwen3-moe-mlx-mixed-3-4bit" => packed_profiles::qwen3_moe_mlx(scratch.path(), "mixed")?,
-        "qwen3-moe-gguf-f16" => packed_profiles::qwen3_moe_gguf(scratch.path(), Encoding::GgufF16)?,
-        "qwen3-moe-gguf-q4-k-m" => {
-            packed_profiles::qwen3_moe_gguf(scratch.path(), Encoding::Qwen3MoeQ4)?
+        "mixtral-gguf-individual-q2-k" => packed_profiles::routed_gqa_gguf(
+            scratch.path(),
+            ModelKind::Mixtral,
+            Encoding::IndependentQ2,
+        )?,
+        "mixtral-gguf-q2-k" => {
+            packed_profiles::routed_gqa_gguf(scratch.path(), ModelKind::Mixtral, Encoding::Q2K)?
         }
-        "qwen3-moe-gguf-q8-0" => packed_profiles::qwen3_moe_gguf(scratch.path(), Encoding::Q8)?,
+        "mixtral-gguf-q4-k-m" => packed_profiles::routed_gqa_gguf(
+            scratch.path(),
+            ModelKind::Mixtral,
+            Encoding::RoutedQ4,
+        )?,
+        "qwen3-moe-gguf-f16" => {
+            packed_profiles::routed_gqa_gguf(scratch.path(), ModelKind::Qwen3, Encoding::GgufF16)?
+        }
+        "qwen3-moe-gguf-q4-k-m" => {
+            packed_profiles::routed_gqa_gguf(scratch.path(), ModelKind::Qwen3, Encoding::RoutedQ4)?
+        }
+        "qwen3-moe-gguf-q8-0" => {
+            packed_profiles::routed_gqa_gguf(scratch.path(), ModelKind::Qwen3, Encoding::Q8)?
+        }
         "deepseek-v3-unsloth-bf16" => packed_profiles::deepseek_v3(scratch.path(), true)?,
         "deepseek-v3-fp8" => packed_profiles::deepseek_v3(scratch.path(), false)?,
         "glm-47-flash-safetensors-bf16" => packed_profiles::glm_47_flash(scratch.path())?,

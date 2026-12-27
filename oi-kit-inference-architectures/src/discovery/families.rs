@@ -7,7 +7,7 @@ pub(super) fn gguf_composite(
     g: &mut Builder,
     config: &crate::gguf_companion::GgufMediaProjectorConfig,
     primary: &GgufModelConfig,
-    text_declaration: Option<&crate::qwen::Declaration>,
+    text_declaration: Option<&crate::gqa::Declaration>,
 ) {
     use crate::gguf_companion::GgufMediaProjectorConfig as C;
     match config {
@@ -39,7 +39,7 @@ pub(super) fn gguf_composite(
         C::Muse(c) => muse(g, c),
         C::Qwen35(c) | C::Qwen35Pending(c) => qwen_hybrid(g, c),
         C::Qwen3Vl(c) => {
-            qwen_with_deepstack(
+            gqa_with_deepstack(
                 g,
                 text_declaration.expect("admitted VL text scopes"),
                 c.vision.deepstack_layers().len(),
@@ -47,7 +47,7 @@ pub(super) fn gguf_composite(
             media(g, "vision");
         }
         C::Qwen3VlPending(c) => {
-            qwen_with_deepstack(
+            gqa_with_deepstack(
                 g,
                 text_declaration.expect("admitted VL text scopes"),
                 c.vision.deepstack_layers().len(),
@@ -382,12 +382,12 @@ pub(super) fn nanbeige(
         .expect("admitted repeated parameter sharing");
 }
 
-pub(super) fn qwen(g: &mut Builder, declaration: &crate::qwen::Declaration) {
-    qwen_with_deepstack(g, declaration, 0);
+pub(super) fn gqa(g: &mut Builder, declaration: &crate::gqa::Declaration) {
+    gqa_with_deepstack(g, declaration, 0);
 }
-fn qwen_with_deepstack(
+fn gqa_with_deepstack(
     g: &mut Builder,
-    declaration: &crate::qwen::Declaration,
+    declaration: &crate::gqa::Declaration,
     deepstack_count: usize,
 ) {
     let c = declaration.args();
@@ -397,7 +397,7 @@ fn qwen_with_deepstack(
         c.routed_layers.first().map(|&layer| {
             let spec = declaration
                 .routed(layer)
-                .expect("admitted Qwen routed declaration");
+                .expect("admitted decoder routed declaration");
             let selection = spec.selector.selection();
             moe(
                 selection.group_count(),
@@ -793,7 +793,7 @@ pub(super) fn remaining_safetensors(
             media(g, "vision");
         }
         SafetensorsModelConfig::QwenVl(c) => {
-            qwen_with_deepstack(
+            gqa_with_deepstack(
                 g,
                 plan.vl_declaration(c)
                     .expect("admitted VL scopes")
@@ -813,6 +813,7 @@ pub(super) fn remaining_safetensors(
         | SafetensorsModelConfig::Gemma2(_)
         | SafetensorsModelConfig::Llama(_)
         | SafetensorsModelConfig::Qwen(_)
+        | SafetensorsModelConfig::Mixtral(_)
         | SafetensorsModelConfig::GptOss(_)
         | SafetensorsModelConfig::QwenHybrid(_) => unreachable!("handled by caller"),
     }
@@ -845,6 +846,7 @@ pub(super) fn remaining_gguf(g: &mut Builder, c: &GgufModelConfig) {
         | GgufModelConfig::Llama(_)
         | GgufModelConfig::Nanbeige(_)
         | GgufModelConfig::Qwen(_)
+        | GgufModelConfig::Mixtral(_)
         | GgufModelConfig::GptOss(_)
         | GgufModelConfig::QwenHybrid(_) => unreachable!("handled by caller"),
     }

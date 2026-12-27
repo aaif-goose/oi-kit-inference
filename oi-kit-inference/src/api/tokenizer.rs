@@ -342,6 +342,18 @@ pub(super) fn resolve_chat_template(
     }
     match gguf_metadata.and_then(|metadata| metadata.get("tokenizer.chat_template")) {
         Some(GgufMetadataValue::String(template)) => {
+            // Early 8x22B conversions embed the v1 template despite using
+            // the v3 instruction delimiters and tool protocol.
+            if template.contains("' [INST] ' + message['content'] + ' [/INST]'")
+                && gguf_metadata.is_some_and(|metadata| {
+                    metadata.contains_key("llama.expert_count")
+                        && gguf_tokenizer::has_mistral_v3_controls(metadata)
+                })
+            {
+                return Ok(Some(ModelChatTemplate::Single(
+                    include_str!("mistral_v3.jinja").into(),
+                )));
+            }
             Ok(Some(ModelChatTemplate::Single(template.clone())))
         }
         Some(_) => Err(TextMetadataError::GgufTokenizer(

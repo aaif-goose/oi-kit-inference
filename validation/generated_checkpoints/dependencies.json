@@ -85,6 +85,14 @@
       "tags": ["mistral3-checkpoint", "nemotron-labs-diffusion-checkpoint"]
     },
     {
+      "path": "oi-kit-inference-text/src/tokenizer.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference/src/api/mistral_v3.jinja",
+      "tags": ["mixtral-checkpoint"]
+    },
+    {
       "path": "oi-kit-inference-text/src/gguf.rs",
       "all": true
     },
@@ -763,6 +771,14 @@
       "tags": ["mistral3-checkpoint"]
     },
     {
+      "path": "validation/mixtral_reference.py",
+      "tags": ["mixtral-checkpoint"]
+    },
+    {
+      "path": "validation/mixtral.json",
+      "tags": ["mixtral-checkpoint"]
+    },
+    {
       "path": "validation/mistral3_reference.py",
       "tags": ["mistral3-checkpoint"]
     },
@@ -781,6 +797,10 @@
     {
       "path": "validation/generated_checkpoints/mistral3_weights.py",
       "tags": ["static-e4m3", "mistral3-checkpoint"]
+    },
+    {
+      "path": "validation/streamed_experts.py",
+      "tags": ["static-e4m3", "mistral3-checkpoint", "mixtral-checkpoint"]
     },
     {
       "path": "validation/mistral3_fp8.py",
@@ -1369,24 +1389,8 @@
       ]
     },
     {
-      "path": "oi-kit-inference-architectures/src/qwen/declarations.rs",
-      "tags": [
-        "qwen-checkpoint",
-        "qwen-vision",
-        "qwen4-exp-checkpoint"
-      ]
-    },
-    {
       "path": "oi-kit-inference-architectures/src/qwen/vl/declarations.rs",
       "tags": [
-        "qwen-vision",
-        "qwen4-exp-checkpoint"
-      ]
-    },
-    {
-      "path": "oi-kit-inference-architectures/src/qwen/config.rs",
-      "tags": [
-        "qwen-checkpoint",
         "qwen-vision",
         "qwen4-exp-checkpoint"
       ]
@@ -1401,13 +1405,6 @@
       "path": "oi-kit-inference-architectures/src/qwen4_exp/static_parameters.rs",
       "tags": [
         "qwen4-exp-checkpoint"
-      ]
-    },
-    {
-      "path": "oi-kit-inference-architectures/src/qwen/checkpoint.rs",
-      "tags": [
-        "qwen-checkpoint",
-        "qwen-vision"
       ]
     },
     {
@@ -1969,6 +1966,10 @@
     {
       "path": "oi-kit-inference-architectures/src/preparation.rs",
       "all": true
+    },
+    {
+      "prefix": "oi-kit-inference-architectures/src/gqa/",
+      "tags": ["mixtral-checkpoint", "qwen-checkpoint", "qwen-vision", "qwen-hybrid", "qwen4-exp-checkpoint"]
     },
     {
       "path": "oi-kit-inference-architectures/src/qwen/mod.rs",
