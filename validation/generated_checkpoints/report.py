@@ -245,6 +245,8 @@ def summarize(data):
     counts = Counter(case["publisher"] for case in cases)
     compared = counts["passed"] + counts["numerical_failure"]
     print(f"## Generated checkpoints on {data['execution']['backend']} {data['execution']['device']}\n")
+    if data.get("distribution") == "stress":
+        print("Family stress distribution. Compact catalog coverage is reported separately.\n")
     print(
         f"Publisher FP32 compared **{compared}/{len(cases)}** cases across "
         f"{len({case['family'] for case in cases})} families. "

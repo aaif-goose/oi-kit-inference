@@ -91,6 +91,22 @@ fn weights(width: usize, tied: bool, qkv_bias: bool, qk_norm: bool) -> Vec<Weigh
     weights
 }
 
+// Each native process executes one recipe. Select once before constructing
+// any companion, so stored equivalents derive from the same real values.
+static STRESS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static MATRICES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(super) fn select_distribution(stress: bool) {
+    STRESS.set(stress).expect("one distribution per recipe");
+}
+
+pub(super) fn verify_stress() -> Result<()> {
+    let count = MATRICES.load(std::sync::atomic::Ordering::Relaxed);
+    anyhow::ensure!(count > 0, "recipe generated no stress matrices");
+    println!("STRESS_MATRICES {count}");
+    Ok(())
+}
+
 pub(super) fn dense_values(
     name: &str,
     shape: &[usize],
@@ -109,8 +125,25 @@ pub(super) fn iter_dense_values(
     let bias = name.ends_with(".bias");
     let vector = shape.len() == 1;
     let embedding = name == "model.embed_tokens.weight";
+    // The compact distribution shrinks as 1/width. Exercise residual
+    // accumulation with roughly constant projection RMS across widths,
+    // a symmetric triangular core and rare, larger coefficients. Keep
+    // vector conventions and conversion/rounding in the ordinary writers.
+    let stress = !vector && !bias && STRESS.get() == Some(&true);
+    let scale = if stress {
+        MATRICES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        0.8 / (shape.last().copied().unwrap_or(1).max(1) as f32).sqrt()
+    } else {
+        0.0
+    };
     (0..shape.iter().product()).map(move |index: usize| {
-        let pattern = (fixture_pattern(index, tensor_index) & 127) as f32;
+        let word = fixture_pattern(index, tensor_index);
+        if stress {
+            let tail = if word >> 24 == 0 { 4.0 } else { 1.0 };
+            let centered = (word & 255) as f32 + ((word >> 8) & 255) as f32 - 255.0;
+            return centered * (scale * tail / 104.5);
+        }
+        let pattern = (word & 127) as f32;
         let centered = (pattern - 63.5) / 1024.0;
         if bias {
             centered / 2.0
@@ -336,12 +369,26 @@ pub(super) fn affine_fixture_bytes(
 
     let count: usize = tensor.shape.iter().product();
     let levels = (1u32 << bits) - 1;
+    // Fully packed checkpoints may have no dense matrices. Exercise the
+    // endpoints of every group, keeping the matching affine companions.
+    let stress = STRESS.get() == Some(&true);
     if tensor.dtype.accepts(&StoredDtype::U32) {
+        if stress {
+            MATRICES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let mut words = vec![0u32; count];
         for index in 0..count * 32 / bits as usize {
             let mixed = ((index as u32) ^ (salt as u32).wrapping_mul(0x9e37_79b9))
                 .wrapping_mul(0x7feb_352d);
-            let code = (mixed ^ (mixed >> 16)) & levels;
+            let code = if stress {
+                match index % 32 {
+                    0 => 0,
+                    1 => levels,
+                    _ => fixture_pattern(index, salt) & levels,
+                }
+            } else {
+                (mixed ^ (mixed >> 16)) & levels
+            };
             let bit = index * bits as usize;
             let word = bit / 32;
             let shift = bit % 32;
@@ -355,7 +402,7 @@ pub(super) fn affine_fixture_bytes(
             words.into_iter().flat_map(u32::to_le_bytes).collect(),
         ));
     }
-    let amplitude = 0.125;
+    let amplitude = if stress { 0.25 } else { 0.125 };
     let value = if tensor.key.ends_with(".scales") {
         2.0 * amplitude / levels as f32
     } else if tensor.key.ends_with(".biases") {

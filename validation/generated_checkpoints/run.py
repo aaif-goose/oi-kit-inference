@@ -131,7 +131,7 @@ def run_case(
     }
     if ring:
         return {**result, "passed": error is None, "checks": [], "error": error}
-    return {**result, **assess(log, case, error)}
+    return {**result, **assess(log, case, error, stress="--stress" in placement)}
 
 
 def compact_batch(cases, executable, placement, directory, timeout, supervisor, fresh):
@@ -546,17 +546,25 @@ def measurement(data: dict, row: dict, case: dict) -> dict:
     }
 
 
-def assess(log: Path, case: dict, error: str | None) -> dict:
+def assess(log: Path, case: dict, error: str | None, *, stress=False) -> dict:
     """Keep observation, publisher and native conformance outcomes independent."""
     required = case["reference_inputs"]
     checks, problems = [], []
     complete, active, measured = False, None, None
+    matrices = None
     malformed = False
     observed = set()
     with log.open("rb") as stream:
         for line in stream:
             try:
-                if line.rstrip() == b"NATIVE_CHECKS_COMPLETE":
+                if line.startswith(b"STRESS_MATRICES "):
+                    if (
+                        not stress or matrices is not None or complete
+                        or not re.fullmatch(rb"STRESS_MATRICES [1-9][0-9]*", line.rstrip())
+                    ):
+                        raise ValueError("invalid stress distribution evidence")
+                    matrices = int(line.split()[1])
+                elif line.rstrip() == b"NATIVE_CHECKS_COMPLETE":
                     if complete or active is not None:
                         raise ValueError("invalid completion marker")
                     complete = True
@@ -611,6 +619,8 @@ def assess(log: Path, case: dict, error: str | None) -> dict:
         ):
             malformed = True
             problems.append("DSpark confidence does not follow the observed proposal")
+    if stress and not matrices:
+        problems.append("missing stress distribution evidence")
     missing = sorted(set(required) - observed)
     if not complete:
         problems.append("native execution did not complete")
@@ -650,6 +660,7 @@ def assess(log: Path, case: dict, error: str | None) -> dict:
         "reference_inputs": required,
         "missing_inputs": missing,
         "native_complete": complete,
+        "stress_matrices": matrices,
         "conformance_failures": [row["name"] for row in checks if row["status"] == "conformance_failure"],
     }
 
@@ -689,6 +700,7 @@ def main() -> int:
         action="store_true",
         help="start a fresh Python interpreter for every publisher input",
     )
+    parser.add_argument("--stress", action="store_true", help="run the planned family stress controls")
     parser.add_argument("--verbose", action="store_true", help="print full per-case failure logs")
     parser.add_argument("--backend", default="candle")
     parser.add_argument("--device", default="cpu:0")
@@ -722,7 +734,15 @@ def main() -> int:
         output.unlink(missing_ok=True)
         parser.error(str(error))
     cases = plan["cases"]
+    mode = plan["mode"]
+    if args.stress:
+        mode = "stress"
+        cases = [case for case in cases if case["stress"]]
+        if not cases:
+            output.unlink(missing_ok=True)
+            parser.error("plan contains no stress cases, use --full")
     if args.case:
+        mode = "subset"
         wanted = set(args.case)
         cases = [case for case in cases if case["id"] in wanted]
         if len(cases) != len(args.case):
@@ -767,6 +787,8 @@ def main() -> int:
             supervisor.run([executable, "--check-device", *placement], timeout=args.timeout)
         except (subprocess.SubprocessError, OSError) as exc:
             parser.error(f"failed to open {args.backend} device {args.device}: {exc}")
+        if args.stress:
+            placement.append("--stress")
         catalog_families = set(plan["catalog_families"])
         try:
             listing = supervisor.run([executable, "--list-families"], timeout=args.timeout)
@@ -879,7 +901,8 @@ def main() -> int:
                 "plan_sha256": hashlib.sha256(raw).hexdigest(),
                 "fresh_references": args.fresh_references,
                 "worktree": args.worktree,
-                "mode": "subset" if args.case else plan["mode"],
+                "mode": mode,
+                "distribution": "stress" if args.stress else "compact",
                 "base": plan["base"],
                 "numerical_reference": plan["numerical_reference"],
                 "publisher_summary": dict(summary),

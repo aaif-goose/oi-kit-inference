@@ -116,6 +116,9 @@ impl Backend {
 struct Args {
     #[arg(required_unless_present_any = ["list_families", "check_device"])]
     recipe: Option<String>,
+    /// Generate fan-in scaled, heavy-tailed weights for numerical calibration.
+    #[arg(long, requires = "recipe")]
+    stress: bool,
     /// Print the registered architecture families as JSON.
     #[arg(long, conflicts_with = "recipe")]
     list_families: bool,

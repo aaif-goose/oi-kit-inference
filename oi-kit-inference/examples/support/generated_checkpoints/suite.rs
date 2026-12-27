@@ -1618,7 +1618,11 @@ fn affine_bits(width: &str) -> Result<i32> {
 }
 
 pub(super) fn run(args: &crate::Args) -> Result<()> {
+    fixtures::select_distribution(args.stress);
     exercise(args)?;
+    if args.stress {
+        fixtures::verify_stress()?;
+    }
     if crate::selected_ring_rank().is_none() {
         reference::finish(
             args.recipe

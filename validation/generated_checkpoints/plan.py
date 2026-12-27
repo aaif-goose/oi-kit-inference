@@ -290,6 +290,14 @@ def read_catalog(data: dict) -> dict:
         if missing := required - set(inputs):
             raise ValueError(f"{case_id} lacks required publisher inputs {sorted(missing)}")
         validate_sources(case_id, case["sources"])
+    stress = data.get("stress_cases")
+    if not valid_tags(stress) or set(stress) - ids:
+        raise ValueError("stress controls must name distinct published cases")
+    families = {c["family"] for c in data["cases"]}
+    executions = [c for c in data["cases"] if c.get("workload", "execution") == "execution"]
+    if (len(stress) != len(families)
+            or {c["family"] for c in executions if c["id"] in stress} != families):
+        raise ValueError("select one numerical stress execution per catalog family")
     for case_id, reason in data["retired"].items():
         if case_id in ids or not ID.fullmatch(case_id) or not isinstance(reason, str) or not reason.strip():
             raise ValueError(f"invalid retirement for {case_id}")
@@ -442,6 +450,7 @@ def select(args: argparse.Namespace) -> dict:
                 for field in ("id", "recipe", "family", "profile", "format", "quantization")
             },
             "workload": case.get("workload", "execution"),
+            "stress": case["id"] in catalog["stress_cases"],
             "exclusive": case.get("exclusive", False),
             "tags": case["tags"],
             "reference_inputs": case["reference_inputs"],
