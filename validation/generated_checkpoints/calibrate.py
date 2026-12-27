@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -181,30 +182,75 @@ def publisher_bf16(source, prompt, continuation):
     return torch.cat([replay.prefill_logits, replay.decode_logits])
 
 
+def controls(args, case, profile, shape, root):
+    """Bind each pair of publisher runs to the exact inputs used for native replay."""
+    bundle = args.prepare or args.prepared
+    directory = bundle / case["id"] / shape if bundle else root
+    if args.prepare:
+        directory.mkdir(parents=True)
+    # A release bundle contains only hashes, provenance and scores.
+    source = (root if shape == "release" else directory) / "source"
+    if shape == "release":
+        source.mkdir()
+        release(case, profile, args.local_releases, source)
+        names = profile["sha256"]
+    else:
+        if not args.prepared:
+            source.mkdir()
+            generate(profile, shape, source)
+        names = ("model.safetensors", "config.json", "tokenizer.json")
+    if set(p.name for p in source.iterdir()) != set(names):
+        raise ValueError("unexpected calibration input files")
+    reference = directory / "reference.safetensors"
+    manifest = directory / "manifest.json"
+    inputs = {
+        "case": case["id"],
+        "shape": shape,
+        "profile": profile,
+        "seed": SEED,
+        "prompt": args.prompt,
+        "continuation": args.continuation,
+        "torch": torch.__version__.split("+")[0],
+        "transformers": transformers.__version__,
+        "files": {name: digest(source / name) for name in names},
+    }
+    if args.prepared:
+        evidence = parse_document(manifest.read_bytes(), str(manifest))
+        if (
+            evidence["inputs"] != inputs
+            or evidence["publisher"] != ["Darwin", "arm64"]
+            or evidence["sha256"] != digest(reference)
+        ):
+            raise ValueError("calibration bundle differs from pinned inputs or scores")
+    else:
+        fp32, execution = reference_scores(source, case["family"], args.prompt, args.continuation)
+        bf16 = publisher_bf16(source, args.prompt, args.continuation)
+        save_file({"fp32": fp32, "bf16": bf16}, reference)
+        evidence = {
+            "inputs": inputs,
+            "execution": execution,
+            "publisher": [platform.system(), platform.machine()],
+            "sha256": digest(reference),
+        }
+        if args.prepare:
+            manifest.write_text(json.dumps(evidence, allow_nan=False))
+            print(f"Prepared {case['id']} {shape} {evidence['sha256']}", flush=True)
+    return source, reference, evidence
+
+
 def measure(args, case, profile, shape, root):
     prompt, continuation = args.prompt, args.continuation
-    source, widened = root / "source", root / "widened"
-    source.mkdir()
+    source, reference, evidence = controls(args, case, profile, shape, root)
+    widened = root / "widened"
     widened.mkdir()
-    if shape == "release":
-        release(case, profile, args.local_releases, source)
-    else:
-        generate(profile, shape, source)
     widen(source, widened)
-    reference = root / "reference.safetensors"
-    fp32, execution = reference_scores(source, case["family"], prompt, continuation)
-    tensors = {"fp32": fp32}
-    required = {"widened_vs_fp32"}
-    if not args.arithmetic:
-        tensors["bf16"] = publisher_bf16(source, prompt, continuation)
-        required.update({"native_vs_fp32", "native_vs_bf16", "publisher_bf16_vs_fp32"})
-    save_file(tensors, reference)
+    required = {"widened_vs_fp32", "native_vs_fp32", "native_vs_bf16", "publisher_bf16_vs_fp32"}
     request = root / "request.json"
     request.write_text(
         json.dumps(
             {
                 "family": case["family"],
-                "checkpoint": None if args.arithmetic else str(source),
+                "checkpoint": str(source),
                 "widened": str(widened),
                 "reference": str(reference),
                 "prompt": prompt,
@@ -250,15 +296,16 @@ def measure(args, case, profile, shape, root):
     return {
         "passed": passed,
         "measurements": measurements,
-        "execution": execution,
-        "sha256": digest(source / "model.safetensors"),
+        "execution": evidence["execution"],
+        "publisher": evidence["publisher"],
+        "reference_sha256": evidence["sha256"],
+        "sha256": evidence["inputs"]["files"]["model.safetensors"],
     }
 
 
 def summarize(report, stream):
-    print(
-        "### Generated FP32 arithmetic" if report["arithmetic"] else "### Precision calibration", file=stream
-    )
+    print("### Precision calibration", file=stream)
+    print("Each native mode uses its matching publisher. Publisher drift is diagnostic.", file=stream)
     print("\n| Case | Shape | Comparison | Passed | Worst relative L2 | Changed IDs |", file=stream)
     print("|---|---|---|---|---:|---:|", file=stream)
     for case in report["cases"]:
@@ -275,17 +322,26 @@ def summarize(report, stream):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--backend", required=True)
-    parser.add_argument("--device", required=True)
-    parser.add_argument("--executable", type=Path, required=True)
-    parser.add_argument("--results", type=Path, required=True)
+    bundles = parser.add_mutually_exclusive_group()
+    bundles.add_argument("--prepare", type=Path, help="publish Apple CPU controls for independent replay")
+    bundles.add_argument("--prepared", type=Path, help="replay an exact, precomputed publisher bundle")
+    parser.add_argument("--backend")
+    parser.add_argument("--device")
+    parser.add_argument("--executable", type=Path)
+    parser.add_argument("--results", type=Path)
     parser.add_argument("--local-releases", type=Path, help="directory with a subdirectory per catalog ID")
     parser.add_argument("--replay", type=Path, help="override IDs from a checkpoint probe JSON")
-    parser.add_argument("--arithmetic", action="store_true", help="generated FP32 execution controls only")
-    parser.add_argument("--plan", type=Path, help="restrict arithmetic controls to a verified plan")
+    parser.add_argument("--plan", type=Path, help="run generated controls selected by a verified plan")
+    parser.add_argument("--worktree", action="store_true", help="verify a local working-tree plan")
     parser.add_argument("--case", action="append", help="select one or more pinned catalog IDs")
     parser.add_argument("--shape", action="append", choices=["deep", "wide", "release"])
     args = parser.parse_args()
+    native = (args.backend, args.device, args.executable, args.results)
+    if args.prepare:
+        if any(native) or (platform.system(), platform.machine()) != ("Darwin", "arm64"):
+            parser.error("--prepare requires an Apple silicon CPU and takes no native replay options")
+    elif not all(native):
+        parser.error("native replay requires --backend, --device, --executable and --results")
     args.prompt, args.continuation = PROMPT, CONTINUATION
     if args.replay:
         from reference_runner import read_probe
@@ -295,33 +351,39 @@ def main():
         args.continuation = replay["output"]["fed_token_ids"]
         if len(args.continuation) < 3:
             parser.error("calibration requires at least three cached steps")
-    if args.arithmetic and "release" in (args.shape or []):
-        parser.error("--arithmetic applies only to generated shapes")
-    shapes = args.shape or (("deep", "wide") if args.arithmetic else ("deep", "wide", "release"))
+    if args.worktree and not args.plan:
+        parser.error("--worktree requires --plan")
+    if args.plan and (args.case or args.shape or args.replay):
+        parser.error("--plan runs both generated shapes with fixed inputs and cannot be filtered")
+    shapes = ("deep", "wide") if args.plan else args.shape or ("deep", "wide", "release")
     profiles = parse_document(Path(__file__).with_name("calibration.json").read_bytes(), "profiles")
     catalog = read_catalog(parse_document((ROOT / CATALOG).read_bytes(), CATALOG))
     cases = {c["id"]: c for c in catalog["cases"]}
     if (
         not profiles
-        or set(profiles) - set(catalog["stress_cases"])
+        or set(profiles) != set(catalog["calibration_cases"])
         or any(key not in profiles for key in args.case or [])
     ):
         parser.error("select calibration cases from " + ", ".join(profiles))
     selected = args.case or list(profiles)
     if args.plan:
-        if args.case or not args.arithmetic:
-            parser.error("--plan requires --arithmetic without --case")
         from run import verify_plan
 
-        plan = verify_plan(args.plan.read_bytes())
-        selected = [c["id"] for c in plan["cases"] if c["id"] in profiles]
+        plan = verify_plan(args.plan.read_bytes(), worktree=args.worktree)
+        selected = [c["id"] for c in plan["cases"] if c["calibration"]]
         if not selected:
-            print("No arithmetic controls selected")
+            print("No dense precision controls selected")
             return 0
     os.environ.setdefault("MLX_ENABLE_TF32", "0")
     check_versions()
     torch.set_num_threads(4)
     torch.set_float32_matmul_precision("highest")
+    if args.prepare:
+        for key in selected:
+            for shape in shapes:
+                with tempfile.TemporaryDirectory() as work:
+                    controls(args, cases[key], profiles[key], shape, Path(work))
+        return 0
     args.results.mkdir(parents=True, exist_ok=True)
     report = {
         "backend": args.backend,
@@ -331,7 +393,7 @@ def main():
         "prompt": args.prompt,
         "continuation": args.continuation,
         "seed": SEED,
-        "arithmetic": args.arithmetic,
+        "activation_precisions": ["fp32", "bf16"],
         "cases": [],
     }
     output = args.results / "calibration.json"

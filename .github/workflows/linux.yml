@@ -180,7 +180,14 @@ jobs:
           path: target/cargo-timings
           retention-days: 7
 
+  cuda-reference:
+    if: inputs.run_gpu
+    uses: ./.github/workflows/calibration-reference.yml
+    with:
+      artifact: cuda-reference-scores
+
   cuda-gpu-smoke:
+    needs: cuda-reference
     if: inputs.run_gpu
     runs-on: [self-hosted, linux, x64, cuda]
     timeout-minutes: 360
@@ -206,6 +213,10 @@ jobs:
           source "$RUNNER_TEMP/generated-reference/bin/activate"
           bash validation/generated_checkpoints/setup.sh
           echo "$VIRTUAL_ENV/bin" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@v4
+        with:
+          name: cuda-reference-scores
+          path: ${{ runner.temp }}/precision-reference
       - name: Run the generated checkpoint catalog on MLX and Candle CUDA
         id: cuda_cases
         run: |
@@ -217,14 +228,14 @@ jobs:
             --features mlx,cuda,candle-cuda,image,audio,tensor-capture --example generated_checkpoint
           status=0
           for backend in mlx candle; do
-            python3 validation/generated_checkpoints/run.py --plan "$plan" \
+            python3 validation/generated_checkpoints/run.py --include-stress --plan "$plan" \
               --executable target/conformance/examples/generated_checkpoint \
               --backend "$backend" --device cuda:0 \
               --results "$directory/$backend" || status=1
-            python3 validation/generated_checkpoints/calibrate.py --arithmetic --plan "$plan" \
+            python3 validation/generated_checkpoints/calibrate.py --plan "$plan" --prepared "$RUNNER_TEMP/precision-reference" \
               --executable target/conformance/examples/generated_checkpoint \
               --backend "$backend" --device cuda:0 \
-              --results "$directory/$backend/arithmetic" || status=1
+              --results "$directory/$backend/generated" || status=1
             results="$directory/$backend/results.json"
             if [[ -f "$results" ]]; then
               python3 validation/generated_checkpoints/report.py "$results" >> "$GITHUB_STEP_SUMMARY"

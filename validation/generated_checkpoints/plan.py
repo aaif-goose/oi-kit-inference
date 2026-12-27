@@ -298,6 +298,9 @@ def read_catalog(data: dict) -> dict:
     if (len(stress) != len(families)
             or {c["family"] for c in executions if c["id"] in stress} != families):
         raise ValueError("select one numerical stress execution per catalog family")
+    controls = data.get("calibration_cases")
+    if not controls or not valid_tags(controls) or set(controls) - set(stress):
+        raise ValueError("precision calibration requires distinct family stress controls")
     for case_id, reason in data["retired"].items():
         if case_id in ids or not ID.fullmatch(case_id) or not isinstance(reason, str) or not reason.strip():
             raise ValueError(f"invalid retirement for {case_id}")
@@ -451,6 +454,7 @@ def select(args: argparse.Namespace) -> dict:
             },
             "workload": case.get("workload", "execution"),
             "stress": case["id"] in catalog["stress_cases"],
+            "calibration": case["id"] in catalog["calibration_cases"],
             "exclusive": case.get("exclusive", False),
             "tags": case["tags"],
             "reference_inputs": case["reference_inputs"],

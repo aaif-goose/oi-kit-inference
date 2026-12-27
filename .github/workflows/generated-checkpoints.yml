@@ -36,6 +36,7 @@ jobs:
       builds: ${{ steps.plan.outputs.builds }}
       split: ${{ steps.plan.outputs.split }}
       release: ${{ steps.plan.outputs.release }}
+      calibrate: ${{ steps.plan.outputs.calibrate }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -67,6 +68,7 @@ jobs:
           python3 validation/generated_checkpoints/plan.py "${args[@]}" --output "$plan"
           count=$(jq '.cases | length' "$plan")
           echo "count=$count" >> "$GITHUB_OUTPUT"
+          echo "calibrate=$(jq 'any(.cases[]; .calibration)' "$plan")" >> "$GITHUB_OUTPUT"
           echo "sha256=$(shasum -a 256 "$plan" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
           jq -r '"Generated checkpoint coverage: \(.mode), \(.cases | length) cases" +
             (if .inventory_complete then "" else " (partial catalog)" end) +
@@ -104,6 +106,15 @@ jobs:
           overwrite: true
           retention-days: 1
 
+  reference:
+    needs: plan
+    if: needs.plan.outputs.calibrate == 'true'
+    uses: ./.github/workflows/calibration-reference.yml
+    with:
+      artifact: generated-reference-scores
+      planned: true
+      release: ${{ needs.plan.outputs.release }}
+
   build:
     needs: plan
     if: needs.plan.outputs.split == 'true'
@@ -134,9 +145,10 @@ jobs:
 
   generated:
     name: Generated checkpoints (${{ matrix.placement }}, ${{ matrix.index }}/${{ matrix.count }})
-    needs: [plan, build]
+    needs: [plan, build, reference]
     if: >-
       !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.count != '0' &&
+      (needs.plan.outputs.calibrate == 'false' || needs.reference.result == 'success') &&
       (needs.plan.outputs.split == 'false' || needs.build.result == 'success')
     strategy:
       fail-fast: false
@@ -198,7 +210,7 @@ jobs:
         run: |
           directory=$(mktemp -d "$RUNNER_TEMP/generated-checkpoint-results.XXXXXXXX")
           echo "directory=$directory" >> "$GITHUB_OUTPUT"
-          limits=(--shard "$INDEX" "$COUNT")
+          limits=(--include-stress --shard "$INDEX" "$COUNT")
           if [[ "$CALIBRATE" == true ]]; then
             limits=(--stress)
           fi
@@ -228,19 +240,26 @@ jobs:
           else
             echo 'Generated checkpoint results unavailable for this run.' >> "$GITHUB_STEP_SUMMARY"
           fi
-      - name: Check generated FP32 arithmetic or calibrate both precisions
+      - uses: actions/download-artifact@v4
+        if: "!cancelled() && matrix.index == 1 && needs.plan.outputs.calibrate == 'true'"
+        with:
+          name: generated-reference-scores
+          path: ${{ runner.temp }}/precision-reference
+      - name: Check FP32 and BF16 execution against matching publishers
         if: >-
-          !cancelled() && matrix.index == 1 && steps.run_cases.outputs.run_id != ''
+          !cancelled() && matrix.index == 1 && needs.plan.outputs.calibrate == 'true' &&
+          steps.run_cases.outputs.run_id != ''
         env:
           RESULT_DIR: ${{ steps.run_cases.outputs.directory }}
           RELEASE: ${{ needs.plan.outputs.release }}
         run: |
           root=validation/generated_checkpoints
           probe=(python3 "$root/calibrate.py" --executable "$RUNNER_TEMP/generated_checkpoint"
+                 --prepared "$RUNNER_TEMP/precision-reference"
                  --backend "$BACKEND" --device "$DEVICE")
           if [[ -z "$RELEASE" ]]; then
-            "${probe[@]}" --arithmetic --plan "$RUNNER_TEMP/generated-checkpoint-plan.json" \
-              --results "$RESULT_DIR/arithmetic"
+            "${probe[@]}" --plan "$RUNNER_TEMP/generated-checkpoint-plan.json" \
+              --results "$RESULT_DIR/generated"
           else
             status=0
             "${probe[@]}" --shape deep --shape wide --results "$RESULT_DIR/generated" || status=1

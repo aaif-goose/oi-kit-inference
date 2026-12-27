@@ -91,7 +91,9 @@ measure this sensitivity.
   width. Packed affine matrices exercise both endpoints of each group with
   corresponding scales and biases. The native runner must report generating
   stress matrices. The ordinary publisher, processor, cache, storage and
-  decision checks still apply to every selected input.
+  decision checks still apply to every selected input. `--include-stress`
+  runs the compact case and the stress replay together on the same shard.
+  The replay carries the suffix `.stress` in logs and reports.
 - [Dense calibration](generated_checkpoints/calibrate.py) uses the pinned
   [geometry and population statistics](generated_checkpoints/calibration.json)
   for Qwen2, Qwen3 and LFM2. Independent normal draws use seed 173 and
@@ -117,14 +119,16 @@ operators can accumulate or promote internally.
 
 | Comparison | Meaning |
 |---|---|
-| `native_vs_fp32` | Native BF16 checkpoint against the independent FP32 acceptance target |
+| `native_vs_fp32` | FP32 activations with original BF16 weights against the FP32 publisher |
 | `widened_vs_fp32` | Native FP32 execution on exactly widened weights against that target |
-| `native_vs_bf16` | Native BF16 checkpoint against a BF16 publisher execution |
+| `native_vs_bf16` | Eager BF16 activations on those same weights against the BF16 publisher |
 | `publisher_bf16_vs_fp32` | Precision drift inside the independent publisher, reported separately |
 
-Full calibration fails on any failed native comparison, incomplete replay or
-load failure. Matching the BF16 publisher never excuses a failed FP32 comparison.
-A failed precision comparison alone cannot establish an operator defect.
+The probe requests both activation profiles at inspection and checks the
+score dtype before readback. All three native comparisons independently
+require the same checkpoint tolerances, top-five overlap and exact greedy
+IDs. Missing or incomplete runs fail. The two publishers can legitimately
+choose different tokens on the same inputs.
 
 ### Independent acceptance
 
@@ -981,9 +985,7 @@ probe=target/conformance/examples/generated_checkpoint
 python3 "$dir/run.py" --stress --plan "$scores/plan.json" --executable "$probe" \
   --backend candle --device cpu:0 --results "$scores/stress"
 python3 "$dir/report.py" "$scores/stress/results.json"
-python3 "$dir/calibrate.py" --arithmetic --plan "$scores/plan.json" --executable "$probe" \
-  --backend candle --device cpu:0 --results "$scores/arithmetic"
-python3 "$dir/calibrate.py" --shape deep --shape wide --executable "$probe" \
+python3 "$dir/calibrate.py" --plan "$scores/plan.json" --executable "$probe" \
   --backend candle --device cpu:0 --results "$scores/generated"
 python3 "$dir/calibrate.py" --shape release --case qwen3-safetensors-bf16 --executable "$probe" \
   --backend candle --device cpu:0 --results "$scores/released"
@@ -995,14 +997,35 @@ or `--local-releases DIR` with a subdirectory named for each catalog ID.
 Use `--replay probe.json` to take prompt and continuation IDs from a
 checkpoint probe. Default IDs match the ordinary text controls.
 
-Ordinary CI runs the selected compact catalog plus the generated
-`--arithmetic` controls for affected pinned profiles. The latter exercise
-only the widened FP32 comparison. The separate
+Ordinary CI runs the compact plan with `--include-stress`. For each
+selected ID in `calibration_cases`, the first shard of each placement
+also replays the deep and wide controls in both activation modes and the
+exact widening control. No published weights are required. The optional
+CUDA jobs run the same checks. The
 [Numerical checkpoint calibration workflow](../.github/workflows/checkpoint-calibration.yml)
-runs the stress set and both dense precisions on the four CPU and Metal
-placements each week, rotating one pinned publication. Manual dispatch
-selects a placement and zero, one or all releases. Its status includes
-numerical failures independently of the ordinary CI result.
+runs the stress set and dense controls on CPU and Metal each week,
+rotating one pinned publication. Manual dispatch selects a placement and
+zero, one or all releases.
+
+CPU libraries can use different BF16 reductions on different processors.
+The [reference workflow](../.github/workflows/calibration-reference.yml)
+executes both pinned publishers once on an Apple silicon CPU with four
+threads. Every placement consumes the same temporary bundle of generated
+inputs, scores and metadata. The replay verifies the profile, prompt,
+continuations, package versions and SHA-256 digests of the scores and
+input files. For releases only scores and metadata travel in the bundle.
+Each runner verifies the published files separately. To reproduce the CI
+reference on Apple silicon and replay it on another machine, transfer the
+bundle and use a plan for the same commit.
+
+```sh
+python3 "$dir/calibrate.py" --prepare "$scores/bundle" --plan "$scores/plan.json"
+python3 "$dir/calibrate.py" --prepared "$scores/bundle" --plan "$scores/plan.json" \
+  --executable "$probe" --backend candle --device cpu:0 --results "$scores/replay"
+```
+
+Without `--prepared`, the command runs the publishers on the local CPU.
+The report identifies the publisher platform and score digest.
 
 Plans with at least 600 cases or six exclusive cases use three CPU shards
 and two Metal shards per applicable placement. Other plans and stress runs
@@ -1011,9 +1034,9 @@ the entire original plan and executes its deterministic partition, preserving
 exclusive execution within that runner. `--shard INDEX COUNT` is one-based.
 The collector requires every planned partition, distinct invocation IDs,
 the original plan digest and the exact ordered case and reference-input lists.
-It compares the combined publisher input digests across placements. In a
-stress run numerical mismatches still permit an input comparison, while
-the execution job fails. Shard and subset reports identify their limited scope.
+It requires passing compact and stress results with the expected weight
+distribution and compares the combined publisher input digests across
+placements. Shard and subset reports identify their limited scope.
 
 ## Shared execution conformance
 

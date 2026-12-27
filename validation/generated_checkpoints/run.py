@@ -21,7 +21,7 @@ from pathlib import Path
 import reference_worker
 from outputs import check_outputs
 from plan import FULL_PREFILL_INPUTS, ROOT, parse_document, select, storage_inputs
-from shards import partition
+from shards import partition, with_stress
 from supervision import Supervisor
 
 TERMINAL_FAILURE = b"\nGENERATED_CHECKPOINT_FAILED\n"
@@ -80,6 +80,8 @@ def run_case(
     supervisor.check()
     started = time.monotonic()
     log = directory / (case["id"] + (".ring.log" if ring else ".log"))
+    if case.get("stress_run"):
+        placement = [*placement, "--stress"]
     if ring:
         topology = "1x2x1" if "ring-pipeline" in case["tags"] else "2x1x1"
         placement = [*placement, "--ring", topology]
@@ -703,7 +705,9 @@ def main() -> int:
     )
     parser.add_argument("--shard", type=int, nargs=2, metavar=("INDEX", "COUNT"),
                         help="run a one-based partition of the verified plan")
-    parser.add_argument("--stress", action="store_true", help="run the planned family stress controls")
+    distribution = parser.add_mutually_exclusive_group()
+    distribution.add_argument("--stress", action="store_true", help="run only the family stress controls")
+    distribution.add_argument("--include-stress", action="store_true", help="add stress replays to selected cases")
     parser.add_argument("--verbose", action="store_true", help="print full per-case failure logs")
     parser.add_argument("--backend", default="candle")
     parser.add_argument("--device", default="cpu:0")
@@ -761,6 +765,10 @@ def main() -> int:
         if len(cases) != len(args.case):
             output.unlink(missing_ok=True)
             parser.error("--case requires distinct IDs present in the plan")
+    if args.include_stress:
+        if args.ring_loopback:
+            parser.error("--include-stress requires ordinary single-device execution")
+        cases = with_stress(cases)
     logs = [args.results / (case["id"] + ".log") for case in cases]
     if args.ring_loopback:
         logs.extend(
@@ -916,7 +924,7 @@ def main() -> int:
                 "worktree": args.worktree,
                 "mode": mode,
                 "shard": args.shard,
-                "distribution": "stress" if args.stress else "compact",
+                "distribution": "both" if args.include_stress else "stress" if args.stress else "compact",
                 "base": plan["base"],
                 "numerical_reference": plan["numerical_reference"],
                 "publisher_summary": dict(summary),

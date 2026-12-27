@@ -7,6 +7,11 @@
     "image", "video", "video-sampled", "audio", "audio-tail", "audio-prepared"
   ],
   "inventory_complete": true,
+  "calibration_cases": [
+    "lfm2-safetensors-bf16",
+    "qwen25-safetensors-bf16",
+    "qwen3-safetensors-bf16"
+  ],
   "stress_cases": [
     "deepseek-v3-safetensors-unsloth-bf16",
     "deepseek-v4-mlx-flash-bf16",

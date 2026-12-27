@@ -1,10 +1,14 @@
 //! Full-prompt and cached controls for dense causal calibration. The publisher
 //! never receives native values. Each comparison uses the checkpoint policy.
 
-use super::{cached_rows, load, prefill, ArtifactFormat, Encoding, Fixture};
+use super::{cached_rows, load_inspected, prefill, ArtifactFormat, Encoding, Fixture};
 use anyhow::{ensure, Context, Result};
+use oi_kit_inference::api::{
+    inspect_artifact, inspect_dense_artifact, ArtifactSource, DenseActivationPrecision,
+};
 use oi_kit_inference_architectures::configuration::ModelKind;
 use oi_kit_inference_evaluation::{compare_checkpoint_logit_rows, ParityMetrics};
+use oi_kit_inference_nn::{Tensor, TensorElementType};
 use safetensors::{Dtype, SafeTensors};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -14,7 +18,7 @@ use std::path::{Path, PathBuf};
 #[serde(deny_unknown_fields)]
 struct Request {
     family: String,
-    checkpoint: Option<PathBuf>,
+    checkpoint: PathBuf,
     widened: PathBuf,
     reference: PathBuf,
     prompt: Vec<i32>,
@@ -73,18 +77,36 @@ pub(super) fn run(path: &Path) -> Result<()> {
         ensure!(scores.iter().all(|v| v.is_finite()), "nonfinite reference");
         Ok(scores)
     };
-    let native = |path: PathBuf, encoding| -> Result<Vec<f32>> {
+    let native = |path: PathBuf, precision: Option<DenseActivationPrecision>| -> Result<Vec<f32>> {
         let fixture = Fixture {
             checkpoint: path.clone(),
             reference_checkpoint: path,
             format: ArtifactFormat::SafeTensors,
-            encoding,
+            encoding: if precision.is_some() {
+                Encoding::Bf16
+            } else {
+                Encoding::F32
+            },
             family,
             vocabulary: width,
             shards: 1,
         };
-        let mut runtime = load(&fixture.checkpoint, &fixture, true)?;
+        let source = ArtifactSource::new(&fixture.checkpoint);
+        let inspected = match precision {
+            Some(mode) => inspect_dense_artifact(&source, mode)?,
+            None => inspect_artifact(&source)?,
+        };
+        let mut runtime = load_inspected(inspected, &fixture, true, Default::default())?;
         let scores = prefill(&mut runtime, &request.prompt)?;
+        let expected = match precision {
+            Some(DenseActivationPrecision::Bfloat16) => TensorElementType::Bf16,
+            _ => TensorElementType::F32,
+        };
+        ensure!(
+            scores.element_type() == Some(expected),
+            "unexpected score precision {:?}, expected {expected:?}",
+            scores.element_type()
+        );
         let ordinary = cached_rows(&mut runtime, scores, &request.continuation)?;
         let all = prefill::with_earlier_rows(&mut runtime, &request.prompt, ordinary)?;
         ensure!(
@@ -97,17 +119,16 @@ pub(super) fn run(path: &Path) -> Result<()> {
         Ok(all.concat())
     };
     let fp32 = read("fp32")?;
-    let widened = native(request.widened, Encoding::F32)?;
-    let mut measurements = json!({
+    let bf16 = read("bf16")?;
+    let widened = native(request.widened, None)?;
+    let observed = native(request.checkpoint.clone(), Some(DenseActivationPrecision::Float32))?;
+    let reduced = native(request.checkpoint, Some(DenseActivationPrecision::Bfloat16))?;
+    let measurements = json!({
         "widened_vs_fp32": compare(&widened, &fp32, rows, width)?,
+        "native_vs_fp32": compare(&observed, &fp32, rows, width)?,
+        "native_vs_bf16": compare(&reduced, &bf16, rows, width)?,
+        "publisher_bf16_vs_fp32": compare(&bf16, &fp32, rows, width)?,
     });
-    if let Some(checkpoint) = request.checkpoint {
-        let bf16 = read("bf16")?;
-        let observed = native(checkpoint, Encoding::Bf16)?;
-        measurements["native_vs_fp32"] = compare(&observed, &fp32, rows, width)?;
-        measurements["native_vs_bf16"] = compare(&observed, &bf16, rows, width)?;
-        measurements["publisher_bf16_vs_fp32"] = compare(&bf16, &fp32, rows, width)?;
-    }
     println!("CALIBRATION {measurements}");
     ensure!(
         measurements

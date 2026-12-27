@@ -1,0 +1,66 @@
+name: Prepare precision references
+
+on:
+  workflow_call:
+    inputs:
+      artifact:
+        type: string
+        required: true
+      planned:
+        type: boolean
+        default: false
+      release:
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  reference:
+    # The CPU reduction order is part of the BF16 publisher. Reuse its
+    # exact weights and both sets of scores on every native placement.
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: validation/generated_checkpoints/requirements.txt
+      - uses: actions/download-artifact@v4
+        if: inputs.planned
+        with:
+          name: generated-plan
+          path: ${{ runner.temp }}
+      - name: Run both pinned CPU publishers once
+        env:
+          PLANNED: ${{ inputs.planned }}
+          RELEASE: ${{ inputs.release }}
+        run: |
+          root=validation/generated_checkpoints
+          python3 -m pip install -r "$root/requirements.txt"
+          prepare=(python3 "$root/calibrate.py" --prepare "$RUNNER_TEMP/precision-reference")
+          if [[ "$PLANNED" == true ]]; then
+            "${prepare[@]}" --plan "$RUNNER_TEMP/generated-checkpoint-plan.json"
+          else
+            "${prepare[@]}" --shape deep --shape wide
+          fi
+          if [[ -n "$RELEASE" && "$RELEASE" != none ]]; then
+            cases=()
+            if [[ "$RELEASE" != all ]]; then cases=(--case "$RELEASE"); fi
+            "${prepare[@]}" --shape release "${cases[@]}"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact }}
+          path: ${{ runner.temp }}/precision-reference
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+          retention-days: 1

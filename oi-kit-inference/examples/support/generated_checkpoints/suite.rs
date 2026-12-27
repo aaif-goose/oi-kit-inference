@@ -1295,8 +1295,16 @@ fn load_with_residency(
     check_encoding: bool,
     residency: oi_kit_inference_core::ResidencyPlan,
 ) -> Result<Runtime> {
-    let source = ArtifactSource::new(path);
-    let inspected = inspect_artifact(&source)?;
+    let inspected = inspect_artifact(&ArtifactSource::new(path))?;
+    load_inspected(inspected, fixture, check_encoding, residency)
+}
+
+fn load_inspected(
+    inspected: oi_kit_inference::api::ArtifactInspection,
+    fixture: &Fixture,
+    check_encoding: bool,
+    residency: oi_kit_inference_core::ResidencyPlan,
+) -> Result<Runtime> {
     ensure!(
         inspected.format() == fixture.format,
         "unexpected artifact format"

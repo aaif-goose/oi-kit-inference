@@ -11,6 +11,17 @@ from report import input_digest
 PLACEMENTS = ("candle-cpu", "mlx-cpu", "candle-metal", "mlx-metal")
 
 
+def with_stress(cases):
+    """Keep both distributions on the same runner, with distinct logs and evidence."""
+    # The catalog ID grammar excludes dots. Derived IDs cannot shadow a case.
+    replays = []
+    for case in cases:
+        replays.append(case)
+        if case["stress"]:
+            replays.append(dict(case, id=case["id"] + ".stress", stress_run=True))
+    return replays
+
+
 def partition(cases, index, count):
     """Stripe the two cost classes independently, in deterministic catalog order."""
     if not 1 <= index <= count <= max(1, len(cases)):
@@ -36,8 +47,6 @@ def matrix(plan, placement, *, stress=False):
 
 def verify(plan, sha, jobs, directory, *, stress=False):
     """Reject partial, stale or duplicate partitions before comparing replays."""
-    # Stress jobs can report a real numerical mismatch. Their nonzero status
-    # fails calibration independently of the publisher input identity check.
     expected = {(j["placement"], j["index"]): j["count"] for j in jobs}
     cases = [c for c in plan["cases"] if c["stress"]] if stress else plan["cases"]
     seen = set()
@@ -56,20 +65,20 @@ def verify(plan, sha, jobs, directory, *, stress=False):
             or data["mode"] != ("stress" if stress else "shard")
             or data["plan_sha256"] != sha
             or data["head"] != plan["head"]
-            or data["distribution"] != ("stress" if stress else "compact")
+            or data["distribution"] != ("stress" if stress else "both")
             or data["worktree"] is not plan["selection"]["worktree"]
             or not data["run_id"]
             or data["run_id"] in seen
         ):
             raise ValueError(f"{path}: unexpected or repeated shard")
         seen.add(data["run_id"])
-        required = cases if stress else partition(cases, index, count)
+        required = cases if stress else with_stress(partition(cases, index, count))
         actual = data["cases"]
         if [case["id"] for case in actual] != [case["id"] for case in required] or any(
             case["reference_inputs"] != planned["reference_inputs"]
             or not case["native_complete"]
-            or (not stress and case["passed"] is not True)
-            or (stress and not case["stress_matrices"])
+            or case["passed"] is not True
+            or bool(case["stress_matrices"]) != (stress or planned.get("stress_run", False))
             for case, planned in zip(actual, required)
         ):
             raise ValueError(f"{path}: failed, missing or unexpected checkpoint case")

@@ -250,6 +250,9 @@ def summarize(data):
         print(f"Plan shard {index} of {count}\n")
     if data.get("distribution") == "stress":
         print("Family stress distribution. Compact catalog coverage is reported separately.\n")
+    elif data.get("distribution") == "both":
+        count = sum(case["id"].endswith(".stress") for case in cases)
+        print(f"Compact catalog cases {len(cases) - count} · Family stress replays {count}\n")
     print(
         f"Publisher FP32 compared **{compared}/{len(cases)}** cases across "
         f"{len({case['family'] for case in cases})} families. "
