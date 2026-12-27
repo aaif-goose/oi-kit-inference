@@ -242,6 +242,8 @@ impl LinearOperator<RocmTensor> for RocmLinear {
 #[derive(Clone, Debug, Parameterized)]
 #[parameterized(tensor = "RocmTensor")]
 pub struct RocmEmbedding {
+    #[parameter(skip)]
+    f32_lookup: bool,
     weight: Parameter<RocmTensor>,
 }
 
@@ -254,6 +256,7 @@ impl RocmEmbedding {
             return Err(invalid("embedding requires native projection arithmetic"));
         }
         Ok(Self {
+            f32_lookup: spec.f32_lookup,
             weight: Parameter::new(
                 spec.weight,
                 matrix_slot(&spec.format, spec.vocabulary, spec.dimensions, context)?,
@@ -264,7 +267,11 @@ impl RocmEmbedding {
 
 impl EmbeddingOperator<RocmTensor> for RocmEmbedding {
     fn output_element_type(&self) -> Option<TensorElementType> {
-        self.weight.as_ref().element_type()
+        if self.f32_lookup {
+            Some(TensorElementType::F32)
+        } else {
+            self.weight.as_ref().element_type()
+        }
     }
 
     fn weighted_sum(
@@ -294,7 +301,14 @@ impl EmbeddingOperator<RocmTensor> for RocmEmbedding {
         if weight.is_packed() {
             return packed_rows(weight, input, context);
         }
-        weight.take_axis(input, 0, context)
+        // Promote the gathered rows only. The tied projection shares the
+        // stored table and promotes its operands under native arithmetic.
+        let rows = weight.take_axis(input, 0, context)?;
+        if self.f32_lookup {
+            rows.cast_dtype(DType::F32, context)
+        } else {
+            Ok(rows)
+        }
     }
 
     fn as_linear(

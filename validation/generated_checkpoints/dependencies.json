@@ -37,7 +37,7 @@
       "all": true
     },
     {
-      "path": "oi-kit-inference-backend-rocm/src/checkpoint.rs",
+      "prefix": "oi-kit-inference-backend-rocm/src/",
       "all": true
     },
     {
@@ -453,10 +453,6 @@
       "all": true
     },
     {
-      "path": "oi-kit-inference-backend-rocm/src/operators.rs",
-      "all": true
-    },
-    {
       "path": "oi-kit-inference/src/runtime/speculative.rs",
       "all": true
     },
@@ -532,18 +528,6 @@
     },
     {
       "path": "oi-kit-inference-architectures/src/lfm3/block.rs",
-      "all": true
-    },
-    {
-      "path": "oi-kit-inference-backend-rocm/src/attention.rs",
-      "all": true
-    },
-    {
-      "path": "oi-kit-inference-backend-rocm/src/cache/paged.rs",
-      "all": true
-    },
-    {
-      "path": "oi-kit-inference-backend-rocm/src/rotary.rs",
       "all": true
     },
     {
