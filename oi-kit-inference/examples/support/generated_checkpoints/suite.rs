@@ -1295,21 +1295,7 @@ fn load_with_residency(
     check_encoding: bool,
     residency: oi_kit_inference_core::ResidencyPlan,
 ) -> Result<Runtime> {
-    // Compact and stress rows use the FP32 publisher. The calibration
-    // controls separately check ordinary inspection against eager BF16.
-    let source = ArtifactSource::new(path);
-    let inspected = if matches!(fixture.family, "qwen2" | "qwen3" | "lfm2")
-        && matches!(fixture.encoding, Encoding::Bf16)
-        && fixture.format == ArtifactFormat::SafeTensors
-        && path == fixture.checkpoint
-    {
-        oi_kit_inference::api::inspect_dense_artifact(
-            &source,
-            oi_kit_inference::api::DenseActivationPrecision::Float32,
-        )?
-    } else {
-        inspect_artifact(&source)?
-    };
+    let inspected = inspect_artifact(&ArtifactSource::new(path))?;
     load_inspected(inspected, fixture, check_encoding, residency)
 }
 
@@ -1463,11 +1449,22 @@ fn restore_prefix(runtime: &mut Runtime, tokens: &[i32]) -> Result<()> {
 }
 
 fn causal(fixture: Fixture) -> Result<()> {
-    causal_probe(fixture, None)
+    causal_probe(fixture, None, None)
 }
 
-fn causal_probe(fixture: Fixture, audio: Option<&Path>) -> Result<()> {
-    let mut actual = load(&fixture.checkpoint, &fixture, true)?;
+fn causal_probe(
+    fixture: Fixture,
+    audio: Option<&Path>,
+    precision: Option<oi_kit_inference::api::DenseActivationPrecision>,
+) -> Result<()> {
+    let mut actual = match precision {
+        Some(precision) => {
+            let source = ArtifactSource::new(&fixture.checkpoint);
+            let inspected = oi_kit_inference::api::inspect_dense_artifact(&source, precision)?;
+            load_inspected(inspected, &fixture, true, Default::default())?
+        }
+        None => load(&fixture.checkpoint, &fixture, true)?,
+    };
     // Compare cache state with the same per-row arithmetic when the backend
     // can retain it across a batch.
     let causal_prefill = |runtime: &mut Runtime, ids: &[i32]| {
@@ -2643,7 +2640,15 @@ fn exercise(args: &crate::Args) -> Result<()> {
             &scratch.path().join("DeepSeek-V4-Flash-MTP-bf16"),
         )?;
     }
-    causal(fixture)
+    // Only the calibrated dense recipes need explicit FP32 for the compact
+    // and stress publisher. Sparse recipes can share the same family and dtype.
+    let precision = match recipe {
+        "qwen2-bf16" | "qwen3-bf16" | "lfm2-bf16" => {
+            Some(oi_kit_inference::api::DenseActivationPrecision::Float32)
+        }
+        _ => None,
+    };
+    causal_probe(fixture, None, precision)
 }
 
 struct CaseArguments<'a>(&'a crate::Args);

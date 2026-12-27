@@ -226,6 +226,7 @@ fn language_probe(
             shards: 1,
         },
         Some(artifact),
+        None,
     )
 }
 
