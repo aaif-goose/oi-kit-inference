@@ -480,7 +480,14 @@ impl ResidentKeyValueStorage for CandleCacheStorage {
                 "cache capacity cannot truncate a new prefix",
             ));
         }
-        let backing = if capacity == length {
+        let backing = if capacity == length && tensor.value.device().is_metal() {
+            // Like the padded allocation below, this private prefix is consumed
+            // on the same FIFO. Metal retains both bindings until the copy
+            // completes. The enclosing submission still checks queue errors.
+            queue.validate_tensor_device(tensor)?;
+            oi_kit_inference_core::cache::copy_profiling::record_copy(|| Self::bytes(tensor));
+            tensor.compact(queue).map_err(BackendFailure::from_error)?
+        } else if capacity == length {
             Self::compact_tokens(tensor, queue)?
         } else {
             // Padding a strided view can return a transposed concatenation.
