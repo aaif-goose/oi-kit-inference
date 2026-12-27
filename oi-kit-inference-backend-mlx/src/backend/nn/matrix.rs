@@ -612,6 +612,17 @@ fn bf16_projection(
         {
             return bf16_short_column_projection(input, weight, rows, outputs, stream).map(Some);
         }
+        // A single activation row has no reuse across rows. Give each
+        // output a full SIMD group and overlap eight loads per lane without
+        // changing its stride-32 accumulation order or the bias epilogue.
+        let vector = rows == 1
+            && groups.is_none()
+            && !columns
+            && (512..=8192).contains(&width)
+            && width % 32 == 0
+            && (128..=8192).contains(&outputs)
+            && outputs % 4 == 0;
+        let tile_dense = tile_dense && !vector;
         // A wide, short projection amortizes a partial output tile over many full ones.
         if tile_dense && (1..=4).contains(&rows) && outputs >= 4096 && outputs % 32 != 0 {
             return bf16_paired_row_tile(input, weight, rows, width, outputs, stream).map(Some);
@@ -651,7 +662,9 @@ fn bf16_projection(
         let config = CustomKernelConfig::new()
             .with_template_arg_int(
                 "LOAD_STEPS",
-                if rows == 1 {
+                if vector {
+                    8
+                } else if rows == 1 {
                     row_dot_load_steps(width, outputs)
                 } else {
                     1
@@ -670,7 +683,7 @@ fn bf16_projection(
                 if tile_rows { (rows - 1) / 4 + 1 } else { rows },
                 outputs,
             ])
-            .with_thread_group([32, 1, 1])
+            .with_thread_group([32, 1, if vector { 4 } else { 1 }])
             .with_output_arg([rows, outputs], Dtype::Bfloat16);
         let mut output = KERNEL.with(|cell| -> Result<Vec<Array>, Exception> {
             if cell.borrow().is_none() {
