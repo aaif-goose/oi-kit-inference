@@ -2797,11 +2797,6 @@ fn resolve_safetensors_architecture(
     .map_err(|error| invalid_configuration(kind, error))?
     .map(std::sync::Arc::new)
     .or_else(|| {
-        qwen.as_ref()
-            .filter(|d| !d.args().is_moe())
-            .map(|d| d.common().clone())
-    })
-    .or_else(|| {
         k2.as_ref()
             .filter(|d| !d.args().is_moe())
             .map(|d| d.common().clone())

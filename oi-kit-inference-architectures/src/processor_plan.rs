@@ -676,7 +676,16 @@ impl ArtifactArchitecturePlan {
         &self,
     ) -> Option<&std::sync::Arc<crate::decoder::DecoderDeclaration>> {
         self.safetensors_architecture()
-            .and_then(|plan| plan.dense.as_ref())
+            .and_then(|plan| {
+                // Qwen owns its common declaration. Catalog admission can change
+                // lookup arithmetic, so never retain a second Arc to the old scopes.
+                plan.dense.as_ref().or_else(|| {
+                    plan.qwen
+                        .as_ref()
+                        .filter(|q| !q.args().is_moe())
+                        .map(|q| q.common())
+                })
+            })
             .or_else(|| self.gguf_plan().and_then(|plan| plan.dense.as_ref()))
     }
 
