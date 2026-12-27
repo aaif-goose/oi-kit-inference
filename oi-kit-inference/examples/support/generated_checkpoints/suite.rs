@@ -1295,7 +1295,21 @@ fn load_with_residency(
     check_encoding: bool,
     residency: oi_kit_inference_core::ResidencyPlan,
 ) -> Result<Runtime> {
-    let inspected = inspect_artifact(&ArtifactSource::new(path))?;
+    // Compact and stress rows use the FP32 publisher. The calibration
+    // controls separately check ordinary inspection against eager BF16.
+    let source = ArtifactSource::new(path);
+    let inspected = if matches!(fixture.family, "qwen2" | "qwen3" | "lfm2")
+        && matches!(fixture.encoding, Encoding::Bf16)
+        && fixture.format == ArtifactFormat::SafeTensors
+        && path == fixture.checkpoint
+    {
+        oi_kit_inference::api::inspect_dense_artifact(
+            &source,
+            oi_kit_inference::api::DenseActivationPrecision::Float32,
+        )?
+    } else {
+        inspect_artifact(&source)?
+    };
     load_inspected(inspected, fixture, check_encoding, residency)
 }
 

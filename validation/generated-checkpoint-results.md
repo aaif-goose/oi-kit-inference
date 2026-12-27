@@ -12,7 +12,8 @@ All 31 families pass on Candle CPU, Candle Metal, MLX CPU and MLX Metal,
 including storage equivalence where applicable.
 
 The dense controls compare **two separate native activation modes** on
-the same BF16 weights. Each mode must pass its matching CPU publisher.
+the same BF16 weights. Ordinary BF16 and explicit FP32 execution each
+use their matching CPU publisher.
 A third replay exactly widens the weights and checks FP32 execution.
 The [manifest](generated_checkpoints/calibration.json) pins source hashes,
 geometry and role statistics for Qwen2.5 0.5B Instruct, Qwen3 0.6B and

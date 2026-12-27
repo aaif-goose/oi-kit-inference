@@ -50,7 +50,7 @@ impl ModelConfigurationResolver for ModelConfigurations {
         &self,
         json: &Value,
     ) -> Result<ResolvedModelConfiguration<Self::ArtifactPlan>, ArtifactError> {
-        let resolved = resolve_with_precision(json, self.precision)?;
+        let resolved = resolve_model_config(json)?;
         let configuration = portable_model_configuration(json, &resolved)?;
         Ok(ResolvedModelConfiguration::new(
             configuration,
@@ -203,15 +203,9 @@ impl ModelConfigurationResolver for ModelConfigurations {
     ) -> Result<Self::ArtifactPlan, ArtifactError> {
         let plan = match format {
             ArtifactFormat::SafeTensors => {
-                if self.precision.is_some()
-                    && tensors.descriptors().any(|t| t.dtype != TensorDtype::Bf16)
-                {
-                    return Err(ArtifactError::InvalidArchitecturePlan(
-                        "explicit dense precision requires all parameters in BF16".into(),
-                    ));
-                }
                 let resolved_plan = resolved_plan.admit_safetensors_catalog(
                     tensors,
+                    self.precision,
                     configuration.json().ok_or_else(|| {
                         ArtifactError::InvalidArtifact(
                             "SafeTensors inspection omitted its source configuration".into(),
@@ -1882,22 +1876,50 @@ impl SafetensorsArchitecturePlan {
         Ok(())
     }
 
-    pub(crate) fn resolve_qwen_catalog(
+    pub(crate) fn resolve_decoder_catalog(
         &mut self,
         tensors: &TensorCatalog,
         source: &Value,
+        precision: Option<DenseActivationPrecision>,
     ) -> Result<(), ArtifactError> {
-        if let SafetensorsModelConfig::Qwen(args) = &self.model {
-            if let Some(args) = crate::qwen::resolve_mlx_catalog(args, source, tensors)
-                .map_err(ArtifactError::InvalidArchitecturePlan)?
-            {
+        // Only the admitted tensor headers establish uniform BF16 storage.
+        // Configuration dtype hints can also describe mixed or packed weights.
+        let eligible = match &self.model {
+            SafetensorsModelConfig::Qwen(args) => !args.is_moe(),
+            SafetensorsModelConfig::Lfm2(args) => !args.has_sparse_moe_layers(),
+            _ => false,
+        } && tensors.descriptors().all(|t| t.dtype == TensorDtype::Bf16);
+        if precision.is_some() && !eligible {
+            return Err(ArtifactError::InvalidArchitecturePlan(
+                "explicit dense precision requires standalone dense Qwen2, Qwen3 or LFM2 with all parameters in BF16".into(),
+            ));
+        }
+        let eager = eligible && precision != Some(DenseActivationPrecision::Float32);
+        match &mut self.model {
+            SafetensorsModelConfig::Qwen(args) => {
+                let packed = crate::qwen::resolve_mlx_catalog(args, source, tensors)
+                    .map_err(ArtifactError::InvalidArchitecturePlan)?;
+                if let Some(resolved) = packed {
+                    *args = resolved;
+                } else if eager {
+                    args.eager_bf16 = true;
+                } else {
+                    return Ok(());
+                }
                 let declaration = crate::qwen::Declaration::new(args.clone())
                     .map_err(|error| invalid_configuration(self.kind, error))?;
                 self.checkpoint = crate::qwen::safetensors_plan(&declaration, true)
                     .map_err(ArtifactError::InvalidArchitecturePlan)?;
                 self.qwen = Some(std::sync::Arc::new(declaration));
-                self.model = SafetensorsModelConfig::Qwen(args);
             }
+            SafetensorsModelConfig::Lfm2(args) if eager => {
+                args.eager_bf16 = true;
+                self.lfm2 = Some(std::sync::Arc::new(
+                    crate::lfm2::Declaration::new(args.clone())
+                        .map_err(|error| invalid_configuration(self.kind, error))?,
+                ));
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -2033,9 +2055,8 @@ impl SafetensorsArchitecturePlan {
             resolve_safetensors_plan(&catalog, &self.checkpoint)
                 .map_err(invalid_checkpoint_validation)?,
         );
-        // A BF16 table stores the exact inputs. Promote the gathered rows before
-        // scaling, residual accumulation and cache writes. Tied readout still
-        // uses the original table. Resolve aliases against the admitted plan.
+        // Resolve aliases before applying an FP32 lookup policy. Only the
+        // gathered rows widen. Tied readout still uses the original table.
         let bf16_lookup = |statics: &crate::decoder::StaticModuleConstruction| {
             let slot = &statics.embedding_spec().weight;
             crate::preparation::resolve_floating_state_dtype_source(
@@ -2592,9 +2613,8 @@ fn portable_stored_dtype(dtype: &TensorDtype) -> StoredDtype {
 fn resolve_safetensors_architecture(
     json: &Value,
     kind: ModelKind,
-    precision: Option<DenseActivationPrecision>,
 ) -> Result<SafetensorsArchitecturePlan, ArtifactError> {
-    let mut model = match kind {
+    let model = match kind {
         ModelKind::Mistral3 if crate::mistral_moe::recognizes(json) => {
             crate::mistral_moe::parse(json)
                 .map(SafetensorsModelConfig::MlaMoe)
@@ -2710,21 +2730,6 @@ fn resolve_safetensors_architecture(
                 .map_err(|error| invalid_configuration(kind, error))
         }
     }?;
-    if let Some(precision) = precision {
-        let eager = match &mut model {
-            SafetensorsModelConfig::Qwen(args) if !args.is_moe() => &mut args.eager_bf16,
-            SafetensorsModelConfig::Lfm2(args) if !args.has_sparse_moe_layers() => {
-                &mut args.eager_bf16
-            }
-            _ => {
-                return Err(ArtifactError::InvalidArchitecturePlan(
-                    "explicit dense precision requires standalone dense Qwen2, Qwen3 or LFM2"
-                        .into(),
-                ))
-            }
-        };
-        *eager = precision == DenseActivationPrecision::Bfloat16;
-    }
     let moshi_parameters = match &model {
         SafetensorsModelConfig::Moshi(config) => Some(
             crate::moshi::parameter_contract(config)
@@ -2943,15 +2948,8 @@ pub struct ResolvedModelConfig {
 
 /// Resolves and validates one config into its architecture-owned dispatch identity.
 pub fn resolve_model_config(json: &Value) -> Result<ResolvedModelConfig, ArtifactError> {
-    resolve_with_precision(json, None)
-}
-
-fn resolve_with_precision(
-    json: &Value,
-    precision: Option<DenseActivationPrecision>,
-) -> Result<ResolvedModelConfig, ArtifactError> {
     let resolved = resolve_model_identity(json)?;
-    let architecture = resolve_safetensors_architecture(json, resolved.kind, precision)?;
+    let architecture = resolve_safetensors_architecture(json, resolved.kind)?;
     Ok(ResolvedModelConfig {
         kind: resolved.kind,
         model_type: resolved.model_type,
@@ -2981,7 +2979,8 @@ pub fn inspect_artifact_source(
 }
 
 /// Selects activation precision at admission for standalone dense Qwen2,
-/// Qwen3 and LFM2 BF16 SafeTensors. An inapplicable request fails before load.
+/// Qwen3 and LFM2 BF16 SafeTensors. Ordinary inspection selects BF16 for
+/// these artifacts. An inapplicable explicit request fails before load.
 pub fn inspect_dense_artifact(
     source: &oi_kit_inference_core::artifact::ArtifactSource,
     precision: DenseActivationPrecision,

@@ -361,7 +361,7 @@ def main():
     cases = {c["id"]: c for c in catalog["cases"]}
     if (
         not profiles
-        or set(profiles) != set(catalog["calibration_cases"])
+        or set(profiles) != set(catalog["bf16_default_cases"])
         or any(key not in profiles for key in args.case or [])
     ):
         parser.error("select calibration cases from " + ", ".join(profiles))

@@ -48,19 +48,23 @@ application operations. [Memory policy](generation-memory.md)
 ## Activation precision for dense BF16 checkpoints
 
 The family selects activation arithmetic during artifact inspection, before
-parameter construction, state sizing or device selection. Dense Qwen2, Qwen3,
-LFM2, Gemma2 and Qwen3-VL SafeTensors with BF16 embedding tables use FP32
-lookup by default. Backends promote the gathered rows. The original weights
-remain available for mixed projections and tied readout. The declared
-floating cache follows the lookup precision, so an uncompressed FP32 cache
-uses twice the scalar storage of BF16. Explicit cache encodings still apply.
+parameter construction, state sizing or device selection. Standalone dense Qwen2,
+Qwen3 and LFM2 default to eager BF16 when every SafeTensors parameter is
+BF16. Inspection uses the tensor headers, independent of configuration
+dtype hints. Mixed checkpoints in these families with a BF16 table and
+Gemma2 and Qwen3-VL SafeTensors with BF16 tables use FP32 lookup.
 
 `api::inspect_dense_artifact` accepts `DenseActivationPrecision::Float32`
-or `Bfloat16` for standalone dense Qwen2, Qwen3 and LFM2 with all-BF16
-SafeTensors. The resulting inspection goes through ordinary model preparation,
-including controlled execution. Cache fingerprints distinguish eager BF16
-from default execution. In eager BF16, rotary tables and individual products
-round to input precision. Attention rounds the dot and scaled scores before
+or `Bfloat16` for the same all-BF16 dense artifacts. Both profiles retain
+the original weights, including tied readout. FP32 lookup promotes the
+gathered rows. The resulting inspection goes through ordinary preparation
+and controlled execution. Cache fingerprints distinguish the profiles.
+Execution and memory sizing use the same admitted lookup declaration.
+Uncompressed floating cache elements occupy two bytes in BF16 and four
+bytes in FP32. Explicit cache encodings still apply.
+
+In eager BF16, rotary tables and individual products round to input
+precision. Attention rounds the dot and scaled scores before
 FP32 softmax and rounds probabilities before the value product. A biased
 Qwen projection uses `RowMajorAffine`, adds bias in FP32 and rounds the
 affine result once. Qwen RMS normalization uses `EightLaneInputPrecision`

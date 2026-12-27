@@ -124,10 +124,11 @@ operators can accumulate or promote internally.
 | `native_vs_bf16` | Eager BF16 activations on those same weights against the BF16 publisher |
 | `publisher_bf16_vs_fp32` | Precision drift inside the independent publisher, reported separately |
 
-The probe requests both activation profiles at inspection and checks the
-score dtype before readback. All three native comparisons independently
-require the same checkpoint tolerances, top-five overlap and exact greedy
-IDs. Missing or incomplete runs fail. The two publishers can legitimately
+The BF16 replay uses ordinary inspection. The compact and stress cases and
+the FP32 replay explicitly request FP32 on those same BF16 artifacts.
+The calibration probe checks the score dtype before readback. All three
+native comparisons independently require the same checkpoint tolerances,
+top-five overlap and exact greedy IDs. Missing or incomplete runs fail. The two publishers can legitimately
 choose different tokens on the same inputs.
 
 ### Independent acceptance
@@ -998,7 +999,7 @@ Use `--replay probe.json` to take prompt and continuation IDs from a
 checkpoint probe. Default IDs match the ordinary text controls.
 
 Ordinary CI runs the compact plan with `--include-stress`. For each
-selected ID in `calibration_cases`, the first shard of each placement
+selected ID in `bf16_default_cases`, the first shard of each placement
 also replays the deep and wide controls in both activation modes and the
 exact widening control. No published weights are required. The optional
 CUDA jobs run the same checks. The

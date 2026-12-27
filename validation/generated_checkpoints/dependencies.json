@@ -233,6 +233,14 @@
       "all": true
     },
     {
+      "path": "validation/generated_checkpoints/calibration.json",
+      "all": true
+    },
+    {
+      "path": "validation/generated_checkpoints/calibrate.py",
+      "all": true
+    },
+    {
       "path": "validation/generated_checkpoints/publisher_weights.py",
       "all": true
     },

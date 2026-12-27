@@ -1116,6 +1116,7 @@ impl ArtifactArchitecturePlan {
     pub(crate) fn admit_safetensors_catalog(
         mut self,
         tensors: &oi_kit_inference_core::checkpoint::TensorCatalog,
+        precision: Option<crate::configuration::DenseActivationPrecision>,
         source: &serde_json::Value,
         quantization_manifest: Option<&[u8]>,
     ) -> Result<Self, oi_kit_inference_core::artifact::ArtifactError> {
@@ -1127,7 +1128,7 @@ impl ArtifactArchitecturePlan {
                 plan.resolve_deepseek_v4_catalog(tensors, source)?;
                 plan.resolve_gemma4_catalog(tensors)?;
                 plan.resolve_diffusion_gemma_catalog(tensors, source)?;
-                plan.resolve_qwen_catalog(tensors, source)?;
+                plan.resolve_decoder_catalog(tensors, source, precision)?;
                 plan.resolve_packed_expert_catalog(tensors, quantization_manifest)?;
                 plan.admit_catalog(tensors)?;
             }

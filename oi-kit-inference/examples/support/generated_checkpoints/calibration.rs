@@ -77,31 +77,24 @@ pub(super) fn run(path: &Path) -> Result<()> {
         ensure!(scores.iter().all(|v| v.is_finite()), "nonfinite reference");
         Ok(scores)
     };
-    let native = |path: PathBuf, precision: Option<DenseActivationPrecision>| -> Result<Vec<f32>> {
+    let native = |path: PathBuf, encoding: Encoding, expected: TensorElementType| -> Result<Vec<f32>> {
         let fixture = Fixture {
             checkpoint: path.clone(),
             reference_checkpoint: path,
             format: ArtifactFormat::SafeTensors,
-            encoding: if precision.is_some() {
-                Encoding::Bf16
-            } else {
-                Encoding::F32
-            },
+            encoding,
             family,
             vocabulary: width,
             shards: 1,
         };
         let source = ArtifactSource::new(&fixture.checkpoint);
-        let inspected = match precision {
-            Some(mode) => inspect_dense_artifact(&source, mode)?,
-            None => inspect_artifact(&source)?,
+        let inspected = if matches!(encoding, Encoding::Bf16) && expected == TensorElementType::F32 {
+            inspect_dense_artifact(&source, DenseActivationPrecision::Float32)?
+        } else {
+            inspect_artifact(&source)?
         };
         let mut runtime = load_inspected(inspected, &fixture, true, Default::default())?;
         let scores = prefill(&mut runtime, &request.prompt)?;
-        let expected = match precision {
-            Some(DenseActivationPrecision::Bfloat16) => TensorElementType::Bf16,
-            _ => TensorElementType::F32,
-        };
         ensure!(
             scores.element_type() == Some(expected),
             "unexpected score precision {:?}, expected {expected:?}",
@@ -120,9 +113,9 @@ pub(super) fn run(path: &Path) -> Result<()> {
     };
     let fp32 = read("fp32")?;
     let bf16 = read("bf16")?;
-    let widened = native(request.widened, None)?;
-    let observed = native(request.checkpoint.clone(), Some(DenseActivationPrecision::Float32))?;
-    let reduced = native(request.checkpoint, Some(DenseActivationPrecision::Bfloat16))?;
+    let widened = native(request.widened, Encoding::F32, TensorElementType::F32)?;
+    let observed = native(request.checkpoint.clone(), Encoding::Bf16, TensorElementType::F32)?;
+    let reduced = native(request.checkpoint, Encoding::Bf16, TensorElementType::Bf16)?;
     let measurements = json!({
         "widened_vs_fp32": compare(&widened, &fp32, rows, width)?,
         "native_vs_fp32": compare(&observed, &fp32, rows, width)?,
