@@ -67,6 +67,82 @@ record for additional media or speculative acceptance criteria. The comparator
 exits 0 on success, 1 for a comparison failure, and 2 for an invalid invocation
 or artifact.
 
+### Qwen3 text readout
+
+These runs compare the final prompt row and four cached predictions over
+151,936 logits each. The references run the publisher's Qwen3 equations
+in evaluation mode with eager CPU FP32 operations. The environment uses
+Python 3.11.18, PyTorch 2.15.0, Transformers 5.27.0, safetensors 0.8.0
+and gguf 0.19.0. The independent [decoder](../oi-kit-inference-evaluation/scripts/gguf_fp32_reference.py)
+and [GGUF mapping](generated_checkpoints/gguf_text.py) are pinned at
+`cd9303bba7b7ccdf757839e08ddd74fc3956dc4c`. Each conversion supplies its
+configuration and all weights. The official file ties the projection to
+the embedding. The bartowski file has a separate output weight. The runner
+loads the translated state strictly.
+
+* `QWEN` is [Qwen/Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B/tree/c1899de289a04d12100db370d81485cdf75e47ca).
+  The SHA-256 hashes of `config.json` and `model.safetensors` are
+  `660db3b73d788119c04535e48cf9be5f55bc3100841a718637ae695b442f27dd`
+  and `f47f71177f32bcd101b7573ec9171e6a57f4f4d31148d38e382306f42996874b`.
+* `OFFICIAL` is [Qwen3-0.6B-Q4_K_M.gguf](https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/tree/1eaf4d9657fe65ad10a51eab76a8db5b363bddaa).
+* `GGUF` is [Qwen_Qwen3-0.6B-Q4_K_M.gguf](https://huggingface.co/bartowski/Qwen_Qwen3-0.6B-GGUF/tree/7bcae0bc7b0606f1e948f8cdb31b98a2c10635db).
+  The command checks both GGUF artifact hashes before decoding.
+
+Use an empty off-tree `OUT` directory. Run each comparison independently
+to retain the failing reports as well as the passing ones.
+
+```sh
+cargo build --profile conformance -p oi-kit-inference --no-default-features \
+  --features candle-metal,mlx,metal,tensor-capture --example candle_gguf_reference --example checkpoint_probe
+examples=target/conformance/examples
+for layout in official q4 dense; do
+  ck="$QWEN"
+  set --
+  if [ "$layout" = official ]; then
+    ck="$OFFICIAL"
+    set -- --gguf-sha256 b0638f08417a2d3c8652760462eb5407c6e30173cf9608ad0820757a281eea0e
+  elif [ "$layout" = q4 ]; then
+    ck="$GGUF"
+    set -- --gguf-sha256 9acfc1e001311f34b4252001b626f2e466d592a42065f66571bff3790d4e1b14
+  fi
+  "$examples/checkpoint_probe" --model "$ck" --device gpu --warmup-runs 0 \
+    --input-ids 151644,872,198,3838,374,279,6722,315,9625,30,151645,198,151644,77091,198 \
+    --teacher-forced-ids 151667,198,32313,11 --output "$OUT/mlx-$layout"
+  OMP_NUM_THREADS=8 python validation/qwen3_readout_reference.py \
+    "$ck" "$OUT/mlx-$layout.json" "$OUT/replay-$layout" "$@"
+  for device in cpu:0 metal:0; do
+    "$examples/candle_gguf_reference" --device "$device" "$ck" "$OUT/replay-$layout.safetensors"
+  done
+  cargo run --locked -p oi-kit-inference-evaluation --bin oi-kit-inference-parity -- \
+    --actual "$OUT/mlx-$layout.json" --reference "$OUT/replay-$layout.json" \
+    --output "$OUT/comparison-$layout.json"
+done
+```
+
+On M3 Ultra, the limits are relative L2 ≤ 0.02, cosine ≥ 0.999,
+at least four common top-five IDs and matching argmax.
+
+| Backend | Artifact | Maximum relative L2 | Minimum cosine | Minimum overlap | Passing rows |
+|---|---|---:|---:|---:|---:|
+| Candle CPU | Qwen Q4_K_M | <0.000006 | >0.999999 | 5 | 5/5 |
+| Candle Metal | Qwen Q4_K_M | <0.000006 | >0.999999 | 5 | 5/5 |
+| MLX Metal | Qwen Q4_K_M | <0.000006 | >0.999999 | 5 | 5/5 |
+| Candle CPU | bartowski Q4_K_M | <0.000006 | >0.999999 | 5 | 5/5 |
+| Candle Metal | bartowski Q4_K_M | <0.000006 | >0.999999 | 5 | 5/5 |
+| MLX Metal | bartowski Q4_K_M | <0.000006 | >0.999999 | 5 | 5/5 |
+| Candle CPU | BF16 | 0.039201 | 0.999233 | 5 | 3/5 |
+| Candle Metal | BF16 | 0.038322 | 0.999354 | 4 | 3/5 |
+| MLX Metal | BF16 | 0.062412 | 0.998386 | 4 | 2/5 |
+
+BF16 fails score acceptance on all three devices. All five greedy IDs
+agree with the reference for each artifact. The first four IDs are
+`151667 198 32313 11`. The fifth is `279` for BF16 and the official
+Q4_K_M, and `773` for the bartowski Q4_K_M. Separately, comparing the
+decoded references with the original BF16 weights in FP32 measures
+conversion drift. The official file gives maximum relative L2 0.525478
+and minimum cosine 0.856027. The bartowski file gives maximum relative
+L2 0.516457 and minimum cosine 0.860142.
+
 ## Generated checkpoint coverage
 
 The [catalog](generated_checkpoints/catalog.json) identifies each generated

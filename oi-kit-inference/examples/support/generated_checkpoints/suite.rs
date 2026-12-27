@@ -1448,6 +1448,56 @@ fn restore_prefix(runtime: &mut Runtime, tokens: &[i32]) -> Result<()> {
     Ok(())
 }
 
+/// Compare committed decisions to the score consumer on the identical
+/// artifact and cached continuation. Keep the final vocabulary ID excluded
+/// so a padded projection cannot leak into the admitted domain.
+fn greedy_readout(fixture: &Fixture) -> Result<()> {
+    use oi_kit_inference_core::{
+        resolve_generation_config, GenerationConfigOverrides, TextGeneration, TextGenerationConfig,
+        TokenFilter, TokenOutput,
+    };
+    let mut runtime = load(&fixture.checkpoint, fixture, true)?;
+    let prefix = [1, 17, 7, 4, 17];
+    let admitted = fixture.vocabulary - 1;
+    let mut scores = prefill(&mut runtime, &prefix)?;
+    let mut expected = Vec::new();
+    for step in 0..3 {
+        let values = row(&runtime, scores, fixture.vocabulary)?;
+        let token = greedy(&values[..admitted]);
+        expected.push(u32::try_from(token)?);
+        if step == 2 {
+            break;
+        }
+        let input = backend::tokens(&runtime, &[i32::try_from(token)?])?;
+        scores =
+            backend::logits(runtime.decode(input)?.wait()?).context("missing decode scores")?;
+    }
+    runtime.reset()?;
+    let config = resolve_generation_config(
+        None,
+        GenerationConfigOverrides {
+            max_new_tokens: Some(expected.len()),
+            temperature: Some(0.0),
+            repetition_penalty: Some(1.0),
+            ..Default::default()
+        },
+    )?;
+    let _recording = oi_kit_inference_core::performance::Recorder::start();
+    let output = TextGeneration::with_token_filter(
+        &mut runtime,
+        prefix.into_iter().map(|id| id as u32).collect(),
+        TextGenerationConfig::new(config),
+        TokenFilter::allowed(vec![true; admitted])?,
+    )?
+    .map(|token| Ok(token?.token_id()?))
+    .collect::<Result<Vec<_>>>()?;
+    ensure!(
+        output == expected,
+        "greedy decisions {output:?} differ from score rows {expected:?}"
+    );
+    Ok(())
+}
+
 fn causal(fixture: Fixture) -> Result<()> {
     causal_probe(fixture, None, None)
 }
@@ -2639,6 +2689,9 @@ fn exercise(args: &crate::Args) -> Result<()> {
             &fixture.checkpoint,
             &scratch.path().join("DeepSeek-V4-Flash-MTP-bf16"),
         )?;
+    }
+    if matches!(recipe, "qwen2-bf16" | "qwen3-q4-k-m") && crate::selected_ring_rank().is_none() {
+        check("greedy_readout", "text", || greedy_readout(&fixture));
     }
     // Only the calibrated dense recipes need explicit FP32 for the compact
     // and stress publisher. Sparse recipes can share the same family and dtype.

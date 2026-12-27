@@ -19482,6 +19482,7 @@
       "recipe": "qwen2-bf16",
       "reference_inputs": ["text"],
       "tags": [
+        "greedy-readout",
         "storage-text",
         "qwen-checkpoint"
       ],
@@ -19505,6 +19506,7 @@
       "recipe": "qwen3-q4-k-m",
       "reference_inputs": ["text"],
       "tags": [
+        "greedy-readout",
         "storage-text",
         "qwen-checkpoint"
       ],
