@@ -102,6 +102,8 @@ pub struct RopeConfig {
 /// Validated LFM2/LFM2-MoE decoder configuration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelArgs {
+    /// Execute dense BF16 parameters with eager BF16 activation rounding.
+    pub eager_bf16: bool,
     /// Hugging Face model type (`lfm2` or `lfm2_moe`).
     pub model_type: String,
     /// Vocabulary size.
@@ -345,6 +347,7 @@ impl ModelArgsSource {
             (None, None) => None,
         };
         Ok(ModelArgs {
+            eager_bf16: false,
             model_type: self.model_type,
             vocab_size: self.vocab_size,
             hidden_size: self.hidden_size,
@@ -570,6 +573,7 @@ pub fn model_args_from_gguf_catalog(
     let expert_bias_name =
         |name: &str| name.contains("ffn_exp_probs_b") || name.contains("exp_probs_b");
     let args = ModelArgs {
+        eager_bf16: false,
         model_type: if is_moe { "lfm2_moe" } else { "lfm2" }.into(),
         vocab_size,
         hidden_size: gguf_i32(metadata, &key("embedding_length"))?,
@@ -624,6 +628,7 @@ pub fn prompt_cache_architecture_fingerprint(args: &ModelArgs) -> String {
         "lfm2",
         [
             ("model_type", args.model_type.clone()),
+            ("eager_bf16", args.eager_bf16.to_string()),
             ("hidden_size", args.hidden_size.to_string()),
             ("layers", args.num_hidden_layers.to_string()),
             ("layer_schedule", args.layer_schedule_fingerprint()),

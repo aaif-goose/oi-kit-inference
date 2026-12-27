@@ -24,12 +24,24 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use std::{collections::BTreeSet, path::Path};
 
-/// Stateless registry for every architecture family implemented by this crate.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ModelConfigurations;
+/// Activation and floating-state arithmetic for dense BF16 SafeTensors.
+/// Both profiles retain the original table and projection weights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DenseActivationPrecision {
+    /// Promote gathered rows before the first block.
+    Float32,
+    /// Retain BF16 activations and the eager publisher rounding boundaries.
+    Bfloat16,
+}
 
-/// Shared architecture registry used by facade and backend adapters.
-pub static MODEL_CONFIGURATIONS: ModelConfigurations = ModelConfigurations;
+/// Architecture registry with an optional explicit dense precision requirement.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ModelConfigurations {
+    precision: Option<DenseActivationPrecision>,
+}
+
+/// Shared architecture registry using each family's default precision.
+pub static MODEL_CONFIGURATIONS: ModelConfigurations = ModelConfigurations { precision: None };
 
 impl ModelConfigurationResolver for ModelConfigurations {
     type ArtifactPlan = crate::processor_plan::ArtifactArchitecturePlan;
@@ -38,7 +50,7 @@ impl ModelConfigurationResolver for ModelConfigurations {
         &self,
         json: &Value,
     ) -> Result<ResolvedModelConfiguration<Self::ArtifactPlan>, ArtifactError> {
-        let resolved = resolve_model_config(json)?;
+        let resolved = resolve_with_precision(json, self.precision)?;
         let configuration = portable_model_configuration(json, &resolved)?;
         Ok(ResolvedModelConfiguration::new(
             configuration,
@@ -53,6 +65,11 @@ impl ModelConfigurationResolver for ModelConfigurations {
         architecture: &str,
         checkpoint: &GgufCheckpoint,
     ) -> Result<ResolvedModelConfiguration<Self::ArtifactPlan>, ArtifactError> {
+        if self.precision.is_some() {
+            return Err(ArtifactError::InvalidArchitecturePlan(
+                "explicit dense precision requires BF16 SafeTensors".into(),
+            ));
+        }
         let (configuration, architecture) = resolve_gguf_configuration(architecture, checkpoint)?;
         Ok(ResolvedModelConfiguration::new(
             configuration,
@@ -186,6 +203,13 @@ impl ModelConfigurationResolver for ModelConfigurations {
     ) -> Result<Self::ArtifactPlan, ArtifactError> {
         let plan = match format {
             ArtifactFormat::SafeTensors => {
+                if self.precision.is_some()
+                    && tensors.descriptors().any(|t| t.dtype != TensorDtype::Bf16)
+                {
+                    return Err(ArtifactError::InvalidArchitecturePlan(
+                        "explicit dense precision requires all parameters in BF16".into(),
+                    ));
+                }
                 let resolved_plan = resolved_plan.admit_safetensors_catalog(
                     tensors,
                     configuration.json().ok_or_else(|| {
@@ -2009,10 +2033,11 @@ impl SafetensorsArchitecturePlan {
             resolve_safetensors_plan(&catalog, &self.checkpoint)
                 .map_err(invalid_checkpoint_validation)?,
         );
-        // Preserve the residual before the first block. Repeated BF16
-        // rounding can swap close logits or change the chosen VL experts.
-        let bf16_lookup = |decoder: &crate::decoder::DecoderDeclaration| {
-            let slot = &decoder.static_construction().embedding_spec().weight;
+        // A BF16 table stores the exact inputs. Promote the gathered rows before
+        // scaling, residual accumulation and cache writes. Tied readout still
+        // uses the original table. Resolve aliases against the admitted plan.
+        let bf16_lookup = |statics: &crate::decoder::StaticModuleConstruction| {
+            let slot = &statics.embedding_spec().weight;
             crate::preparation::resolve_floating_state_dtype_source(
                 &self.checkpoint,
                 slot.id.as_str(),
@@ -2022,16 +2047,30 @@ impl SafetensorsArchitecturePlan {
             .map_err(|error| ArtifactError::InvalidArchitecturePlan(error.to_string()))
         };
         match &self.model {
-            SafetensorsModelConfig::Llama(_) => {
-                let decoder = self.dense.as_mut().expect("admitted Llama scopes");
-                if bf16_lookup(decoder)? {
+            SafetensorsModelConfig::Llama(_) | SafetensorsModelConfig::Gemma2(_) => {
+                let decoder = self.dense.as_mut().expect("admitted dense scopes");
+                if bf16_lookup(decoder.static_construction())? {
                     std::sync::Arc::make_mut(decoder).set_f32_lookup();
                 }
             }
-            SafetensorsModelConfig::QwenVl(args) if args.text.is_moe() => {
+            SafetensorsModelConfig::Qwen(args) if !args.is_moe() && !args.eager_bf16 => {
+                let text = self.qwen.as_mut().expect("admitted Qwen scopes");
+                if bf16_lookup(text.common().static_construction())? {
+                    std::sync::Arc::make_mut(text).set_f32_lookup();
+                }
+            }
+            SafetensorsModelConfig::QwenVl(_) => {
                 let vl = self.vl.as_mut().expect("admitted VL scopes");
-                if bf16_lookup(vl.text_declaration().common())? {
+                if bf16_lookup(vl.text_declaration().common().static_construction())? {
                     std::sync::Arc::make_mut(vl).set_f32_lookup();
+                }
+            }
+            SafetensorsModelConfig::Lfm2(args)
+                if !args.has_sparse_moe_layers() && !args.eager_bf16 =>
+            {
+                let text = self.lfm2.as_mut().expect("admitted LFM2 scopes");
+                if bf16_lookup(&text.statics)? {
+                    std::sync::Arc::make_mut(text).statics.set_f32_lookup();
                 }
             }
             _ => {}
@@ -2553,8 +2592,9 @@ fn portable_stored_dtype(dtype: &TensorDtype) -> StoredDtype {
 fn resolve_safetensors_architecture(
     json: &Value,
     kind: ModelKind,
+    precision: Option<DenseActivationPrecision>,
 ) -> Result<SafetensorsArchitecturePlan, ArtifactError> {
-    let model = match kind {
+    let mut model = match kind {
         ModelKind::Mistral3 if crate::mistral_moe::recognizes(json) => {
             crate::mistral_moe::parse(json)
                 .map(SafetensorsModelConfig::MlaMoe)
@@ -2670,6 +2710,21 @@ fn resolve_safetensors_architecture(
                 .map_err(|error| invalid_configuration(kind, error))
         }
     }?;
+    if let Some(precision) = precision {
+        let eager = match &mut model {
+            SafetensorsModelConfig::Qwen(args) if !args.is_moe() => &mut args.eager_bf16,
+            SafetensorsModelConfig::Lfm2(args) if !args.has_sparse_moe_layers() => {
+                &mut args.eager_bf16
+            }
+            _ => {
+                return Err(ArtifactError::InvalidArchitecturePlan(
+                    "explicit dense precision requires standalone dense Qwen2, Qwen3 or LFM2"
+                        .into(),
+                ))
+            }
+        };
+        *eager = precision == DenseActivationPrecision::Bfloat16;
+    }
     let moshi_parameters = match &model {
         SafetensorsModelConfig::Moshi(config) => Some(
             crate::moshi::parameter_contract(config)
@@ -2893,8 +2948,15 @@ pub struct ResolvedModelConfig {
 
 /// Resolves and validates one config into its architecture-owned dispatch identity.
 pub fn resolve_model_config(json: &Value) -> Result<ResolvedModelConfig, ArtifactError> {
+    resolve_with_precision(json, None)
+}
+
+fn resolve_with_precision(
+    json: &Value,
+    precision: Option<DenseActivationPrecision>,
+) -> Result<ResolvedModelConfig, ArtifactError> {
     let resolved = resolve_model_identity(json)?;
-    let architecture = resolve_safetensors_architecture(json, resolved.kind)?;
+    let architecture = resolve_safetensors_architecture(json, resolved.kind, precision)?;
     Ok(ResolvedModelConfig {
         kind: resolved.kind,
         model_type: resolved.model_type,
@@ -2920,6 +2982,33 @@ pub fn inspect_artifact_source(
     oi_kit_inference_core::ArtifactInspection<crate::processor_plan::ArtifactArchitecturePlan>,
     oi_kit_inference_core::artifact::ArtifactError,
 > {
+    inspect_with_registry(source, &MODEL_CONFIGURATIONS)
+}
+
+/// Selects activation precision at admission for standalone dense Qwen2,
+/// Qwen3 and LFM2 BF16 SafeTensors. An inapplicable request fails before load.
+pub fn inspect_dense_artifact(
+    source: &oi_kit_inference_core::artifact::ArtifactSource,
+    precision: DenseActivationPrecision,
+) -> Result<
+    oi_kit_inference_core::ArtifactInspection<crate::processor_plan::ArtifactArchitecturePlan>,
+    ArtifactError,
+> {
+    inspect_with_registry(
+        source,
+        &ModelConfigurations {
+            precision: Some(precision),
+        },
+    )
+}
+
+fn inspect_with_registry(
+    source: &oi_kit_inference_core::artifact::ArtifactSource,
+    registry: &ModelConfigurations,
+) -> Result<
+    oi_kit_inference_core::ArtifactInspection<crate::processor_plan::ArtifactArchitecturePlan>,
+    ArtifactError,
+> {
     use oi_kit_inference_core::artifact::CompanionSelection;
 
     let role = companion_roles::deepseek_draft();
@@ -2930,16 +3019,12 @@ pub fn inspect_artifact_source(
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
     {
-        return oi_kit_inference_core::artifact::inspect_artifact_source(
-            source,
-            &MODEL_CONFIGURATIONS,
-        );
+        return oi_kit_inference_core::artifact::inspect_artifact_source(source, registry);
     }
     let primary = source
         .clone()
         .with_companion(role, CompanionSelection::Discover);
-    let inspection =
-        oi_kit_inference_core::artifact::inspect_artifact_source(&primary, &MODEL_CONFIGURATIONS)?;
+    let inspection = oi_kit_inference_core::artifact::inspect_artifact_source(&primary, registry)?;
     let target = inspection
         .architecture_plan()
         .safetensors_architecture()

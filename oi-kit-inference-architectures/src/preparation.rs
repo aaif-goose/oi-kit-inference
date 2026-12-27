@@ -461,14 +461,25 @@ pub fn prepared_safetensors_floating_state_dtype_source(
     let source =
         resolve_floating_state_dtype_source(architecture.checkpoint(), &parameter, tensors)?;
     // Use the retained lookup policy even for a BF16 source table.
-    let decoder = architecture.dense.as_deref().or_else(|| {
-        architecture
-            .vl
-            .as_ref()
-            .map(|vl| vl.text_declaration().common().as_ref())
-    });
+    let statics = architecture
+        .dense
+        .as_deref()
+        .map(|d| d.static_construction())
+        .or_else(|| {
+            architecture
+                .qwen
+                .as_ref()
+                .map(|q| q.common().static_construction())
+        })
+        .or_else(|| {
+            architecture
+                .vl
+                .as_ref()
+                .map(|vl| vl.text_declaration().common().static_construction())
+        })
+        .or_else(|| architecture.lfm2.as_ref().map(|text| &text.statics));
     if matches!(architecture.model(), SafetensorsModelConfig::NemotronLabsDiffusion(config) if config.is_causal() || config.tensor_fp8())
-        || decoder.is_some_and(|d| d.static_construction().embedding_spec().f32_lookup)
+        || statics.is_some_and(|s| s.embedding_spec().f32_lookup)
         || matches!(
             architecture.model(),
             SafetensorsModelConfig::Gemma4(_)

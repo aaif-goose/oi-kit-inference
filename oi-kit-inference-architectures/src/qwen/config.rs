@@ -76,6 +76,8 @@ impl TextConfigContext {
 /// Normalized Qwen arguments shared by inspection, checkpoint planning, and execution.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelArgs {
+    /// Execute dense BF16 parameters with eager BF16 activation rounding.
+    pub eager_bf16: bool,
     /// Exact supported architecture variant.
     pub variant: QwenVariant,
     /// Canonical standalone text model type.
@@ -289,9 +291,30 @@ impl Config for ModelArgs {
     fn weight_quantization(&self, name: &str) -> Option<WeightQuantization> {
         self.weight_quantization_for(name)
     }
+    fn attention_arithmetic(&self) -> oi_kit_inference_nn::AttentionArithmetic {
+        use oi_kit_inference_nn::AttentionArithmetic;
+        if self.eager_bf16 {
+            AttentionArithmetic::InputScores
+        } else {
+            AttentionArithmetic::Fused
+        }
+    }
+    fn projection_arithmetic(&self, bias: bool) -> oi_kit_inference_nn::LinearArithmetic {
+        use oi_kit_inference_nn::{LinearArithmetic, TensorElementType};
+        // Eager linear rounds the complete affine output once, after bias.
+        if self.eager_bf16 && bias {
+            LinearArithmetic::Compute(TensorElementType::F32)
+        } else {
+            LinearArithmetic::Native
+        }
+    }
     fn rotary_spec(&self, dimensions: i32) -> RotarySpec {
         RotarySpec {
-            arithmetic: oi_kit_inference_nn::RotaryArithmetic::Native,
+            arithmetic: if self.eager_bf16 {
+                oi_kit_inference_nn::RotaryArithmetic::InputProducts
+            } else {
+                oi_kit_inference_nn::RotaryArithmetic::Native
+            },
             dimensions,
             base: self.rope_theta,
             traditional: false,
@@ -398,6 +421,7 @@ pub fn model_args_from_text_config_value(
         _ => BTreeSet::new(),
     };
     let args = ModelArgs {
+        eager_bf16: false,
         routed_layers,
         variant,
         model_type: canonical_model_type.into(),
@@ -632,6 +656,7 @@ pub fn model_args_from_gguf_catalog_with_context(
     let vocab_size = gguf_i32(metadata, &key("vocab_size"))?;
     let is_moe = variant == QwenVariant::Qwen3Moe;
     let args = ModelArgs {
+        eager_bf16: false,
         variant,
         model_type: match variant {
             QwenVariant::Qwen2 => "qwen2",
@@ -730,6 +755,7 @@ pub fn prompt_cache_architecture_fingerprint(args: &ModelArgs) -> String {
         [
             ("variant", format!("{:?}", args.variant)),
             ("model_type", args.model_type.clone()),
+            ("eager_bf16", args.eager_bf16.to_string()),
             ("parameter_root", args.parameter_root.clone()),
             ("hidden_size", args.hidden_size.to_string()),
             ("num_hidden_layers", args.num_hidden_layers.to_string()),

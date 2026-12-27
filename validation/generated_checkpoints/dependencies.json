@@ -1327,6 +1327,7 @@
       "path": "oi-kit-inference-architectures/src/qwen/config.rs",
       "tags": [
         "qwen-checkpoint",
+        "qwen-vision",
         "qwen4-exp-checkpoint"
       ]
     },
@@ -1562,6 +1563,10 @@
         "lfm2-checkpoint",
         "lfm3-audio"
       ]
+    },
+    {
+      "path": "oi-kit-inference/src/api/prepared.rs",
+      "all": true
     },
     {
       "path": "oi-kit-inference-architectures/src/configuration.rs",

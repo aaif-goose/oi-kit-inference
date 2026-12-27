@@ -17,7 +17,7 @@ impl Declaration {
         self
     }
 
-    pub(super) fn set_f32_lookup(&mut self) {
+    pub(crate) fn set_f32_lookup(&mut self) {
         Arc::make_mut(&mut self.common).set_f32_lookup();
     }
 

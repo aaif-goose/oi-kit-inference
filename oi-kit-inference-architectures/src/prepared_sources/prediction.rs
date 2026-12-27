@@ -11,7 +11,7 @@ use oi_kit_inference_core::{
 };
 
 use crate::{
-    configuration::{ModelConfigurations, PortableSafetensorsCatalog, SafetensorsModelConfig},
+    configuration::{PortableSafetensorsCatalog, SafetensorsModelConfig, MODEL_CONFIGURATIONS},
     qwen4_exp::{
         checkpoint::schema::SafetensorsEncoding, prepared::PredictionHeaderPlan, Declaration,
     },
@@ -235,7 +235,7 @@ impl ModelConfigurationResolver for PredictionResolver {
         &self,
         json: &serde_json::Value,
     ) -> Result<ResolvedModelConfiguration<Self::ArtifactPlan>, ArtifactError> {
-        let (configuration, plan) = ModelConfigurations.resolve_safetensors(json)?.into_parts();
+        let (configuration, plan) = MODEL_CONFIGURATIONS.resolve_safetensors(json)?.into_parts();
         let Some(architecture) = plan.safetensors_architecture() else {
             return Err(invalid(
                 "prediction companion requires a SafeTensors configuration",

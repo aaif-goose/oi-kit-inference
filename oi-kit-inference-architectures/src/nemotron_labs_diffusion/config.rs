@@ -626,7 +626,7 @@ macro_rules! impl_family_config {
                 spec.arithmetic = oi_kit_inference_nn::RotaryArithmetic::InputProducts;
                 spec
             }
-            fn projection_arithmetic(&self) -> oi_kit_inference_nn::LinearArithmetic {
+            fn projection_arithmetic(&self, _bias: bool) -> oi_kit_inference_nn::LinearArithmetic {
                 if self.static_activations() {
                     oi_kit_inference_nn::LinearArithmetic::StaticE4M3
                 } else {

@@ -778,7 +778,7 @@ pub trait Config: 'static {
     }
 
     /// Reduction policy for the decoder's attention and feed-forward matrices.
-    fn projection_arithmetic(&self) -> oi_kit_inference_nn::LinearArithmetic {
+    fn projection_arithmetic(&self, _bias: bool) -> oi_kit_inference_nn::LinearArithmetic {
         use oi_kit_inference_nn::LinearArithmetic;
         self.linear_compute_element()
             .map_or(LinearArithmetic::Native, LinearArithmetic::Compute)

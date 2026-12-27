@@ -12,6 +12,9 @@ use super::{
     TextInspectionOptions, TextModelOptions,
 };
 
+pub use oi_kit_inference_architectures::configuration::{
+    inspect_dense_artifact, DenseActivationPrecision,
+};
 pub use oi_kit_inference_checkpoint::safetensors::{
     SafetensorsMetadataCatalog as SafetensorsSnapshot, SafetensorsShardError,
 };

@@ -45,6 +45,25 @@ parameter aliases. The Rust execution stream owner retains the bounded relative
 attention replay plans. Process-wide MLX allocator limits and cache eviction are
 application operations. [Memory policy](generation-memory.md)
 
+## Activation precision for dense BF16 checkpoints
+
+The family selects activation arithmetic during artifact inspection, before
+parameter construction, state sizing or device selection. Dense Qwen2, Qwen3,
+LFM2, Gemma2 and Qwen3-VL SafeTensors with BF16 embedding tables use FP32
+lookup by default. Backends promote the gathered rows. The original weights
+remain available for mixed projections and tied readout. The declared
+floating cache follows the lookup precision, so an uncompressed FP32 cache
+uses twice the scalar storage of BF16. Explicit cache encodings still apply.
+
+`api::inspect_dense_artifact` accepts `DenseActivationPrecision::Float32`
+or `Bfloat16` for standalone dense Qwen2, Qwen3 and LFM2 with all-BF16
+SafeTensors. The resulting inspection goes through ordinary model preparation,
+including controlled execution. Cache fingerprints distinguish eager BF16
+from default execution. In eager BF16, rotary tables and individual products
+round to input precision. Attention rounds the dot and scaled scores before
+FP32 softmax and rounds probabilities before the value product. A biased
+Qwen projection adds bias in FP32 before rounding the affine result once.
+
 ## Ordered arithmetic on Metal
 
 The [ordered FP32 contracts](../oi-kit-inference-nn/src/arithmetic/ordered_f32.rs)
