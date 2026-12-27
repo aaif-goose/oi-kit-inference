@@ -62,7 +62,11 @@ including controlled execution. Cache fingerprints distinguish eager BF16
 from default execution. In eager BF16, rotary tables and individual products
 round to input precision. Attention rounds the dot and scaled scores before
 FP32 softmax and rounds probabilities before the value product. A biased
-Qwen projection adds bias in FP32 before rounding the affine result once.
+Qwen projection uses `RowMajorAffine`, adds bias in FP32 and rounds the
+affine result once. Qwen RMS normalization uses `EightLaneInputPrecision`
+so the gain consumes a rounded normalized value. The backend implements
+the reduction, including partial tiles. An input observer sees the same
+FP32 projection operand as in the unfused arithmetic.
 
 ## Ordered arithmetic on Metal
 

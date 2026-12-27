@@ -291,6 +291,16 @@ impl Config for ModelArgs {
     fn weight_quantization(&self, name: &str) -> Option<WeightQuantization> {
         self.weight_quantization_for(name)
     }
+    fn normalization_reduction(&self) -> oi_kit_inference_nn::NormalizationReduction {
+        use oi_kit_inference_nn::NormalizationReduction;
+        // The eager RMS gain consumes an already rounded normalized value.
+        // Its midpoint depends on both the FP32 reduction and the division.
+        if self.eager_bf16 {
+            NormalizationReduction::EightLaneInputPrecision
+        } else {
+            NormalizationReduction::Native
+        }
+    }
     fn attention_arithmetic(&self) -> oi_kit_inference_nn::AttentionArithmetic {
         use oi_kit_inference_nn::AttentionArithmetic;
         if self.eager_bf16 {
@@ -300,10 +310,10 @@ impl Config for ModelArgs {
         }
     }
     fn projection_arithmetic(&self, bias: bool) -> oi_kit_inference_nn::LinearArithmetic {
-        use oi_kit_inference_nn::{LinearArithmetic, TensorElementType};
+        use oi_kit_inference_nn::LinearArithmetic;
         // Eager linear rounds the complete affine output once, after bias.
         if self.eager_bf16 && bias {
-            LinearArithmetic::Compute(TensorElementType::F32)
+            LinearArithmetic::RowMajorAffine
         } else {
             LinearArithmetic::Native
         }
