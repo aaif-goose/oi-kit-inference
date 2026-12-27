@@ -101,7 +101,11 @@ measure this sensitivity.
   profile keeps the layer count and divides widths by eight, rescaling matrix
   standard deviations for the smaller reductions. The wide profile retains
   production reduction widths for three layers. Both use a 512-token vocabulary
-  and round weights to BF16 before exact FP32 widening. These controls
+  and round weights to BF16 before exact FP32 widening. Each generated
+  checkpoint runs a five-token prompt and a seeded 126-token prompt.
+  Four teacher-forced steps follow each prompt, taking the longer sequence
+  through 128 positions. The publisher bundle shares the checkpoint across
+  both prompts and binds each score file to the exact input IDs. These controls
   approximate scales and accumulation depth. They cannot reproduce learned
   correlations or establish parity for the published model.
 - A release replay verifies the configuration, tokenizer files and weight
@@ -993,6 +997,8 @@ python3 "$dir/calibrate.py" --shape release --case qwen3-safetensors-bf16 --exec
 ```
 
 Dense results are in `calibration.json` in the selected results directory.
+Each case records the shape, probe, prompt and continuation IDs. A custom
+`--replay` supplies one input sequence in place of the standard probes.
 Omitting `--case` selects all pinned profiles. Release runs use the Hub cache
 or `--local-releases DIR` with a subdirectory named for each catalog ID.
 Use `--replay probe.json` to take prompt and continuation IDs from a

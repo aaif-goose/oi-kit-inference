@@ -6,6 +6,7 @@ import json
 import math
 import os
 import platform
+import random
 import re
 import shutil
 import subprocess
@@ -182,8 +183,19 @@ def publisher_bf16(source, prompt, continuation):
     return torch.cat([replay.prefill_logits, replay.decode_logits])
 
 
-def controls(args, case, profile, shape, root):
-    """Bind each pair of publisher runs to the exact inputs used for native replay."""
+def probes(args, shape):
+    """Cover both short reductions and cached steps on either side of 128 positions."""
+    if args.replay:
+        yield "replay", args.prompt, args.continuation
+        return
+    yield "short", PROMPT, CONTINUATION
+    if shape != "release":
+        rng = random.Random(SEED)
+        yield "long", [1] + [rng.randrange(3, 512) for _ in range(125)], CONTINUATION
+
+
+def run_shape(args, case, profile, shape, root):
+    """Share one generated artifact and its exact widening across all prompt lengths."""
     bundle = args.prepare or args.prepared
     directory = bundle / case["id"] / shape if bundle else root
     if args.prepare:
@@ -201,19 +213,39 @@ def controls(args, case, profile, shape, root):
         names = ("model.safetensors", "config.json", "tokenizer.json")
     if set(p.name for p in source.iterdir()) != set(names):
         raise ValueError("unexpected calibration input files")
-    reference = directory / "reference.safetensors"
-    manifest = directory / "manifest.json"
-    inputs = {
-        "case": case["id"],
-        "shape": shape,
-        "profile": profile,
-        "seed": SEED,
-        "prompt": args.prompt,
-        "continuation": args.continuation,
-        "torch": torch.__version__.split("+")[0],
-        "transformers": transformers.__version__,
-        "files": {name: digest(source / name) for name in names},
-    }
+    files = {name: digest(source / name) for name in names}
+    widened = root / "widened"
+    records = []
+    for probe, prompt, continuation in probes(args, shape):
+        inputs = {
+            "case": case["id"],
+            "shape": shape,
+            "profile": profile,
+            "seed": SEED,
+            "prompt": prompt,
+            "continuation": continuation,
+            "torch": torch.__version__.split("+")[0],
+            "transformers": transformers.__version__,
+            "files": files,
+        }
+        reference = directory / f"{probe}.safetensors"
+        manifest = directory / f"{probe}.json"
+        evidence = controls(args, case, inputs, source, reference, manifest)
+        label = f"{case['id']} {shape} {probe}"
+        if args.prepare:
+            print(f"Prepared {label} {evidence['sha256']}", flush=True)
+            continue
+        if not records:
+            widened.mkdir()
+            widen(source, widened)
+        record = measure(args, case, label, source, widened, reference, evidence, root)
+        records.append(dict(probe=probe, prompt=prompt, continuation=continuation, **record))
+    return records
+
+
+def controls(args, case, inputs, source, reference, manifest):
+    """Bind each pair of publisher runs to the exact inputs used for native replay."""
+    prompt, continuation = inputs["prompt"], inputs["continuation"]
     if args.prepared:
         evidence = parse_document(manifest.read_bytes(), str(manifest))
         if (
@@ -223,8 +255,8 @@ def controls(args, case, profile, shape, root):
         ):
             raise ValueError("calibration bundle differs from pinned inputs or scores")
     else:
-        fp32, execution = reference_scores(source, case["family"], args.prompt, args.continuation)
-        bf16 = publisher_bf16(source, args.prompt, args.continuation)
+        fp32, execution = reference_scores(source, case["family"], prompt, continuation)
+        bf16 = publisher_bf16(source, prompt, continuation)
         save_file({"fp32": fp32, "bf16": bf16}, reference)
         evidence = {
             "inputs": inputs,
@@ -234,16 +266,11 @@ def controls(args, case, profile, shape, root):
         }
         if args.prepare:
             manifest.write_text(json.dumps(evidence, allow_nan=False))
-            print(f"Prepared {case['id']} {shape} {evidence['sha256']}", flush=True)
-    return source, reference, evidence
+    return evidence
 
 
-def measure(args, case, profile, shape, root):
-    prompt, continuation = args.prompt, args.continuation
-    source, reference, evidence = controls(args, case, profile, shape, root)
-    widened = root / "widened"
-    widened.mkdir()
-    widen(source, widened)
+def measure(args, case, label, source, widened, reference, evidence, root):
+    prompt, continuation = evidence["inputs"]["prompt"], evidence["inputs"]["continuation"]
     required = {"widened_vs_fp32", "native_vs_fp32", "native_vs_bf16", "publisher_bf16_vs_fp32"}
     request = root / "request.json"
     request.write_text(
@@ -287,7 +314,7 @@ def measure(args, case, profile, shape, root):
         worst = max(r["numeric"]["relative_l2"] for r in rows)
         changes = sum(not r["argmax_match"] for r in rows)
         print(
-            f"{case['id']} {shape} {test} passed={data['passed']} max_l2={worst:.6%} changed_ids={changes}",
+            f"{label} {test} passed={data['passed']} max_l2={worst:.6%} changed_ids={changes}",
             flush=True,
         )
     passed = result.returncode == 0 and all(
@@ -309,7 +336,7 @@ def summarize(report, stream):
     print("\n| Case | Shape | Comparison | Passed | Worst relative L2 | Changed IDs |", file=stream)
     print("|---|---|---|---|---:|---:|", file=stream)
     for case in report["cases"]:
-        prefix = f"| {case['id']} | {case['shape']} |"
+        prefix = f"| {case['id']} | {case['shape']} {case.get('probe', '')} |"
         if "error" in case:
             print(f"{prefix} Incomplete | No | — | — |", file=stream)
             continue
@@ -342,7 +369,6 @@ def main():
             parser.error("--prepare requires an Apple silicon CPU and takes no native replay options")
     elif not all(native):
         parser.error("native replay requires --backend, --device, --executable and --results")
-    args.prompt, args.continuation = PROMPT, CONTINUATION
     if args.replay:
         from reference_runner import read_probe
 
@@ -382,7 +408,7 @@ def main():
         for key in selected:
             for shape in shapes:
                 with tempfile.TemporaryDirectory() as work:
-                    controls(args, cases[key], profiles[key], shape, Path(work))
+                    run_shape(args, cases[key], profiles[key], shape, Path(work))
         return 0
     args.results.mkdir(parents=True, exist_ok=True)
     report = {
@@ -390,8 +416,6 @@ def main():
         "device": args.device,
         "torch": torch.__version__,
         "transformers": transformers.__version__,
-        "prompt": args.prompt,
-        "continuation": args.continuation,
         "seed": SEED,
         "activation_precisions": ["fp32", "bf16"],
         "cases": [],
@@ -409,11 +433,12 @@ def main():
         for shape in shapes:
             with tempfile.TemporaryDirectory() as work:
                 try:
-                    record = measure(args, case, profiles[key], shape, Path(work))
+                    records = run_shape(args, case, profiles[key], shape, Path(work))
                 except Exception as error:  # noqa: BLE001 - record publisher errors and finish other controls
                     traceback.print_exc()
-                    record = {"passed": False, "error": str(error)}
-                report["cases"].append(dict(id=key, shape=shape, sources=case["sources"], **record))
+                    records = [{"passed": False, "error": str(error)}]
+                for record in records:
+                    report["cases"].append(dict(id=key, shape=shape, sources=case["sources"], **record))
     with tempfile.NamedTemporaryFile(mode="w", dir=args.results, delete=False) as stream:
         json.dump(report, stream, indent=2, allow_nan=False)
         stream.write("\n")
