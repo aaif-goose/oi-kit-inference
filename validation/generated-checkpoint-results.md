@@ -1,6 +1,58 @@
 # Generated checkpoint numerical results
 
-The [catalog](generated_checkpoints/catalog.json) has **1,106 cases across
+## Numerical calibration
+
+The [stress and precision controls](VALIDATION.md#what-a-passing-case-establishes)
+use Apple M3 Ultra, macOS 27.2.1, Rust 1.100.1, the conformance profile,
+Python 3.11.18, CPU PyTorch 2.15.0 and Transformers 5.27.0.
+The four placements each measure 1,437 rows across the same 31 stress cases.
+The publisher input SHA-256 is
+`1d38e14fb7b8d45d65dfa38310e7f0cb2f51dd22e27c1f0b554fb4fd75d3d494`.
+Each failure below makes the strict run exit unsuccessfully.
+
+| Placement | Passing families | Failed stress cases |
+|---|---:|---|
+| Candle CPU | 28/31 | Gemma2, LFM2, Qwen3 VL |
+| Candle Metal | 29/31 | LFM2, Qwen3 VL |
+| MLX CPU | 29/31 | LFM2, Qwen3 VL |
+| MLX Metal | 28/31 | LFM2, Qwen2, Qwen3 VL |
+
+LFM2 text row 2 and Qwen3 VL image row 4 change the greedy ID on all four
+placements. Qwen2 text row 1 changes the greedy ID on MLX Metal. Gemma2 on
+Candle CPU exceeds the relative L2 limit on text rows 0 and 5 and also fails
+the storage-equivalence comparison.
+
+The following maxima cover all five prefill positions and four cached
+continuations. The [calibration manifest](generated_checkpoints/calibration.json)
+pins model bytes and source moments. Columns give the largest native
+relative L2 against the checked FP32 publisher, as a percentage. All
+36 exactly widened comparisons pass, with a maximum below 0.0044%.
+All 12 deep BF16 comparisons and all 12 published BF16 comparisons fail.
+The wide LFM2 controls pass on all four placements.
+
+| BF16 checkpoint | Shape | Candle CPU | Candle Metal | MLX CPU | MLX Metal |
+|---|---|---:|---:|---:|---:|
+| Qwen2.5 0.5B Instruct | Deep | 8.51 | 6.33 | 8.14 | 7.72 |
+| | Wide | 4.93 | 7.27 | 4.93 | 4.11 |
+| | Published | 10.87 | 10.87 | 10.87 | 10.87 |
+| Qwen3 0.6B | Deep | 13.67 | 10.80 | 13.67 | 11.32 |
+| | Wide | 3.34 | 3.11 | 4.16 | 3.82 |
+| | Published | 3.30 | 2.23 | 4.32 | 3.00 |
+| LFM2 350M | Deep | 2.33 | 2.33 | 2.33 | 2.33 |
+| | Wide | 1.86 | 1.86 | 1.86 | 1.86 |
+| | Published | 14.80 | 14.80 | 14.80 | 14.80 |
+
+For the published LFM2 checkpoint, MLX Metal differs from the BF16
+publisher by at most 0.0036% while the BF16 publisher itself differs
+from FP32 by up to 14.80%. On the last cached step both BF16 executions
+choose 509 and FP32 chooses 19192. Published Qwen2 and Qwen3 also differ
+between MLX Metal and the BF16 publisher, by up to 9.45% and 3.65%.
+These results apply to the pinned inputs and releases. CUDA and ROCm
+measurements are unavailable.
+
+## Compact catalog evidence
+
+The compact catalog at `93ef8e8f0` has **1,106 cases across
 30 families**. All 1,106 cases pass independent publisher comparison on
 both CPU and Metal with Candle and MLX. Each placement measures **2,605
 inputs and 104,798 model output rows**, plus **3,874 processor tensors**.

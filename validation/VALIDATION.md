@@ -76,6 +76,56 @@ describe the generated artifacts. Released-payload acceptance uses separate
 fixtures and measurements. The [generated results](generated-checkpoint-results.md)
 give measured coverage by family and storage format.
 
+### What a passing case establishes
+
+A pass covers the specified weights, shapes, inputs, execution path and device.
+The compact catalog exercises published layouts and companion roles. Its small
+matrices, short stacks and synthetic weights can leave rounding errors small
+even when the full model changes its prediction. Three complementary probes
+measure this sensitivity.
+
+- `run.py --stress` uses one execution recipe per family from `stress_cases`.
+  The planner rejects missing families, duplicates and admission-only selections.
+  Dense matrices use a triangular distribution with rare larger coefficients
+  and standard deviation proportional to the inverse square root of the input
+  width. Packed affine matrices exercise both endpoints of each group with
+  corresponding scales and biases. The native runner must report generating
+  stress matrices. The ordinary publisher, processor, cache, storage and
+  decision checks still apply to every selected input.
+- [Dense calibration](generated_checkpoints/calibrate.py) uses the pinned
+  [geometry and population statistics](generated_checkpoints/calibration.json)
+  for Qwen2, Qwen3 and LFM2. Independent normal draws use seed 173 and
+  per-parameter means and standard deviations pooled across layers. The deep
+  profile keeps the layer count and divides widths by eight, rescaling matrix
+  standard deviations for the smaller reductions. The wide profile retains
+  production reduction widths for three layers. Both use a 512-token vocabulary
+  and round weights to BF16 before exact FP32 widening. These controls
+  approximate scales and accumulation depth. They cannot reproduce learned
+  correlations or establish parity for the published model.
+- A release replay verifies the configuration, tokenizer files and weight
+  SHA-256 values against the catalog publication and recomputes the role
+  statistics. The observations include all prefill rows and cached steps with
+  the same teacher-forced IDs. Only the release replay requires published
+  checkpoint bytes.
+
+The dense comparison uses the shared native text driver and checkpoint
+logit policy. The CPU FP32 publisher runs the existing checked reference
+with verified parameter bindings. The BF16 publisher uses the same pinned
+Transformers equations and CPU eager execution with a clean loading report.
+The precision labels describe the parameter and execution requests. Individual
+operators can accumulate or promote internally.
+
+| Comparison | Meaning |
+|---|---|
+| `native_vs_fp32` | Native BF16 checkpoint against the independent FP32 acceptance target |
+| `widened_vs_fp32` | Native FP32 execution on exactly widened weights against that target |
+| `native_vs_bf16` | Native BF16 checkpoint against a BF16 publisher execution |
+| `publisher_bf16_vs_fp32` | Precision drift inside the independent publisher, reported separately |
+
+Full calibration fails on any failed native comparison, incomplete replay or
+load failure. Matching the BF16 publisher never excuses a failed FP32 comparison.
+A failed precision comparison alone cannot establish an operator defect.
+
 ### Independent acceptance
 
 Each input runs the publisher model or its Transformers implementation on
@@ -852,7 +902,12 @@ Use `--backend mlx --device metal:0` with an executable built with
 `--features mlx,metal,image,audio,tensor-capture`. MLX CPU uses `--device cpu:0`. MLX CUDA
 uses the `cuda` feature in place of `metal` and `--device cuda:0`.
 For Candle accelerators, build with `candle-metal` or `candle-cuda`
-and select the corresponding device.
+and select the corresponding device. For ROCm, build with
+`--features rocm,image,audio,tensor-capture` and use
+`--backend rocm --device gpu:0`. ROCm has no realtime context factory.
+Moshi, LFM3 Audio tasks and VoiceChat facade checks report a binding
+failure on that backend. Standalone component probes use the ordinary
+native mechanisms. A focused selection remains a subset.
 Generated-checkpoint CI runs Candle CPU and MLX CPU on Linux, and Candle Metal
 and MLX Metal on a single Metal device per job. The Linux MLX job uses OpenBLAS
 with one BLAS worker per case. Set
@@ -911,6 +966,54 @@ preparation and the native release gate run all catalog entries at the tested SH
 To run the same full catalog independently of release publication, dispatch
 the CI workflow with `full_generated_checkpoints` enabled. Use
 `generated_checkpoint_placement` to run a single Metal placement on demand.
+
+### Running calibration and interpreting CI
+
+Use the environment, full plan and executable from
+[the catalog instructions](#running-the-generated-catalog). Select a backend
+and device supported by that executable. Each command writes a separate
+report and returns a nonzero status on a mismatch. Run the commands
+independently when collecting failures.
+
+```sh
+dir=validation/generated_checkpoints
+probe=target/conformance/examples/generated_checkpoint
+python3 "$dir/run.py" --stress --plan "$scores/plan.json" --executable "$probe" \
+  --backend candle --device cpu:0 --results "$scores/stress"
+python3 "$dir/report.py" "$scores/stress/results.json"
+python3 "$dir/calibrate.py" --arithmetic --plan "$scores/plan.json" --executable "$probe" \
+  --backend candle --device cpu:0 --results "$scores/arithmetic"
+python3 "$dir/calibrate.py" --shape deep --shape wide --executable "$probe" \
+  --backend candle --device cpu:0 --results "$scores/generated"
+python3 "$dir/calibrate.py" --shape release --case qwen3-safetensors-bf16 --executable "$probe" \
+  --backend candle --device cpu:0 --results "$scores/released"
+```
+
+Dense results are in `calibration.json` in the selected results directory.
+Omitting `--case` selects all pinned profiles. Release runs use the Hub cache
+or `--local-releases DIR` with a subdirectory named for each catalog ID.
+Use `--replay probe.json` to take prompt and continuation IDs from a
+checkpoint probe. Default IDs match the ordinary text controls.
+
+Ordinary CI runs the selected compact catalog plus the generated
+`--arithmetic` controls for affected pinned profiles. The latter exercise
+only the widened FP32 comparison. The separate
+[Numerical checkpoint calibration workflow](../.github/workflows/checkpoint-calibration.yml)
+runs the stress set and both dense precisions on the four CPU and Metal
+placements each week, rotating one pinned publication. Manual dispatch
+selects a placement and zero, one or all releases. Its status includes
+numerical failures independently of the ordinary CI result.
+
+Plans with at least 600 cases or six exclusive cases use three CPU shards
+and two Metal shards per applicable placement. Other plans and stress runs
+use one job per placement. Each placement builds once. Each shard verifies
+the entire original plan and executes its deterministic partition, preserving
+exclusive execution within that runner. `--shard INDEX COUNT` is one-based.
+The collector requires every planned partition, distinct invocation IDs,
+the original plan digest and the exact ordered case and reference-input lists.
+It compares the combined publisher input digests across placements. In a
+stress run numerical mismatches still permit an input comparison, while
+the execution job fails. Shard and subset reports identify their limited scope.
 
 ## Shared execution conformance
 
