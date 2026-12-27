@@ -17,21 +17,22 @@ use their matching CPU publisher.
 A third replay exactly widens the weights and checks FP32 execution.
 The [manifest](generated_checkpoints/calibration.json) pins source hashes,
 geometry and role statistics for Qwen2.5 0.5B Instruct, Qwen3 0.6B and
-LFM2 350M. Each model contributes a deep generated control, a wide control
-and the published checkpoint. Each comparison covers five prompt positions
-and four teacher-forced cached steps.
+LFM2 350M. Each generated shape runs a five-token prompt and a 126-token
+prompt with four cached steps per prompt. Each published checkpoint runs the
+five-token prompt and four cached steps. This covers 834 generated and
+27 published rows per comparison on every placement.
 
 | Placement | Passing comparisons | Peak FP32 relative L2 | Peak BF16 relative L2 | Peak widened relative L2 |
 |---|---:|---:|---:|---:|
-| Candle CPU | 27/27 | 0.003086% | 0% | 0.003086% |
-| Candle Metal | 27/27 | 0.003086% | 0% | 0.003086% |
-| MLX CPU | 27/27 | 0.001171% | 0% | 0.001178% |
-| MLX Metal | 27/27 | 0.004416% | 0.004210% | 0.004324% |
+| Candle CPU | 45/45 | 0.026906% | 0% | 0.026906% |
+| Candle Metal | 45/45 | 0.026906% | 0% | 0.026906% |
+| MLX CPU | 45/45 | 0.021288% | 0% | 0.024342% |
+| MLX Metal | 45/45 | 0.025603% | 0.042815% | 0.025040% |
 
 All native greedy IDs match the respective reference. The publishers
 themselves differ by up to 14.80% on released LFM2. On the last cached
-step BF16 selects 509 and FP32 selects 19192. The Qwen3 publishers
-disagree on two rows. These measurements cover the specified inputs and
+step BF16 selects 509 and FP32 selects 19192. On released Qwen3 the
+publishers disagree on two rows. These measurements cover the specified inputs and
 artifacts. They do not establish parity for arbitrary prompts or other
 releases. CUDA and ROCm measurements are unavailable.
 
