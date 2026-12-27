@@ -10,6 +10,7 @@ use candle_core::{
     },
     CpuStorage, CudaStorage, CustomOp1, Layout, Result, Shape,
 };
+use oi_kit_inference_core::performance::{self, add};
 use std::sync::OnceLock;
 
 const ENTRY_POINTS: &str = r#"
@@ -85,6 +86,7 @@ impl Rows {
                     oi_kit_inference_nn::routing_selection::PARTITION_SOURCE,
                     oi_kit_inference_nn::routing_selection::F32_ROUTING_SOURCE,
                     include_str!("top_indices.h"),
+                    include_str!("greedy.h"),
                     ENTRY_POINTS,
                 ]
                 .join("\n");
@@ -113,19 +115,32 @@ impl Rows {
         for value in &self.args {
             args.arg(value);
         }
+        let (blocks, threads) = if matches!(self.stage, Stage::Greedy) {
+            (self.rows, 256)
+        } else {
+            (self.rows.div_ceil(32), 32)
+        };
         // SAFETY: The private entry points take the typed, bounds-checked input, a
         // fresh output of the declared element type, and seven u32 arguments. Each
-        // thread owns one checked row. Rank reserves width IDs and two words
-        // per restricted partition. The tracked views live through submission.
+        // checked row belongs to one thread, or to one 256-thread block for
+        // greedy selection (one slot per thread, lane zero writes the ID).
+        // Rank reserves width IDs and two words per restricted partition.
+        // The tracked views live through submission.
         #[allow(unsafe_code)]
         unsafe {
             args.launch(LaunchConfig {
-                grid_dim: (self.rows.div_ceil(32), 1, 1),
-                block_dim: (32, 1, 1),
+                grid_dim: (blocks, 1, 1),
+                block_dim: (threads, 1, 1),
                 shared_mem_bytes: 0,
             })
         }
         .map_err(candle_core::Error::wrap)?;
+        performance::record(|c| {
+            add(&mut c.kernel_launches, 1);
+            add(&mut c.allocations, 1);
+            add(&mut c.allocated_bytes, (count * size_of::<T>()) as u64);
+        });
+        performance::implementation(self.stage.kernel());
         Ok((CudaStorage::wrap_cuda_slice(output, dev.clone()), shape))
     }
 }
@@ -141,7 +156,7 @@ impl CustomOp1 for Rows {
             Stage::Softmax | Stage::Normalize => self.launch_cuda::<f32, f32>(storage, layout),
             Stage::Bfloat16 => self.launch_cuda::<f32, half::bf16>(storage, layout),
             Stage::Rank => self.launch_cuda::<f32, i32>(storage, layout),
-            Stage::TopIndices => self.launch_cuda::<f32, u32>(storage, layout),
+            Stage::TopIndices | Stage::Greedy => self.launch_cuda::<f32, u32>(storage, layout),
             Stage::Narrow => self.launch_cuda::<i64, i32>(storage, layout),
             Stage::Widen => self.launch_cuda::<i32, i64>(storage, layout),
         }

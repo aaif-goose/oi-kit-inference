@@ -424,6 +424,16 @@ fn dot_block(values: &[f32], columns: usize, column: usize, weights: &[f32], out
     }
 }
 
+/// Scratch scoped to one immutable input. Each representation holds at
+/// most one encoding. Mixed layouts discard it before packing a new one.
+#[derive(Default)]
+struct ProjectionScratch {
+    wide: Option<NativeTensor>,
+    cpu: Option<(GgmlType, LinearArithmetic, PackedDotActivations)>,
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    metal: Option<NativeTensor>,
+}
+
 impl PackedMatrix {
     #[cfg(all(feature = "metal", target_os = "macos"))]
     pub(crate) fn indexed_geometry(&self) -> Option<(u32, usize, usize, bool)> {
@@ -471,7 +481,19 @@ impl PackedMatrix {
         weight: &CandleTensor,
         bias: Option<&CandleTensor>,
     ) -> Result<CandleTensor, Error> {
-        self.project(input, weight, bias, true)
+        self.project(input, weight, bias, true, &mut ProjectionScratch::default())
+    }
+
+    pub(crate) fn shared<const N: usize>(
+        matrices: [(&Self, &CandleTensor, Option<&CandleTensor>); N],
+        input: &CandleTensor,
+    ) -> Result<[CandleTensor; N], Error> {
+        let mut scratch = ProjectionScratch::default();
+        let mut outputs = [const { None }; N];
+        for (slot, (matrix, weight, bias)) in outputs.iter_mut().zip(matrices) {
+            *slot = Some(matrix.project(input, weight, bias, true, &mut scratch)?);
+        }
+        Ok(outputs.map(|out| out.expect("one output per projection")))
     }
 
     pub(crate) fn grouped_linear(
@@ -480,7 +502,13 @@ impl PackedMatrix {
         weight: &CandleTensor,
         bias: Option<&CandleTensor>,
     ) -> Result<CandleTensor, Error> {
-        self.project(input, weight, bias, false)
+        self.project(
+            input,
+            weight,
+            bias,
+            false,
+            &mut ProjectionScratch::default(),
+        )
     }
 
     fn project(
@@ -489,18 +517,25 @@ impl PackedMatrix {
         weight: &CandleTensor,
         bias: Option<&CandleTensor>,
         matrix_tiles: bool,
+        scratch: &mut ProjectionScratch,
     ) -> Result<CandleTensor, Error> {
         CandleTensor::wrap((|| {
             if input.value.dim(candle_core::D::Minus1)? != self.columns {
                 candle_core::bail!("native quantized input width differs from its weight");
             }
             let dtype = input.value.dtype();
-            let input = input.value.to_dtype(DType::F32)?.contiguous()?;
+            let input = match &scratch.wide {
+                Some(wide) => wide.clone(),
+                None => scratch
+                    .wide
+                    .insert(input.value.to_dtype(DType::F32)?.contiguous()?)
+                    .clone(),
+            };
             self.check_weight(weight, input.device())?;
             let output = if let Some(weights) = self.cuda_weights(weight) {
                 cuda_quantized_product(&input, weights, self.rows, self.columns, self.arithmetic)?
             } else {
-                self.project_native(&input, &weight.value, matrix_tiles)?
+                self.project_native(&input, &weight.value, matrix_tiles, scratch)?
             }
             .to_dtype(dtype)?;
             match bias {
@@ -538,9 +573,14 @@ impl PackedMatrix {
         input: &NativeTensor,
         weight: &NativeTensor,
         matrix_tiles: bool,
+        scratch: &mut ProjectionScratch,
     ) -> candle_core::Result<NativeTensor> {
         if self.arithmetic.q8_reduction().is_some() {
-            return self.reference_packed_matmul(input, weight);
+            return if input.device().is_cpu() {
+                self.packed_matmul(input, weight, false, scratch)
+            } else {
+                self.reference_packed_matmul(input, weight)
+            };
         }
         if input.device().is_cpu() && self.arithmetic != LinearArithmetic::GgmlBlockDot {
             return self.fp32_matmul(input, weight);
@@ -553,7 +593,7 @@ impl PackedMatrix {
                 self.ggml_type,
                 self.columns,
                 self.rows,
-                self.arithmetic == LinearArithmetic::GgmlBlockDot,
+                (self.arithmetic == LinearArithmetic::GgmlBlockDot).then_some(&mut scratch.metal),
                 matrix_tiles && !crate::matmul::scalar_projections(),
             );
         }
@@ -619,7 +659,7 @@ impl PackedMatrix {
         };
         let scalar = crate::matmul::scalar_projections();
         if ordered_dot {
-            return self.packed_matmul(input, weight, matrix_tiles && !scalar);
+            return self.packed_matmul(input, weight, matrix_tiles && !scalar, scratch);
         }
         let weights = self.native_weights(weight, self.rows)?;
         crate::matmul::project_native_rows(input, self.rows, |rows| rows.apply_op1_no_bwd(&weights))
@@ -734,9 +774,6 @@ impl PackedMatrix {
         input: &NativeTensor,
         weight: &NativeTensor,
     ) -> candle_core::Result<NativeTensor> {
-        if input.device().is_cpu() {
-            return self.packed_matmul(input, weight, false);
-        }
         let host = input.force_contiguous()?.to_device(&Device::Cpu)?;
         let values = host.flatten_all()?.to_vec1::<f32>()?;
         let activations = PackedDotActivations::new(self.ggml_type, self.columns, &values)
@@ -769,27 +806,37 @@ impl PackedMatrix {
         input: &NativeTensor,
         weight: &NativeTensor,
         matrix_tiles: bool,
+        scratch: &mut ProjectionScratch,
     ) -> candle_core::Result<NativeTensor> {
-        let (storage, layout) = input.storage_and_layout();
-        let (Storage::Cpu(CpuStorage::F32(values)), Some((start, end))) =
-            (&*storage, layout.contiguous_offsets())
-        else {
-            candle_core::bail!("native packed projection requires contiguous CPU activations");
-        };
-        let activations =
-            PackedDotActivations::new(self.ggml_type, self.columns, &values[start..end])
-                .map_err(candle_core::Error::wrap)?
-                .with_k_quant_reduction(if crate::float_cpu::avx2_fma() {
-                    KQuantReduction::Avx2
-                } else if crate::float_cpu::ARM_I8MM {
-                    KQuantReduction::Arm(ArmKQuantReduction::I8mm8x8)
-                } else {
-                    KQuantReduction::Arm(ArmKQuantReduction::DotProd8x4)
-                })
-                .with_q8_block_pairs(
-                    self.arithmetic.q8_reduction()
-                        == Some(oi_kit_inference_nn::Q8BlockReduction::Pairs),
-                );
+        if scratch.cpu.as_ref().is_none_or(|(format, policy, _)| {
+            *format != self.ggml_type || *policy != self.arithmetic
+        }) {
+            scratch.cpu = None;
+            let (storage, layout) = input.storage_and_layout();
+            let (Storage::Cpu(CpuStorage::F32(values)), Some((start, end))) =
+                (&*storage, layout.contiguous_offsets())
+            else {
+                candle_core::bail!("native packed projection requires contiguous CPU activations");
+            };
+            let activations =
+                PackedDotActivations::new(self.ggml_type, self.columns, &values[start..end])
+                    .map_err(candle_core::Error::wrap)?
+                    .with_k_quant_reduction(if crate::float_cpu::avx2_fma() {
+                        KQuantReduction::Avx2
+                    } else if crate::float_cpu::ARM_I8MM {
+                        KQuantReduction::Arm(ArmKQuantReduction::I8mm8x8)
+                    } else {
+                        KQuantReduction::Arm(ArmKQuantReduction::DotProd8x4)
+                    })
+                    .with_q8_block_pairs(
+                        self.arithmetic.q8_reduction()
+                            == Some(oi_kit_inference_nn::Q8BlockReduction::Pairs),
+                    );
+            scratch.cpu = Some((self.ggml_type, self.arithmetic, activations));
+        } else {
+            oi_kit_inference_core::performance::implementation("candle.cpu.reuse_packed_input");
+        }
+        let (_, _, activations) = scratch.cpu.as_ref().expect("prepared packed input");
         let rows = input.elem_count() / self.columns;
         let batched_rows = if matrix_tiles { rows / 4 * 4 } else { 0 };
         let count = rows.checked_mul(self.rows).ok_or_else(|| {
@@ -828,7 +875,7 @@ impl PackedMatrix {
             .map_err(Error::other_source)?;
         if let Some(weight) = self.cuda_weights(weight) {
             return CandleTensor::wrap((|| {
-                let ids = crate::tensor::checked_gather_indices(&input.value, self.rows as i64)?;
+                let ids = crate::tensor::checked_gather_indices(input, self.rows as i64)?;
                 let ids = ids
                     .into_iter()
                     .map(u32::try_from)
@@ -844,7 +891,7 @@ impl PackedMatrix {
         }
         #[cfg(all(feature = "metal", target_os = "macos"))]
         if context.placement().is_metal() && optimized_metal(self.ggml_type) {
-            let ids = crate::tensor::checked_gather_indices(&input.value, self.rows as i64)
+            let ids = crate::tensor::checked_gather_indices(input, self.rows as i64)
                 .map_err(Error::other_source)?
                 .into_iter()
                 .map(u32::try_from)
@@ -861,7 +908,7 @@ impl PackedMatrix {
                 self.row_bytes,
             ));
         }
-        let ids = crate::tensor::checked_gather_indices(&input.value, self.rows as i64)
+        let ids = crate::tensor::checked_gather_indices(input, self.rows as i64)
             .map_err(Error::other_source)?;
         let mut shape = input.value.dims().to_vec();
         shape.push(self.columns);

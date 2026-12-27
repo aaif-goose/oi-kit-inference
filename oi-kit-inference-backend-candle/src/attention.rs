@@ -610,7 +610,7 @@ pub(crate) fn gather_pooled_mask(
         if queries != position_queries {
             candle_core::bail!("pooled mask and indices have different query counts");
         }
-        let ids = crate::tensor::checked_gather_indices(&positions.value, pooled as i64)?;
+        let ids = crate::tensor::checked_gather_indices(positions, pooled as i64)?;
         let ids = NativeTensor::from_vec(ids, (batch, queries, selected), mask.value.device())?;
         let original = mask.value.dtype();
         let mask_type = if original == DType::U8 && mask.value.device().is_metal() {

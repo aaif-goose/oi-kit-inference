@@ -53,6 +53,9 @@ pub(crate) fn native_matrix_product(
         (lhs.contiguous()?, rhs.contiguous()?)
     };
     let rhs = if transpose_rhs { rhs.t()? } else { rhs };
+    oi_kit_inference_core::performance::record(|c| {
+        oi_kit_inference_core::performance::add(&mut c.library_calls, 1)
+    });
     lhs.broadcast_matmul(&rhs)
 }
 

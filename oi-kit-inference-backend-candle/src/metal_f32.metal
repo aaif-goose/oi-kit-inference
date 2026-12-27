@@ -1,12 +1,7 @@
-kernel void recurrent_rotary(
-    device const float* input [[buffer(0)]],
-    device const float2* tables [[buffer(1)]],
-    device float* output [[buffer(2)]],
-    constant uint2& config [[buffer(3)]],
-    uint2 index [[thread_position_in_grid]],
-    uint2 grid [[threads_per_grid]])
+inline void recurrent_rotation(
+    device const float* input, device const float2* tables, device float* output,
+    uint2 config, uint2 index, uint pairs)
 {
-    const uint pairs = grid.x;
     const uint pair = index.x;
     const uint row = index.y;
     const bool adjacent = config.x != 0;
@@ -18,6 +13,36 @@ kernel void recurrent_rotary(
     const float y = input[b];
     output[a] = fma(x, trig.y, -(y * trig.x));
     output[b] = fma(x, trig.x, y * trig.y);
+}
+
+kernel void recurrent_rotary(
+    device const float* input [[buffer(0)]],
+    device const float2* tables [[buffer(1)]],
+    device float* output [[buffer(2)]],
+    constant uint2& config [[buffer(3)]],
+    uint2 index [[thread_position_in_grid]],
+    uint2 grid [[threads_per_grid]])
+{
+    recurrent_rotation(input, tables, output, config, index, grid.x);
+}
+
+kernel void recurrent_rotary_pair(
+    device const float* queries [[buffer(0)]],
+    device const float* keys [[buffer(1)]],
+    device const float2* tables [[buffer(2)]],
+    device float* q_out [[buffer(3)]],
+    device float* k_out [[buffer(4)]],
+    constant uint* args [[buffer(5)]],
+    uint2 index [[thread_position_in_grid]],
+    uint2 grid [[threads_per_grid]])
+{
+    const uint2 config = uint2(args[0], args[1]);
+    if (index.y < args[2]) {
+        recurrent_rotation(queries, tables, q_out, config, index, grid.x);
+    } else {
+        index.y -= args[2];
+        recurrent_rotation(keys, tables, k_out, config, index, grid.x);
+    }
 }
 
 inline float rotary_round(float value, uint rounding) {
@@ -94,16 +119,29 @@ kernel void f32_sigmoid(
     output[index] = precise::divide(1.f, 1.f + ordered_exp(-input[index]));
 }
 
+inline float f32_silu_value(float x, uint index, uint width) {
+    const float exp_value = (index % width) < (width / 4) * 4 ?
+        vector_exp_f32(-x) : ordered_exp(-x);
+    return precise::divide(x, 1.f + exp_value);
+}
+
 kernel void f32_silu(
     device const float* input [[buffer(0)]],
     device float* output [[buffer(1)]],
     constant uint& width [[buffer(2)]],
     uint index [[thread_position_in_grid]])
 {
-    const float x = input[index];
-    const float exp_value = (index % width) < (width / 4) * 4 ?
-        vector_exp_f32(-x) : ordered_exp(-x);
-    output[index] = precise::divide(x, 1.f + exp_value);
+    output[index] = f32_silu_value(input[index], index, width);
+}
+
+kernel void f32_swiglu(
+    device const float* gate [[buffer(0)]],
+    device const float* up [[buffer(1)]],
+    device float* output [[buffer(2)]],
+    constant uint& width [[buffer(3)]],
+    uint index [[thread_position_in_grid]])
+{
+    output[index] = f32_silu_value(gate[index], index, width) * up[index];
 }
 
 kernel void f32_rms_inverse(
@@ -148,6 +186,41 @@ kernel void f32_attention_softmax(
     for (uint i = 0; i < width; ++i) output[i] *= inverse;
 }
 
+// One SIMD group per long score row. Exponentials and normalization run
+// independently. Merge four-value partials in the same column order as
+// f32_attention_softmax, preserving its two-component accumulator.
+kernel void f32_decode_softmax(
+    device const float* input [[buffer(0)]],
+    device float* output [[buffer(1)]],
+    constant uint& width [[buffer(2)]],
+    uint index [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const size_t start = size_t(index / 32) * width;
+    input += start;
+    output += start;
+    float peak = -INFINITY;
+    for (uint i = lane; i < width; i += 32) peak = max(peak, input[i]);
+    peak = simd_max(peak);
+    WideFloat mass = {0.f, 0.f};
+    for (uint base = 0; base < width; base += 128) {
+        const uint i = base + lane * 4;
+        float4 values = 0.f;
+        for (uint j = 0; j < 4 && i + j < width; ++j) {
+            values[j] = vector_exp_f32(input[i + j] - peak);
+            output[i + j] = values[j];
+        }
+        const float partial = (values.x + values.y) + (values.z + values.w);
+        const uint count = min(32u, (width - base + 3u) / 4u);
+        for (uint j = 0; j < count; ++j) {
+            mass = add_wide(mass, {simd_shuffle(partial, j), 0.f});
+        }
+    }
+    const float inverse = divide_wide(1.f, mass);
+    for (uint i = 4 * lane; i < width; i += 128)
+        for (uint j = 0; j < 4 && i + j < width; ++j) output[i + j] *= inverse;
+}
+
 struct FloatProduct {
     uint rows;
     uint width;
@@ -189,6 +262,38 @@ kernel void f32_dot(
     output[size_t(row) * shape.columns + column] = result;
 }
 
+inline float merge_dot_lanes(float sum, uint lanes) {
+    if (lanes == 16) {
+        sum += simd_shuffle_xor(sum, 8);
+        sum += simd_shuffle_xor(sum, 4);
+    }
+    sum += simd_shuffle_xor(sum, 1);
+    sum += simd_shuffle_xor(sum, 2);
+    return sum;
+}
+
+// The padded value contraction for one query always uses sixteen FMA
+// chains, including at a partial final block. Assign each chain a lane.
+kernel void f32_decode_values(
+    device const float* left [[buffer(0)]],
+    device const float* right [[buffer(1)]],
+    device float* output [[buffer(2)]],
+    constant FloatProduct& shape [[buffer(3)]],
+    uint2 index [[thread_position_in_grid]])
+{
+    const uint column = index.x / 16;
+    const uint lane = index.x % 16;
+    const size_t sample = index.y / shape.heads, head = index.y % shape.heads;
+    left += sample * shape.lb + head * shape.lh;
+    right += sample * shape.rb + head * shape.rh + size_t(column) * shape.rc;
+    float sum = 0.f;
+    for (uint i = lane; i < shape.width; i += 16) {
+        sum = fma(left[size_t(i) * shape.lc], right[size_t(i) * shape.rr], sum);
+    }
+    sum = merge_dot_lanes(sum, 16);
+    if (lane == 0) output[size_t(index.y) * shape.columns + column] = sum;
+}
+
 // One complete group of four or sixteen threads owns a dot. Preserve
 // the dense FP32 lane order, then append any remaining features in order.
 kernel void f32_bf16_projection(
@@ -211,12 +316,7 @@ kernel void f32_bf16_projection(
         output[size_t(index.y) * columns + column] = sum;
         return;
     }
-    if (lanes == 16) {
-        sum += simd_shuffle_xor(sum, 8);
-        sum += simd_shuffle_xor(sum, 4);
-    }
-    sum += simd_shuffle_xor(sum, 1);
-    sum += simd_shuffle_xor(sum, 2);
+    sum = merge_dot_lanes(sum, lanes);
     if (lane == 0) {
         for (uint i = end; i < width; ++i) {
             sum = fma(input[i], float(weight[i]), sum);

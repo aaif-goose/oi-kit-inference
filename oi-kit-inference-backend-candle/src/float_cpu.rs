@@ -37,19 +37,44 @@ use oi_kit_inference_nn::arithmetic::ordered_f32::{
     attention_value_lanes, dot, sum4, unpacked_dot,
 };
 
-pub(crate) fn silu(input: &Tensor) -> Result<Tensor> {
+fn silu_row(row: &mut [f32]) {
     if avx2_fma() {
-        return map_rows(input, |row| {
-            let (groups, tail) = row.as_chunks_mut::<8>();
-            for x in groups.iter_mut().flatten() {
-                *x /= 1.0 + oi_kit_inference_nn::arithmetic::ordered_f32::exp(-*x);
-            }
-            for x in tail {
-                *x /= 1.0 + (-*x).exp();
+        let (groups, tail) = row.as_chunks_mut::<8>();
+        for x in groups.iter_mut().flatten() {
+            *x /= 1.0 + oi_kit_inference_nn::arithmetic::ordered_f32::exp(-*x);
+        }
+        for x in tail {
+            *x /= 1.0 + (-*x).exp();
+        }
+    } else {
+        oi_kit_inference_nn::arithmetic::ordered_f32::silu(row);
+    }
+}
+
+pub(crate) fn silu(input: &Tensor) -> Result<Tensor> {
+    map_rows(input, silu_row)
+}
+
+/// Overwrite each activated row in its final output allocation.
+pub(crate) fn swiglu(gate: &Tensor, up: &Tensor) -> Result<Tensor> {
+    let width = gate.dims().last().copied().unwrap_or(1);
+    let mut output = crate::quantized::read_tile::<f32>(gate)?;
+    let (storage, layout) = up.storage_and_layout();
+    let (Storage::Cpu(CpuStorage::F32(up)), Some((start, end))) =
+        (&*storage, layout.contiguous_offsets())
+    else {
+        candle_core::bail!("SwiGLU requires contiguous FP32 CPU projections");
+    };
+    output
+        .par_chunks_mut(width)
+        .zip(up[start..end].par_chunks(width))
+        .for_each(|(row, up)| {
+            silu_row(row);
+            for (x, y) in row.iter_mut().zip(up) {
+                *x *= y;
             }
         });
-    }
-    map_rows(input, oi_kit_inference_nn::arithmetic::ordered_f32::silu)
+    Tensor::from_vec(output, gate.shape(), gate.device())
 }
 
 pub(crate) fn sum_avx8([a, b, c, d, e, f, g, h]: [f32; 8]) -> f32 {

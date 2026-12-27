@@ -505,6 +505,9 @@ impl ResidentKeyValueStorage for CandleCacheStorage {
         capacity: i32,
         queue: &CandleContext,
     ) -> Result<[Self::Prefix; N], BackendFailure> {
+        let _phase = oi_kit_inference_core::performance::phase(
+            oi_kit_inference_core::performance::Phase::Cache,
+        );
         // Only Metal can reserve disjoint suffixes. Its command buffers retain
         // the bindings and subsequent views use the same FIFO. Keep an error
         // guard until the entire append is encoded, including fallback copies.
@@ -538,12 +541,16 @@ impl ResidentKeyValueStorage for CandleCacheStorage {
                             .value
                             .slice_set(&src, 2, prefix.length as usize)
                             .map_err(|e| BackendFailure::from_error(Error::other_source(e)))?;
+                        oi_kit_inference_core::performance::implementation(
+                            "candle.metal.prefix_append",
+                        );
                         return Ok(CandleCachePrefix {
                             length: end,
                             ..prefix.clone()
                         });
                     }
                 }
+                oi_kit_inference_core::performance::implementation("candle.prefix_copy");
                 let committed = Self::prefix_view(prefix, queue)?;
                 let joined = Self::concatenate_tokens(&[&committed, update], 2, queue)?;
                 Self::new_prefix(&joined, capacity, queue)

@@ -9,6 +9,7 @@ enum Stage {
     Softmax,
     Rank,
     TopIndices,
+    Greedy,
     Normalize,
     Bfloat16,
     #[cfg(feature = "cuda")]
@@ -23,6 +24,7 @@ impl Stage {
             Self::Softmax => "router_softmax",
             Self::Rank => "router_rank",
             Self::TopIndices => "f32_top_indices",
+            Self::Greedy => "f32_greedy",
             Self::Normalize => "router_normalize",
             Self::Bfloat16 => "router_bfloat16",
             #[cfg(feature = "cuda")]
@@ -34,7 +36,7 @@ impl Stage {
     fn dtype(self) -> DType {
         match self {
             Self::Rank => DType::I32,
-            Self::TopIndices => DType::U32,
+            Self::TopIndices | Self::Greedy => DType::U32,
             Self::Bfloat16 => DType::BF16,
             #[cfg(feature = "cuda")]
             Self::Widen => DType::I64,
@@ -168,6 +170,51 @@ pub(crate) fn cast_indices(
 
 pub(crate) fn softmax(input: &NativeTensor) -> candle_core::Result<NativeTensor> {
     Rows::new(input, Stage::Softmax)?.apply(input)
+}
+
+/// Read one token or validation word from a single nonempty score row.
+pub(crate) fn greedy(
+    scores: &NativeTensor,
+    context: &crate::CandleContext,
+) -> candle_core::Result<u32> {
+    let mut op = Rows::new(scores, Stage::Greedy)?;
+    if op.rows != 1 {
+        candle_core::bail!("greedy selection requires one row");
+    }
+    op.stride = 1;
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    if scores.device().is_metal() {
+        let mut status = context
+            .routing_status
+            .lock()
+            .map_err(|_| candle_core::Error::Msg("Metal routing lock poisoned".into()))?;
+        // Hold the same lock as the selector and queue settlement until the
+        // read proves this exact flag is clear. On submission/read failure
+        // the flag remains sticky and the scope's normal settlement checks it.
+        let scores = scores.contiguous()?;
+        let selected = crate::metal::Launch {
+            kernel: op.stage.kernel(),
+            shape: &().into(),
+            dtype: op.stage.dtype(),
+            grid: crate::metal::size(256),
+            group: 256,
+        }
+        .binary(
+            &scores,
+            status.as_ref().unwrap_or(&scores),
+            [op.width, u32::from(status.is_some())],
+        )?;
+        let token = context.read_word::<u32>(&selected)?;
+        if token == 0xffff_fffd {
+            candle_core::bail!("invalid routing scores or normalization");
+        }
+        if status.take().is_some() {
+            oi_kit_inference_core::performance::implementation("candle.metal.greedy_with_routing");
+        }
+        return Ok(token);
+    }
+    let selected = op.apply(scores)?.reshape(())?;
+    context.read_word::<u32>(&selected)
 }
 
 pub(crate) fn top_indices(

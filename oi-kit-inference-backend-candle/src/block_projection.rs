@@ -300,7 +300,7 @@ impl BlockProjection {
             return CandleTensor::wrap(value.value.affine(scales[0].into(), 0.));
         }
         CandleTensor::wrap((|| {
-            let indices = crate::tensor::checked_gather_indices(&ids.value, self.rows as i64)?;
+            let indices = crate::tensor::checked_gather_indices(ids, self.rows as i64)?;
             let (scales, globals) = self.companions(None)?;
             let scales = scales
                 .as_ref()

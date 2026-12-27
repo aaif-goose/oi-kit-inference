@@ -179,13 +179,54 @@ impl CandleContext {
                 .map_err(|_| candle_core::Error::Msg("Metal routing lock poisoned".into()))?;
             Self::synchronize_device(&self.device)?;
             if let Some(flag) = status.take() {
-                if flag.to_scalar::<i32>()? != 0 {
+                if self.read_word::<i32>(&flag)? != 0 {
                     candle_core::bail!("invalid routing scores or normalization");
                 }
             }
             return Ok(());
         }
         Self::synchronize_device(&self.device)
+    }
+
+    /// Metal blits the storage and explicitly waits on that command buffer.
+    /// CUDA calls clone_dtoh into pageable memory. The time includes the
+    /// read itself, and only Metal has a known explicit wait at this point.
+    pub(crate) fn readback<T>(
+        device: &Device,
+        bytes: u64,
+        read: impl FnOnce() -> candle_core::Result<T>,
+    ) -> candle_core::Result<T> {
+        use oi_kit_inference_core::performance::{self, add};
+        let value = {
+            let _elapsed = (!device.is_cpu()).then(performance::time_wait);
+            read()?
+        };
+        performance::record(|c| {
+            add(&mut c.readbacks, 1);
+            add(&mut c.readback_bytes, bytes);
+            if device.is_metal() {
+                add(&mut c.synchronizations, 1);
+            }
+        });
+        Ok(value)
+    }
+
+    /// A native one-word allocation has no larger backing view to transfer.
+    #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
+    pub(crate) fn read_word<T: candle_core::WithDType>(
+        &self,
+        word: &candle_core::Tensor,
+    ) -> candle_core::Result<T> {
+        use oi_kit_inference_core::performance::{self, add};
+        let bytes = size_of::<T>() as u64;
+        let value = Self::readback(&self.device, bytes, || word.to_scalar::<T>())?;
+        if self.device.is_cuda() {
+            performance::record(|c| {
+                add(&mut c.device_to_host, 1);
+                add(&mut c.device_to_host_bytes, bytes);
+            });
+        }
+        Ok(value)
     }
 
     /// Settles this read on its own FIFO. Native completion checks all the
@@ -198,6 +239,15 @@ impl CandleContext {
     }
 
     pub(crate) fn synchronize_device(device: &Device) -> candle_core::Result<()> {
+        use oi_kit_inference_core::performance::{self, add};
+        if device.is_cpu() {
+            return Ok(());
+        }
+        let synchronize = || {
+            performance::record(|c| add(&mut c.synchronizations, 1));
+            let _elapsed = performance::time_wait();
+            device.synchronize()
+        };
         #[cfg(all(feature = "metal", target_os = "macos"))]
         if let Device::Metal(metal) = device {
             use std::{
@@ -221,9 +271,9 @@ impl CandleContext {
                 }
             };
             let _wait = queue.lock().map_err(|_| poisoned())?;
-            return device.synchronize();
+            return synchronize();
         }
-        device.synchronize()
+        synchronize()
     }
 
     pub(crate) fn validate_tensor_device(

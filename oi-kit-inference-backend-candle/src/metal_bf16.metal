@@ -259,6 +259,43 @@ kernel void bf16_page_values(
     output[i] = sum;
 }
 
+inline float ordered_rms_group(float sum) {
+    sum += simd_shuffle_down(sum, 4);
+    sum += simd_shuffle_down(sum, 8);
+    sum += simd_shuffle_down(sum, 16);
+    const float s0 = simd_shuffle(sum, 0);
+    const float s1 = simd_shuffle(sum, 1);
+    const float s2 = simd_shuffle(sum, 2);
+    const float s3 = simd_shuffle(sum, 3);
+    return (s0 + s1) + (s2 + s3);
+}
+
+kernel void bf16_residual_rms(
+    device const bfloat* residual [[buffer(0)]],
+    device const bfloat* branch [[buffer(1)]],
+    device const bfloat* weight [[buffer(2)]],
+    device bfloat* stream [[buffer(3)]],
+    device bfloat* normalized [[buffer(4)]],
+    constant uint2& args [[buffer(5)]],
+    uint index [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint width = args.x;
+    const size_t base = size_t(index / 32) * width;
+    float sum = 0.f;
+    for (uint k = lane; k < width; k += 32) {
+        const bfloat value = residual[base + k] + branch[base + k];
+        stream[base + k] = value;
+        sum += float(value) * float(value);
+    }
+    const float mean = ordered_rms_group(sum) * (1.f / float(width));
+    const float inverse = 1.f / precise::sqrt(mean + as_type<float>(args.y));
+    // Each lane reads its own writes. Round before applying the learned gain.
+    for (uint k = lane; k < width; k += 32) {
+        normalized[base + k] = bfloat(float(stream[base + k]) * inverse) * weight[k];
+    }
+}
+
 kernel void ordered_rms_inverse(
     device const float* input [[buffer(0)]],
     device float* output [[buffer(1)]],
@@ -275,14 +312,8 @@ kernel void ordered_rms_inverse(
         const float value = input[k];
         sum += value * value;
     }
-    sum += simd_shuffle_down(sum, 4);
-    sum += simd_shuffle_down(sum, 8);
-    sum += simd_shuffle_down(sum, 16);
-    const float s1 = simd_shuffle(sum, 1);
-    const float s2 = simd_shuffle(sum, 2);
-    const float s3 = simd_shuffle(sum, 3);
+    sum = ordered_rms_group(sum);
     if (lane != 0) return;
-    sum = (sum + s1) + (s2 + s3);
     for (uint k = aligned; k < width; ++k) {
         const float value = input[k];
         sum += value * value;
@@ -348,11 +379,25 @@ kernel void cascaded_rms_inverse(
     }
 }
 
+inline bfloat bf16_silu_value(float value) {
+    return bfloat(value / (1.f + ordered_exp(-value)));
+}
+
 kernel void bf16_silu(
     device const bfloat* input [[buffer(0)]],
     device bfloat* output [[buffer(1)]],
     uint index [[thread_position_in_grid]])
 {
-    const float value = float(input[index]);
-    output[index] = bfloat(value / (1.f + ordered_exp(-value)));
+    output[index] = bf16_silu_value(float(input[index]));
+}
+
+kernel void bf16_swiglu(
+    device const bfloat* gate [[buffer(0)]],
+    device const bfloat* up [[buffer(1)]],
+    device bfloat* output [[buffer(2)]],
+    constant uint& width [[buffer(3)]],
+    uint index [[thread_position_in_grid]])
+{
+    // Round at the activation boundary before multiplying.
+    output[index] = bf16_silu_value(float(gate[index])) * up[index];
 }

@@ -247,7 +247,7 @@ Prefer semantic enforcement that survives refactors:
   the `safemlx` native wrapper, the raw `safemlx-sys` bindings, the `saferocm`
   native ROCm runtime wrapper, the raw runtime-loaded `saferocm-sys` bindings,
   the `oi-kit-inference-ios` C-ABI example, and the Candle backend, which denies
-  unsafe code except at the checked CUDA routing-kernel launch;
+  unsafe code except at the checked CUDA routing and greedy row-kernel launch;
 - compiler type checking and visibility for ownership boundaries;
 - backend-neutral conformance tests for public behavior; and
 - family-level acceptance against pinned independent references.

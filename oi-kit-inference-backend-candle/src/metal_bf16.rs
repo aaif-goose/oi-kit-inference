@@ -172,6 +172,46 @@ pub(crate) fn softmax(scores: &Tensor) -> Result<Tensor> {
     )
 }
 
+/// A full SIMD group reduces one aligned row. Both outputs are independent
+/// tensors, so downstream consumers can retain either one.
+pub(crate) fn residual_rms(
+    residual: &Tensor,
+    branch: &Tensor,
+    weight: &Tensor,
+    epsilon: f32,
+) -> Result<Option<(Tensor, Tensor)>> {
+    let width = weight.elem_count();
+    if width == 0
+        || !width.is_multiple_of(32)
+        || residual.shape() != branch.shape()
+        || !residual.device().is_metal()
+        || [residual, branch, weight].iter().any(|t| {
+            t.dtype() != DType::BF16
+                || !t.is_contiguous()
+                || !t.device().same_device(residual.device())
+        })
+    {
+        return Ok(None);
+    }
+    let rows = residual.elem_count() / width;
+    if rows == 0 || rows > u32::MAX as usize / 32 {
+        return Ok(None);
+    }
+    Launch {
+        kernel: "bf16_residual_rms",
+        shape: residual.shape(),
+        dtype: DType::BF16,
+        grid: size(rows * 32),
+        group: 32,
+    }
+    .pair(
+        &[residual, branch, weight],
+        residual.shape().clone(),
+        [width as u32, epsilon.to_bits()],
+    )
+    .map(Some)
+}
+
 pub(crate) fn rms_inverse(input: &Tensor, epsilon: f32, cascaded: bool) -> Result<Tensor> {
     let mut shape = input.dims().to_vec();
     let width = shape

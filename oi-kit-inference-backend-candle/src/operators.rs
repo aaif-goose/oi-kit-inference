@@ -162,6 +162,39 @@ impl LinearOperator<CandleTensor> for CandleLinear {
             .or_else(|| self.weight.as_ref().element_type())
     }
 
+    fn forward_shared<const N: usize>(
+        projections: [&mut Self; N],
+        input: &CandleTensor,
+        context: &CandleContext,
+    ) -> Result<[CandleTensor; N], Error> {
+        // Only direct packed projections share this input. Explicit input
+        // conversions and companion policies pass through ordinary forward.
+        if N < 2
+            || projections.iter().any(|p| {
+                p.block.is_some()
+                    || p.words.is_some()
+                    || p.packed.is_none()
+                    || !matches!(
+                        p.arithmetic,
+                        LinearArithmetic::Native
+                            | LinearArithmetic::GgmlBlockDot
+                            | LinearArithmetic::Q8Blocks(_)
+                    )
+            })
+        {
+            oi_kit_inference_core::performance::implementation("candle.independent_projections");
+            return oi_kit_inference_nn::project_independently(projections, input, context);
+        }
+        let matrices = projections.map(|p| {
+            (
+                p.packed.as_ref().expect("checked packed projection"),
+                p.weight.as_ref(),
+                p.bias.as_ref().map(Parameter::as_ref),
+            )
+        });
+        PackedMatrix::shared(matrices, input)
+    }
+
     fn forward_with_rounded_weight_inputs(
         &mut self,
         input: &CandleTensor,
@@ -605,6 +638,44 @@ impl NormalizationOperator<CandleTensor> for CandleNormalization {
         }
         rms_norm(input, weight, self.offset, self.groups, self.epsilon)
     }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    fn forward_residual(
+        &mut self,
+        residual: &CandleTensor,
+        branch: &CandleTensor,
+        context: &CandleContext,
+    ) -> Result<(CandleTensor, CandleTensor), Error> {
+        let weight = self
+            .weight
+            .as_ref()
+            .map(Parameter::as_ref)
+            .filter(|weight| {
+                self.reduction == NormalizationReduction::Native
+                    && self.offset.is_none()
+                    && self.groups.is_none()
+                    && residual.shape().last() == Some(&self.width)
+                    && weight.shape() == [self.width]
+            });
+        if let Some(weight) = weight {
+            if let Some((sum, normalized)) = crate::metal_bf16::residual_rms(
+                &residual.value,
+                &branch.value,
+                &weight.value,
+                self.epsilon,
+            )
+            .map_err(Error::other_source)?
+            {
+                return Ok((
+                    CandleTensor::wrap(Ok(sum))?,
+                    CandleTensor::wrap(Ok(normalized))?,
+                ));
+            }
+        }
+        let sum = residual.add(branch, context)?;
+        let normalized = self.forward(&sum, context)?;
+        Ok((sum, normalized))
+    }
 }
 
 fn ordered_rms(
@@ -808,6 +879,42 @@ impl CandleRotary {
 }
 
 impl RotaryOperator<CandleTensor> for CandleRotary {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    fn forward_pair(
+        &mut self,
+        queries: &CandleTensor,
+        keys: &CandleTensor,
+        subspace: oi_kit_inference_nn::RotarySubspace,
+        position: RotaryPosition<'_, CandleTensor>,
+        context: &CandleContext,
+    ) -> Result<(CandleTensor, CandleTensor), Error> {
+        use oi_kit_inference_nn::{RotaryArithmetic, RotarySubspace};
+        let recurrent = self.spec.arithmetic.is_recurrent()
+            || (self.spec.arithmetic == RotaryArithmetic::Native
+                && self.inverse_frequencies.is_none());
+        if let (RotarySubspace::Full, RotaryPosition::Offset(offset), true) = (
+            subspace,
+            position,
+            recurrent && !matches!(self.spec.algorithm, PreparedRotaryAlgorithm::Yarn { .. }),
+        ) {
+            if let Some((q, k)) = crate::metal_f32::recurrent_rotary_pair(
+                &queries.value,
+                &keys.value,
+                &self.spec,
+                self.scale,
+                offset,
+            )
+            .map_err(Error::other_source)?
+            {
+                return Ok((CandleTensor::wrap(Ok(q))?, CandleTensor::wrap(Ok(k))?));
+            }
+        }
+        Ok((
+            self.forward_subspace(queries, subspace, position, context)?,
+            self.forward_subspace(keys, subspace, position, context)?,
+        ))
+    }
+
     fn forward(
         &mut self,
         input: &CandleTensor,
@@ -915,6 +1022,38 @@ pub(crate) fn gated_product(
 ) -> Result<CandleTensor, Error> {
     use oi_kit_inference_nn::GatedProductActivation;
     policy.validate()?;
+    if policy == oi_kit_inference_nn::GatedProductPolicy::ordinary_silu()
+        && gate.shape() == up.shape()
+        && gate.value.dtype() == up.value.dtype()
+        && gate.value.device().same_device(up.value.device())
+        && gate.value.elem_count() > 0
+        && up.value.is_contiguous()
+    {
+        if crate::float_cpu::ordered_f32(&gate.value) {
+            oi_kit_inference_core::performance::implementation("candle.cpu.swiglu");
+            return CandleTensor::wrap(crate::float_cpu::swiglu(&gate.value, &up.value));
+        }
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if gate.value.device().is_metal()
+            && matches!(gate.value.dtype(), DType::F32 | DType::BF16)
+            && u32::try_from(gate.value.elem_count()).is_ok()
+        {
+            let width = gate.shape().last().copied().unwrap_or(1);
+            let launch = crate::metal::Launch {
+                kernel: if gate.value.dtype() == DType::BF16 {
+                    "bf16_swiglu"
+                } else {
+                    "f32_swiglu"
+                },
+                shape: gate.value.shape(),
+                dtype: gate.value.dtype(),
+                grid: crate::metal::size(gate.value.elem_count()),
+                group: 64,
+            };
+            return CandleTensor::wrap(launch.binary(&gate.value, &up.value, [width as u32]));
+        }
+    }
+    oi_kit_inference_core::performance::implementation("candle.gate_composed");
     if policy.softcaps().is_some() {
         return policy.apply_softcapped::<crate::CandleNeuralBackend>(gate, up, context);
     }

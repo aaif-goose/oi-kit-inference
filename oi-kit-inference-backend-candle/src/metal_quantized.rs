@@ -57,7 +57,7 @@ pub(crate) fn project(
     format: GgmlType,
     columns: usize,
     outputs: usize,
-    packed_activations: bool,
+    packed_activations: Option<&mut Option<Tensor>>,
     matrix_tiles: bool,
 ) -> Result<Tensor> {
     let (format_id, block_width, block_bytes) = format_geometry(format)?;
@@ -97,7 +97,7 @@ pub(crate) fn project(
             ],
         );
     }
-    if !packed_activations {
+    let Some(scratch) = packed_activations else {
         // Keep one group of 32 lanes on each output. Each lane unpacks one
         // weight at a time and shares it across up to four input rows.
         return Launch {
@@ -121,22 +121,39 @@ pub(crate) fn project(
                 u32::try_from(rows)?,
             ],
         );
-    }
+    };
     let blocks = columns / block_width;
     let blocks_total = input.elem_count() / block_width;
-    let activation_shape = (rows, blocks, activation_bytes).into();
-    let quantized = Launch {
-        kernel: if block_width == 32 {
-            "quantize_activation32"
-        } else {
-            "quantize_activation256"
-        },
-        shape: &activation_shape,
-        dtype: DType::U8,
-        grid: size(blocks_total),
-        group: 64,
+    let activation_shape = candle_core::Shape::from((rows, blocks, activation_bytes));
+    // The activation kernel depends only on block width. Q4_K, Q5_K and
+    // Q6_K therefore share one packing even with different output widths.
+    if scratch
+        .as_ref()
+        .is_none_or(|packed| packed.shape() != &activation_shape)
+    {
+        *scratch = None;
+        let quantized = Launch {
+            kernel: if block_width == 32 {
+                "quantize_activation32"
+            } else {
+                "quantize_activation256"
+            },
+            shape: &activation_shape,
+            dtype: DType::U8,
+            grid: size(blocks_total),
+            group: 64,
+        }
+        .unary(input, [])?;
+        oi_kit_inference_core::performance::record(|c| {
+            oi_kit_inference_core::performance::peak(
+                &mut c.peak_scratch_bytes,
+                quantized.elem_count() as u64,
+            );
+        });
+        *scratch = Some(quantized);
+    } else {
+        oi_kit_inference_core::performance::implementation("candle.metal.reuse_packed_input");
     }
-    .unary(input, [])?;
     let (_, row_bytes) = weight.dims2()?;
     Launch {
         shape: &shape.into(),
@@ -154,7 +171,7 @@ pub(crate) fn project(
         group: 64,
     }
     .binary(
-        &quantized,
+        scratch.as_ref().expect("prepared packed input"),
         weight,
         [
             u32::try_from(blocks)?,

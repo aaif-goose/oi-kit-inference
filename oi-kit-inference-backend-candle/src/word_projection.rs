@@ -111,7 +111,7 @@ impl WordProjection {
         weight: &CandleTensor,
     ) -> Result<CandleTensor, Error> {
         CandleTensor::wrap((|| {
-            let indices = crate::tensor::checked_gather_indices(&ids.value, self.rows as i64)?
+            let indices = crate::tensor::checked_gather_indices(ids, self.rows as i64)?
                 .into_iter()
                 .map(u32::try_from)
                 .collect::<Result<Vec<_>, _>>()?;

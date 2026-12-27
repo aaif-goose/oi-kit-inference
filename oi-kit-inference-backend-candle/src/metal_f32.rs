@@ -9,6 +9,61 @@ pub(crate) fn applies(value: &Tensor) -> bool {
     value.dtype() == DType::F32 && value.device().is_metal()
 }
 
+fn recurrent_table(input: &Tensor, base: f32, scale: f32, offset: i32) -> Result<Tensor> {
+    let (_, _, sequence, width) = input.dims4()?;
+    let tables = oi_kit_inference_nn::arithmetic::recurrent_rotary_pairs(
+        sequence, width, base, scale, offset,
+    )
+    .flat_map(|(sin, cos)| [sin, cos])
+    .collect::<Vec<_>>();
+    Tensor::from_vec(tables, (sequence, width), input.device())
+}
+
+/// The two head sets share the exact same host-generated recurrence table,
+/// including for grouped queries. No concatenation or splitting is required.
+pub(crate) fn recurrent_rotary_pair(
+    queries: &Tensor,
+    keys: &Tensor,
+    spec: &oi_kit_inference_nn::PreparedRotarySpec,
+    scale: f32,
+    offset: i32,
+) -> Result<Option<(Tensor, Tensor)>> {
+    let [_, _, sequence, width] = *queries.dims() else {
+        return Ok(None);
+    };
+    if width == 0
+        || !width.is_multiple_of(2)
+        || width != spec.dimensions as usize
+        || !scale.is_finite()
+        || !spec.base.is_finite()
+        || spec.base <= 0.
+        || keys.dims().get(2..) != Some(&queries.dims()[2..])
+        || !queries.device().same_device(keys.device())
+        || [queries, keys]
+            .iter()
+            .any(|t| !applies(t) || !t.is_contiguous() || t.elem_count() == 0)
+    {
+        return Ok(None);
+    }
+    let query_rows = queries.elem_count() / width;
+    let rows = query_rows + keys.elem_count() / width;
+    if rows > u32::MAX as usize {
+        return Ok(None);
+    }
+    let tables = recurrent_table(queries, spec.base, scale, offset)?;
+    Launch::ordered("recurrent_rotary_pair", queries.shape(), width / 2, rows)
+        .pair(
+            &[queries, keys, &tables],
+            keys.shape().clone(),
+            [
+                u32::from(spec.traditional),
+                sequence as u32,
+                query_rows as u32,
+            ],
+        )
+        .map(Some)
+}
+
 pub(crate) fn recurrent_rotary(
     input: &Tensor,
     adjacent: bool,
@@ -17,13 +72,7 @@ pub(crate) fn recurrent_rotary(
     offset: i32,
 ) -> Result<Tensor> {
     let (_, _, sequence, width) = input.dims4()?;
-    let tables = oi_kit_inference_nn::arithmetic::recurrent_rotary_tables(
-        sequence, width, base, scale, offset,
-    )
-    .into_iter()
-    .flat_map(|(sin, cos)| [sin, cos])
-    .collect::<Vec<_>>();
-    let tables = Tensor::from_vec(tables, (sequence, width), input.device())?;
+    let tables = recurrent_table(input, base, scale, offset)?;
     Launch {
         shape: input.shape(),
         dtype: DType::F32,
@@ -144,6 +193,17 @@ pub(crate) fn silu(input: &Tensor) -> Result<Tensor> {
 }
 
 pub(crate) fn attention_softmax(input: &Tensor) -> Result<Tensor> {
+    let width = input.dim(candle_core::D::Minus1)?;
+    if width >= 128 && (1..=128).contains(&(input.elem_count() / width)) {
+        return Launch {
+            kernel: "f32_decode_softmax",
+            shape: input.shape(),
+            dtype: DType::F32,
+            grid: size(input.elem_count() / width * 32),
+            group: 32,
+        }
+        .unary(input, [u32::try_from(width)?]);
+    }
     unary(input, "f32_attention_softmax", true)
 }
 
@@ -285,12 +345,18 @@ fn product(lhs: &Tensor, rhs: &Tensor, transpose_rhs: bool, value_product: bool)
     for (out, arg) in native_args.iter_mut().zip(args) {
         *out = u32::try_from(arg)?;
     }
+    let parallel =
+        !transpose_rhs && *rows == 1 && *width >= 128 && columns <= u32::MAX as usize / 16;
     Launch {
-        kernel: "f32_dot",
+        kernel: if parallel {
+            "f32_decode_values"
+        } else {
+            "f32_dot"
+        },
         shape: &shape.into(),
         dtype: DType::F32,
         grid: MTLSize {
-            width: columns,
+            width: if parallel { columns * 16 } else { columns },
             height: lhs.elem_count() / *width,
             depth: 1,
         },

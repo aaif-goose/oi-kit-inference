@@ -39,6 +39,10 @@ impl WindowVisibility {
 pub struct CandleTensor {
     pub(crate) value: CandleValue,
     shape: Vec<i32>,
+    // Exact immutable input metadata. Re-reading a single uploaded decode ID
+    // for admission, observation or gathering would flush the accelerator.
+    // Only the original tensor and its clones carry this value.
+    host_i32: Option<i32>,
     pub(crate) boolean: bool,
     pub(crate) window_visibility: Option<Box<WindowVisibility>>,
     pub(crate) packed: Option<crate::quantized::PackedParameter>,
@@ -52,6 +56,7 @@ impl Clone for CandleTensor {
         Self {
             value: self.value.as_ref().clone().into(),
             shape: self.shape.clone(),
+            host_i32: self.host_i32,
             boolean: self.boolean,
             window_visibility: self.window_visibility.clone(),
             packed: self.packed.clone(),
@@ -80,21 +85,24 @@ pub(crate) fn top_indices(
 }
 
 pub(crate) fn checked_gather_indices(
-    indices: &NativeTensor,
+    indices: &CandleTensor,
     extent: i64,
 ) -> candle_core::Result<Vec<i64>> {
     if !matches!(
-        indices.dtype(),
+        indices.value.dtype(),
         DType::U8 | DType::U32 | DType::I16 | DType::I32 | DType::I64
     ) {
         candle_core::bail!("gather requires integer indices");
     }
-    // Metal accepts I64 gather indices but cannot widen I32 indices on device.
-    let mut ids = indices
-        .to_device(&candle_core::Device::Cpu)?
-        .to_dtype(DType::I64)?
-        .flatten_all()?
-        .to_vec1::<i64>()?;
+    let mut ids = match indices.host_i32 {
+        Some(id) => vec![i64::from(id)],
+        None => indices
+            .value
+            .to_device(&candle_core::Device::Cpu)?
+            .to_dtype(DType::I64)?
+            .flatten_all()?
+            .to_vec1::<i64>()?,
+    };
     for id in &mut ids {
         if !(-extent..extent).contains(id) {
             candle_core::bail!("gather index {id} is outside axis extent {extent}");
@@ -361,6 +369,7 @@ impl CandleTensor {
         Ok(Self {
             value,
             shape,
+            host_i32: None,
             boolean: false,
             window_visibility: None,
             packed: None,
@@ -492,7 +501,11 @@ impl Tensor for CandleTensor {
         shape: &[i32],
         context: &Self::Context,
     ) -> Result<Self, Error> {
-        import_slice(values, shape, context)
+        let mut tensor = import_slice(values, shape, context)?;
+        if let [id] = values {
+            tensor.host_i32 = Some(*id);
+        }
+        Ok(tensor)
     }
 
     fn host_fractional_rows(context: &CandleContext) -> Result<bool, Error> {
@@ -579,11 +592,19 @@ impl Tensor for CandleTensor {
     fn to_f32_vec(&self, _: &Self::Context) -> Result<Vec<f32>, Error> {
         self.value
             .to_dtype(DType::F32)
-            .and_then(|value| value.flatten_all()?.to_vec1())
+            .and_then(|value| value.flatten_all())
+            .and_then(|value| {
+                CandleContext::readback(value.device(), value.elem_count() as u64 * 4, || {
+                    value.to_vec1()
+                })
+            })
             .map_err(Error::other_source)
     }
 
     fn to_i32_vec(&self, _: &Self::Context) -> Result<Vec<i32>, Error> {
+        if let Some(id) = self.host_i32 {
+            return Ok(vec![id]);
+        }
         self.value
             .to_device(&candle_core::Device::Cpu)
             .and_then(|value| value.flatten_all()?.to_vec1())
@@ -944,7 +965,18 @@ impl Tensor for CandleTensor {
         shape.extend_from_slice(&self.shape[dim + 1..]);
         let shape = dimensions(&shape)?;
         self.wrap_view((|| {
-            let ids = checked_gather_indices(&indexes.value, i64::from(self.shape[dim]))?;
+            let ids = checked_gather_indices(indexes, i64::from(self.shape[dim]))?;
+            // The token is known and validated. Copy one dense row instead
+            // of uploading an I64 index tensor and dispatching index_select.
+            if let [id] = ids.as_slice() {
+                if dim == 0 && self.value.is_contiguous() && ordinary_float(self.value.dtype()) {
+                    return self
+                        .value
+                        .narrow(0, *id as usize, 1)?
+                        .force_contiguous()?
+                        .reshape(shape);
+                }
+            }
             let len = ids.len();
             let ids = NativeTensor::from_vec(ids, len, self.value.device())?;
             if !self.value.device().is_cpu() && self.value.dtype() == DType::I32 {
@@ -2349,8 +2381,8 @@ pub(crate) fn attention(
         {
             candle_core::bail!("invalid scaled dot-product attention geometry or scale");
         }
-        let keys = expand_attention_heads(&keys.value, heads)?;
-        let values = expand_attention_heads(&values.value, heads)?;
+        let keys = keys.value.as_ref();
+        let values = values.value.as_ref();
         // A floating cache can be wider than the current query. Fused and
         // FP32 attention return the promoted type. InputScores has explicit
         // query-precision rounding boundaries and requires matching inputs.
@@ -2366,6 +2398,29 @@ pub(crate) fn attention(
             candle_core::bail!("input-score attention requires matching floating tensor dtypes");
         }
         let queries = queries.value.to_dtype(dtype)?;
+        // Ordered products can read a zero head stride. Leave the cache in
+        // physical KV order, including a noncontiguous reserved prefix.
+        // Other products keep their usual dense, expanded layout.
+        let strided = (crate::float_cpu::ordered_f32(&queries)
+            && arithmetic != oi_kit_inference_nn::AttentionArithmetic::BatchedFloat32)
+            || (crate::matmul::supports_ordered_metal(&queries)
+                && (dtype == DType::F32
+                    || crate::matmul::ordered_bf16_attention(&queries, arithmetic)));
+        let (keys, values) = if strided
+            && batch == 1
+            && key_heads > 0
+            && heads > key_heads
+            && heads.is_multiple_of(key_heads)
+            && query_len == 1
+        {
+            oi_kit_inference_core::performance::implementation("candle.strided_gqa");
+            (keys.clone(), values.clone())
+        } else {
+            (
+                expand_attention_heads(keys, heads)?,
+                expand_attention_heads(values, heads)?,
+            )
+        };
         // A dot product or softmax can change reduction order with the key
         // axis. In row-wise mode, reduce exactly the visible keys in cache order.
         let visible_ranges = if query_len > 1
@@ -2383,7 +2438,7 @@ pub(crate) fn attention(
         if let Some(ranges) = visible_ranges {
             let mut output = Vec::with_capacity(query_len);
             for (row, range) in ranges.into_iter().enumerate() {
-                output.push(attend_expanded(
+                output.push(attend(
                     &queries.narrow(2, row, 1)?,
                     &keys.narrow(2, range.start, range.len())?,
                     &values.narrow(2, range.start, range.len())?,
@@ -2398,7 +2453,7 @@ pub(crate) fn attention(
             }
             return NativeTensor::cat(&output, 2);
         }
-        attend_expanded(
+        attend(
             &queries,
             &keys,
             &values,
@@ -2446,7 +2501,7 @@ fn causal_visible_ranges(
     }
 }
 
-fn attend_expanded(
+fn attend(
     queries: &NativeTensor,
     keys: &NativeTensor,
     values: &NativeTensor,
@@ -2482,6 +2537,22 @@ fn attend_expanded(
     } else {
         product
     };
+    let product = |lhs: &NativeTensor, rhs: &NativeTensor, transpose| {
+        let (_, kv_heads, rows, columns) = rhs.dims4()?;
+        if kv_heads == heads {
+            return product(lhs, rhs, transpose);
+        }
+        // Split the query-head batch, keeping the token axis and hence both
+        // dot reduction trees unchanged. The cache's group stride is zero.
+        let groups = heads / kv_heads;
+        let lhs = lhs.reshape((kv_heads, groups, query_len, lhs.dim(3)?))?;
+        let rhs = rhs
+            .squeeze(0)?
+            .unsqueeze(1)?
+            .broadcast_as((kv_heads, groups, rows, columns))?;
+        let output = product(&lhs, &rhs, transpose)?;
+        output.reshape((batch, heads, query_len, output.dim(3)?))
+    };
     let score_dtype = if input_scores { dtype } else { compute };
     let product_dtype = if ordered_bf16 { dtype } else { compute };
     let scores = product(
@@ -2500,6 +2571,8 @@ fn attend_expanded(
     };
     let mut scores = match adjustments.mask {
         AttentionMask::None => scores,
+        // The last query sees the entire causal prefix.
+        AttentionMask::Causal if query_len == 1 => scores,
         AttentionMask::Tensor(mask) if mask.value.dtype() == DType::U8 => {
             let visible = mask.value.broadcast_as(scores.shape())?;
             let hidden = NativeTensor::full(f32::NEG_INFINITY, (), scores.device())?

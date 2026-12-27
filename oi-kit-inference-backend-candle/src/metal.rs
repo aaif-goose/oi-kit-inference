@@ -6,6 +6,7 @@ use candle_core::{
 };
 use candle_metal_kernels::metal::{ComputePipeline, Library};
 use objc2_metal::{MTLCompileOptions, MTLSize};
+use oi_kit_inference_core::performance::{self, add};
 use std::{cell::RefCell, collections::HashMap};
 
 struct Kernels {
@@ -31,6 +32,7 @@ fn general_source() -> String {
         oi_kit_inference_nn::routing_selection::PARTITION_SOURCE,
         oi_kit_inference_nn::routing_selection::F32_ROUTING_SOURCE,
         include_str!("row_kernels/top_indices.h"),
+        include_str!("row_kernels/greedy.h"),
         include_str!("grouped/routing.metal"),
         include_str!("metal_bf16.metal"),
         include_str!("metal_quantized.metal"),
@@ -284,6 +286,13 @@ impl<'a> Launch<'a> {
             .new_buffer_builder()
             .with_size_for(second.elem_count(), self.dtype)
             .build()?;
+        performance::record(|c| {
+            add(&mut c.allocations, 1);
+            add(
+                &mut c.allocated_bytes,
+                (second.elem_count() * self.dtype.size_in_bytes()) as u64,
+            );
+        });
         let extra = MetalStorage::new(buffer, device.clone(), second.elem_count(), self.dtype);
         let (first, shape) = self.dispatch(&inputs, args, Some(&extra))?;
         let tensor = |storage, shape| {
@@ -335,6 +344,17 @@ impl<'a> Launch<'a> {
             encoder.set_bytes(inputs.len() + 1 + usize::from(extra.is_some()), &args);
         }
         encoder.dispatch_threads(self.grid, size(self.group));
+        // Only direct dispatches are observable here. Candle's internal
+        // kernels, command buffer rollover and pool reuse are opaque.
+        performance::record(|c| {
+            add(&mut c.kernel_launches, 1);
+            add(&mut c.allocations, 1);
+            add(
+                &mut c.allocated_bytes,
+                (count * self.dtype.size_in_bytes()) as u64,
+            );
+        });
+        performance::implementation(self.kernel);
         Ok((
             MetalStorage::new(output, device.clone(), count, self.dtype),
             self.shape.clone(),
