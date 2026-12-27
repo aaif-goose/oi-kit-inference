@@ -147,8 +147,23 @@ impl RocmRotary {
         let table = frequencies
             .inverse_frequencies
             .map(|table| {
-                Array::from_slice(context.stream(), &[table.len()], &table)
-                    .map_err(native(context, "upload rotary frequencies"))
+                let upload = || {
+                    Array::from_slice(context.stream(), &[table.len()], &table)
+                        .map_err(native(context, "upload rotary frequencies"))
+                };
+                if matches!(spec.algorithm, PreparedRotaryAlgorithm::Standard { .. }) {
+                    // The factor scales positions, so the same rounded table
+                    // serves all layers and all standard position scales.
+                    context.table(
+                        TableKey::RoundedRotaryFrequencies {
+                            base_bits: spec.base.to_bits(),
+                            dims: size(spec.dimensions)?,
+                        },
+                        upload,
+                    )
+                } else {
+                    upload()
+                }
             })
             .transpose()?;
         if table.is_none() {

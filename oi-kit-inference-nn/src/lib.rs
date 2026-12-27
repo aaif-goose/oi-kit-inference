@@ -1898,6 +1898,8 @@ pub enum RotaryArithmetic {
     /// Keep trigonometric tables, products and sums in FP32 and cast only
     /// the completed rotated value to the input dtype.
     Float32Products,
+    /// For standard frequencies round the positive power to FP32 before
+    /// taking its reciprocal (see [`arithmetic::rotary_inverse_frequency`]).
     /// Compute trigonometric values and amplitude in FP32, cast to the input
     /// dtype, and round each product before adding the rotated components.
     InputProducts,
@@ -2003,7 +2005,19 @@ impl PreparedRotarySpec {
             PreparedRotaryAlgorithm::Standard { factor }
                 if factor.is_finite() && *factor > 0. && factor.recip().is_finite() =>
             {
-                None
+                // The eager publisher rounds the power before division.
+                // Computing the negative power directly can change even a
+                // BF16 table entry after range reduction at long offsets.
+                (self.arithmetic == RotaryArithmetic::InputProducts).then(|| {
+                    (0..pairs)
+                        .map(|pair| {
+                            arithmetic::rotary_inverse_frequency(
+                                self.base,
+                                pair as f32 / pairs as f32,
+                            )
+                        })
+                        .collect()
+                })
             }
             PreparedRotaryAlgorithm::FrequencyTable(denominators)
                 if denominators.len() == pairs

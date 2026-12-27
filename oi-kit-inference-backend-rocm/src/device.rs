@@ -160,6 +160,8 @@ pub(crate) enum TableKey {
     Zero,
     /// `base^(-2 i / dims)` for `i < dims / 2`, as F32.
     RotaryFrequencies { base_bits: u32, dims: usize },
+    /// Eager standard frequencies with the positive power rounded before division.
+    RoundedRotaryFrequencies { base_bits: u32, dims: usize },
 }
 
 /// Floating operands of products and elementwise operations that were cast

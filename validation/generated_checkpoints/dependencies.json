@@ -583,6 +583,10 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/rope.rs",
+      "all": true
+    },
+    {
       "prefix": "oi-kit-inference-backend-mlx/src/backend/nn/rope/",
       "all": true
     },

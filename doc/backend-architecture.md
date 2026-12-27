@@ -63,8 +63,11 @@ Execution and memory sizing use the same admitted lookup declaration.
 Uncompressed floating cache elements occupy two bytes in BF16 and four
 bytes in FP32. Explicit cache encodings still apply.
 
-In eager BF16, rotary tables and individual products round to input
-precision. Attention rounds the dot and scaled scores before
+For eager BF16, the standard rotary schedule rounds the positive power to
+FP32 before taking the reciprocal. The prepared schedule supplies the same
+frequencies to each backend. ROCm caches them separately from directly
+generated inverse powers. Rotary tables and individual products round
+to input precision. Attention rounds the dot and scaled scores before
 FP32 softmax and rounds probabilities before the value product. A biased
 Qwen projection uses `RowMajorAffine`, adds bias in FP32 and rounds the
 affine result once. Eager Qwen and LFM2 use `EightLaneInputPrecision`

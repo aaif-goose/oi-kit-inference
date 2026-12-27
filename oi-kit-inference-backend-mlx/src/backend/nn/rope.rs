@@ -308,19 +308,28 @@ impl ElementwiseRotary {
                     PreparedRotaryAlgorithm::Standard { factor } => factor,
                     _ => 1.0,
                 };
-                let values = (0..spec.dimensions / 2)
-                    .map(|index| {
-                        let exponent = 2.0 * index as f32 / spec.dimensions as f32;
-                        let frequency = if spec.arithmetic
-                            == oi_kit_inference_nn::RotaryArithmetic::VectorInputProducts
-                        {
-                            (spec.base as f64).powf(exponent as f64) as f32
-                        } else {
-                            spec.base.powf(exponent)
-                        };
-                        (1.0 / frequency) / factor
-                    })
-                    .collect::<Vec<_>>();
+                let schedule = spec
+                    .frequencies()
+                    .map_err(|error| Exception::custom(error.to_string()))?;
+                let mut values = schedule.inverse_frequencies.unwrap_or_else(|| {
+                    (0..spec.dimensions / 2)
+                        .map(|index| {
+                            let exponent = 2.0 * index as f32 / spec.dimensions as f32;
+                            if spec.arithmetic
+                                == oi_kit_inference_nn::RotaryArithmetic::VectorInputProducts
+                            {
+                                ((spec.base as f64).powf(exponent as f64) as f32).recip()
+                            } else {
+                                spec.base.powf(exponent).recip()
+                            }
+                        })
+                        .collect()
+                });
+                if factor != 1.0 {
+                    for frequency in &mut values {
+                        *frequency /= factor;
+                    }
+                }
                 (Array::from_slice(&values, &[spec.dimensions / 2]), 1.0)
             }
         };
