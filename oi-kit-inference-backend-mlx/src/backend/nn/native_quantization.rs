@@ -51,8 +51,8 @@ const Q8_0_BLOCK_BYTES: i32 = 34;
 const OUT_TILE: i32 = 4;
 const REDUCTION_TILE: i32 = 32;
 pub(crate) const Q4K_GROUPED_DECODE_MAX_ROUTES: i32 = 16;
-const Q4K_DECODE_ROWS_PER_SIMD: i32 = 2;
-const Q4K_DECODE_SIMD_GROUPS: i32 = 2;
+const K_DECODE_ROWS_PER_SIMD: i32 = 2;
+const K_DECODE_SIMD_GROUPS: i32 = 2;
 const NATIVE_BATCH_TILE: i32 = 8;
 // A single packed-weight decode is faster for the small tail just above the
 // normal tile. Wider per-thread accumulator arrays lose occupancy, so 11+
@@ -62,12 +62,10 @@ const Q8_LARGE_OUT_TILE: i32 = 8;
 const Q8_LARGE_OUTPUT_ROWS: i32 = 65_536;
 
 thread_local! {
-    static Q4K_LINEAR_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
     static Q4K_BATCH_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
     static Q4K_MATMUL_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
     static Q4K_F32_MATMUL_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
     static Q4K_STEEL_MATMUL_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
-    static Q4K_GROUPED_DECODE_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
     static Q4K_GROUPED_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
     static Q4K_EMBEDDING_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
     static Q5K_LINEAR_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };

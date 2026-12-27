@@ -143,15 +143,20 @@ pub(super) fn iq_grouped_kernel(
     )
 }
 
-pub(super) fn q4k_linear_kernel() -> Result<MetalKernel, Exception> {
-    q4k_vector_kernel(false)
-}
-
-pub(super) fn q4k_grouped_decode_kernel() -> Result<MetalKernel, Exception> {
-    q4k_vector_kernel(true)
-}
-
-fn q4k_vector_kernel(grouped: bool) -> Result<MetalKernel, Exception> {
+pub(super) fn k_vector_kernel(
+    format: NativeQuantizationFormat,
+    grouped: bool,
+) -> Result<MetalKernel, Exception> {
+    let (encoding, dot, header) = match format {
+        NativeQuantizationFormat::GgufQ2K => ("q2k", include_str!("low_bit_k_dot.metal"), ""),
+        NativeQuantizationFormat::GgufQ3K => ("q3k", include_str!("low_bit_k_dot.metal"), ""),
+        NativeQuantizationFormat::GgufQ4K => (
+            "q4k",
+            include_str!("q4k_decode_dot.metal"),
+            include_str!("qk_vector_block.metal"),
+        ),
+        _ => return Err(Exception::custom("unsupported K vector encoding")),
+    };
     // Two-output-row SIMD reuse follows llama.cpp's MIT-licensed Q4_K
     // matrix-vector kernel; grouped calls add a route and physical bank offset.
     let routing = if grouped {
@@ -162,7 +167,7 @@ fn q4k_vector_kernel(grouped: bool) -> Result<MetalKernel, Exception> {
     let source = [
         routing,
         "uint lane = thread_position_in_grid.x; uint output_pair = thread_position_in_grid.y;",
-        include_str!("q4k_decode_dot.metal"),
+        dot,
         r#"
         for (uint row = 0; row < ROWS_PER_SIMD; ++row) {
           float total = simd_sum(sums[row]);
@@ -173,11 +178,10 @@ fn q4k_vector_kernel(grouped: bool) -> Result<MetalKernel, Exception> {
     ]
     .concat();
     MetalKernel::new(
-        if grouped {
-            "native_q4k_grouped_decode_2row"
-        } else {
-            "native_q4k_decode_2row"
-        },
+        format!(
+            "native_{encoding}_{}decode_2row",
+            if grouped { "grouped_" } else { "" }
+        ),
         if grouped {
             vec!["input", "weight", "group_ids"]
         } else {
@@ -185,7 +189,7 @@ fn q4k_vector_kernel(grouped: bool) -> Result<MetalKernel, Exception> {
         },
         ["out"],
         source,
-        include_str!("qk_vector_block.metal"),
+        header,
         true,
         false,
     )

@@ -188,6 +188,11 @@ fn native_grouped_linear(
             return grouped_k_tiles(input, weight, &tiles, None, stream);
         }
         return match weight.format() {
+            NativeQuantizationFormat::GgufQ2K | NativeQuantizationFormat::GgufQ3K
+                if weight.storage.endian == GgufEndian::Little && input.dim(0) > 0 =>
+            {
+                k_vector_projection(input, weight, Some(group_ids), stream)
+            }
             NativeQuantizationFormat::GgufQ4K if weight.storage.endian == GgufEndian::Little => {
                 q4k_grouped_metal(input, weight, group_ids, stream)
             }
@@ -242,43 +247,57 @@ pub(super) fn q4k_config(
         .with_output_arg([output_rows, output_cols], dtype)
 }
 
-pub(super) fn q4k_decode_config(
+/// A pair of output rows shares each activation load. Sorted routes use
+/// their own physical expert offset, without expanding the full bank.
+fn k_vector_projection(
+    input: &Array,
     view: &NativeQuantizedTensor,
-    dtype: Dtype,
-    routes: i32,
-) -> CustomKernelConfig {
-    let output_pairs = (view.rows + Q4K_DECODE_ROWS_PER_SIMD - 1) / Q4K_DECODE_ROWS_PER_SIMD;
-    let pair_grid = ((output_pairs + Q4K_DECODE_SIMD_GROUPS - 1) / Q4K_DECODE_SIMD_GROUPS)
-        * Q4K_DECODE_SIMD_GROUPS;
-    CustomKernelConfig::new()
-        .with_template_arg_dtype("T", dtype)
-        .with_template_arg_int("OUT_DIM", view.rows)
-        .with_template_arg_int("BLOCKS", view.columns / Q4_K_BLOCK_VALUES)
-        .with_template_arg_int("ROW_START", view.row_start)
+    group_ids: Option<&Array>,
+    stream: &Stream,
+) -> Result<Array, Exception> {
+    thread_local! {
+        static KERNELS: RefCell<HashMap<(NativeQuantizationFormat, bool), MetalKernel>> =
+            RefCell::new(HashMap::new());
+    }
+    let dtype = validate_activation_dtype(input)?;
+    let format = view.format();
+    let routes = input.dim(0);
+    let config = k_decode_config(view, dtype, K_DECODE_ROWS_PER_SIMD, routes)
         .with_template_arg_int("PHYSICAL_ROWS", view.physical_rows)
-        .with_template_arg_int("ROWS_PER_SIMD", Q4K_DECODE_ROWS_PER_SIMD)
-        .with_grid([REDUCTION_TILE, pair_grid, routes])
-        .with_thread_group([REDUCTION_TILE, Q4K_DECODE_SIMD_GROUPS, 1])
-        .with_output_arg([routes, view.rows], dtype)
+        .with_template_arg_int("MATRIX_COUNT", view.matrix_count)
+        .with_template_arg_int("BLOCK_BYTES", format.block_geometry().1)
+        .with_template_arg_bool("THREE_BIT", format == NativeQuantizationFormat::GgufQ3K);
+    KERNELS.with_borrow_mut(|kernels| {
+        let grouped = group_ids.is_some();
+        let kernel = match kernels.entry((format, grouped)) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(k_vector_kernel(format, grouped)?)
+            }
+        };
+        let inputs = [input, view.storage.bytes()].into_iter().chain(group_ids);
+        kernel.apply_one_device(inputs, &config, stream)
+    })
 }
 
-pub(super) fn qk_decode_config(
+fn k_decode_config(
     view: &NativeQuantizedTensor,
     dtype: Dtype,
     rows_per_simd: i32,
+    routes: i32,
 ) -> CustomKernelConfig {
     let output_tiles = (view.rows + rows_per_simd - 1) / rows_per_simd;
-    let tile_grid = ((output_tiles + Q4K_DECODE_SIMD_GROUPS - 1) / Q4K_DECODE_SIMD_GROUPS)
-        * Q4K_DECODE_SIMD_GROUPS;
+    let tile_grid =
+        ((output_tiles + K_DECODE_SIMD_GROUPS - 1) / K_DECODE_SIMD_GROUPS) * K_DECODE_SIMD_GROUPS;
     CustomKernelConfig::new()
         .with_template_arg_dtype("T", dtype)
         .with_template_arg_int("OUT_DIM", view.rows)
-        .with_template_arg_int("BLOCKS", view.columns / Q5_K_BLOCK_VALUES)
+        .with_template_arg_int("BLOCKS", view.columns / view.format().block_geometry().0)
         .with_template_arg_int("ROW_START", view.row_start)
         .with_template_arg_int("ROWS_PER_SIMD", rows_per_simd)
-        .with_grid([REDUCTION_TILE, tile_grid, 1])
-        .with_thread_group([REDUCTION_TILE, Q4K_DECODE_SIMD_GROUPS, 1])
-        .with_output_arg([1, view.rows], dtype)
+        .with_grid([REDUCTION_TILE, tile_grid, routes])
+        .with_thread_group([REDUCTION_TILE, K_DECODE_SIMD_GROUPS, 1])
+        .with_output_arg([routes, view.rows], dtype)
 }
 
 pub(super) fn validate_activation_dtype(input: &Array) -> Result<Dtype, Exception> {
@@ -307,18 +326,7 @@ pub(super) fn q4k_linear_metal(
     let outer = input.size() as i32 / view.columns;
     let flat = input.reshape(&[outer, view.columns], stream)?;
     let output = match k_quant_linear_kernel_class(outer) {
-        KQuantLinearKernelClass::MatrixVector => {
-            let config = q4k_decode_config(view, dtype, 1);
-            Q4K_LINEAR_KERNEL.with(|cell| -> Result<_, Exception> {
-                if cell.borrow().is_none() {
-                    *cell.borrow_mut() = Some(q4k_linear_kernel()?);
-                }
-                cell.borrow()
-                    .as_ref()
-                    .expect("Q4_K linear kernel initialized")
-                    .apply_one_device([&flat, view.storage.bytes()], &config, stream)
-            })?
-        }
+        KQuantLinearKernelClass::MatrixVector => k_vector_projection(&flat, view, None, stream)?,
         KQuantLinearKernelClass::SmallBatch => {
             if let Some(output) = super::scalar_window::project(&flat, view, outer, dtype, stream)?
             {
@@ -363,7 +371,7 @@ pub(super) fn q5k_linear_metal(
     let flat = input.reshape(&[outer, view.columns], stream)?;
     let output = match k_quant_linear_kernel_class(outer) {
         KQuantLinearKernelClass::MatrixVector => {
-            let config = qk_decode_config(view, dtype, 1);
+            let config = k_decode_config(view, dtype, 1, 1);
             Q5K_LINEAR_KERNEL.with(|cell| -> Result<_, Exception> {
                 if cell.borrow().is_none() {
                     *cell.borrow_mut() = Some(q5k_linear_kernel()?);
@@ -413,7 +421,7 @@ pub(super) fn q6k_linear_metal(
     let flat = input.reshape(&[outer, view.columns], stream)?;
     let output = match k_quant_linear_kernel_class(outer) {
         KQuantLinearKernelClass::MatrixVector => {
-            let config = qk_decode_config(view, dtype, 2);
+            let config = k_decode_config(view, dtype, 2, 1);
             // Wide FP32 outputs benefit from coalescing the packed block loads.
             let (slot, make_kernel) =
                 if dtype == Dtype::Float32 && view.columns <= 2048 && view.rows >= 65_536 {
@@ -694,16 +702,7 @@ pub(super) fn q4k_grouped_metal(
     let dtype = validate_activation_dtype(input)?;
     let routes = input.dim(0);
     if routes <= Q4K_GROUPED_DECODE_MAX_ROUTES {
-        let config = q4k_decode_config(view, dtype, routes);
-        return Q4K_GROUPED_DECODE_KERNEL.with(|cell| {
-            if cell.borrow().is_none() {
-                *cell.borrow_mut() = Some(q4k_grouped_decode_kernel()?);
-            }
-            cell.borrow()
-                .as_ref()
-                .expect("Q4_K grouped decode initialized")
-                .apply_one_device([input, view.storage.bytes(), group_ids], &config, stream)
-        });
+        return k_vector_projection(input, view, Some(group_ids), stream);
     }
     let config = q4k_config(routes, view, routes, view.rows, dtype)
         .with_template_arg_int("MATRIX_COUNT", view.matrix_count);
@@ -773,7 +772,14 @@ pub(super) fn iq_linear_metal(
         .with_grid([32, rows * view.rows, 1])
         .with_thread_group([32, 1, 1])
         .with_output_arg([rows, view.rows], dtype);
-    let output = if rows == 1 {
+    let output = if rows == 1
+        && !big_endian
+        && matches!(
+            view.format(),
+            NativeQuantizationFormat::GgufQ2K | NativeQuantizationFormat::GgufQ3K
+        ) {
+        k_vector_projection(&flat, view, None, stream)?
+    } else if rows == 1 {
         IQ_LINEAR_KERNEL.with(|cell| -> Result<_, Exception> {
             let mut kernels = cell.borrow_mut();
             if let std::collections::hash_map::Entry::Vacant(entry) = kernels.entry(kernel_key) {
