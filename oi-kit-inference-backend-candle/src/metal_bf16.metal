@@ -74,7 +74,7 @@ struct ProductShape {
 // The ordinary and indexed projections share the exact stored-row tree.
 inline void bf16_stored_row(device const bfloat* left, device const bfloat* right,
     device bfloat* output, size_t item, uint width, uint lc, uint stride,
-    uint row_end, uint tail_limit, uint lane) {
+    uint row_end, uint tail_limit, uint lane, device const bfloat* bias = nullptr) {
     float sum = 0.f;
     const uint aligned = row_end;
     for (uint k = lane; k < aligned; k += 32) {
@@ -101,7 +101,22 @@ inline void bf16_stored_row(device const bfloat* left, device const bfloat* righ
     for (uint k = tail_end; k < width; ++k) {
         result += float(left[size_t(k) * lc]) * float(right[size_t(k) * stride]);
     }
+    if (bias != nullptr) result += float(*bias);
     output[item] = bfloat(result);
+}
+
+kernel void bf16_affine(
+    device const bfloat* left [[buffer(0)]],
+    device const bfloat* right [[buffer(1)]],
+    device const bfloat* bias [[buffer(2)]],
+    device bfloat* output [[buffer(3)]],
+    constant uint4& shape [[buffer(4)]],
+    uint2 index [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const size_t row = index.y, column = index.x / 32;
+    bf16_stored_row(left + row * shape.x, right + column * shape.x, output,
+                    row * shape.y + column, shape.x, 1, 1, shape.z, shape.w, lane, bias + column);
 }
 
 kernel void bf16_product(

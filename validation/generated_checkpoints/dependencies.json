@@ -125,6 +125,14 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-backend-candle/src/metal_bf16.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-backend-candle/src/metal_bf16.metal",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-backend-candle/src/operators.rs",
       "all": true
     },

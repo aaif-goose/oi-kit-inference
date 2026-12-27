@@ -8,6 +8,42 @@ use oi_kit_inference_nn::arithmetic::bf16_row_block_ends;
 
 use crate::metal::{size, Launch};
 
+/// Keep the bias in the FP32 accumulator until the BF16 store.
+pub(crate) fn affine(input: &Tensor, weight: &Tensor, bias: &Tensor) -> Result<Tensor> {
+    let (columns, width) = weight.dims2()?;
+    let mut shape = input.dims().to_vec();
+    if width == 0 || shape.last() != Some(&width) || bias.dims() != [columns] {
+        candle_core::bail!("invalid BF16 affine geometry");
+    }
+    *shape.last_mut().expect("checked feature axis") = columns;
+    if input.elem_count() == 0 || columns == 0 {
+        return Tensor::zeros(shape, DType::BF16, input.device());
+    }
+    let [end, tail] = bf16_row_block_ends(width);
+    let args = [
+        u32::try_from(width)?,
+        u32::try_from(columns)?,
+        u32::try_from(end)?,
+        u32::try_from(tail)?,
+    ];
+    let rows = u32::try_from(input.elem_count() / width)?;
+    let threads = args[1]
+        .checked_mul(32)
+        .ok_or_else(|| candle_core::Error::Msg("Metal affine grid overflows".into()))?;
+    Launch {
+        kernel: "bf16_affine",
+        shape: &shape.into(),
+        dtype: DType::BF16,
+        grid: MTLSize {
+            width: threads as usize,
+            height: rows as usize,
+            depth: 1,
+        },
+        group: 128,
+    }
+    .ternary(input, weight, bias, args)
+}
+
 pub(crate) fn product(
     lhs: &Tensor,
     rhs: &Tensor,

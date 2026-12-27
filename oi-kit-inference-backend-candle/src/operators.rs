@@ -256,6 +256,31 @@ impl LinearOperator<CandleTensor> for CandleLinear {
             LinearArithmetic::RowMajorAffine => Some(TensorElementType::F32),
             policy => policy.compute_element(),
         };
+        // Keep the bias in the ordered FP32 reduction through the final cast.
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if arithmetic == LinearArithmetic::RowMajorAffine
+            && input.value.device().is_metal()
+            && input.value.dtype() == DType::BF16
+            && self.weight.as_ref().value.dtype() == DType::BF16
+            && self.block.is_none()
+            && self.words.is_none()
+            && self.packed.is_none()
+        {
+            if let Some(bias) = self
+                .bias
+                .as_ref()
+                .filter(|b| b.as_ref().value.dtype() == DType::BF16)
+            {
+                if let Some(observer) = observer {
+                    observer.observe(&input.cast_float(TensorElementType::F32, context)?)?;
+                }
+                return CandleTensor::wrap(crate::metal_bf16::affine(
+                    &input.value,
+                    &self.weight.as_ref().value,
+                    &bias.as_ref().value,
+                ));
+            }
+        }
         let compute = compute_element
             .map(|element| input.cast_float(element, context))
             .transpose()?;
