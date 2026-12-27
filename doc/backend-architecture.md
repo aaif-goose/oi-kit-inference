@@ -67,8 +67,9 @@ In eager BF16, rotary tables and individual products round to input
 precision. Attention rounds the dot and scaled scores before
 FP32 softmax and rounds probabilities before the value product. A biased
 Qwen projection uses `RowMajorAffine`, adds bias in FP32 and rounds the
-affine result once. Qwen RMS normalization uses `EightLaneInputPrecision`
-so the gain consumes a rounded normalized value. The backend implements
+affine result once. Eager Qwen and LFM2 use `EightLaneInputPrecision`
+for residual, per-head query and key, and final RMS normalization.
+The gain consumes a rounded normalized value. The backend implements
 the reduction, including partial tiles. An input observer sees the same
 FP32 projection operand as in the unfused arithmetic.
 

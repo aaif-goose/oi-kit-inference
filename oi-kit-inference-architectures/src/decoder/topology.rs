@@ -271,6 +271,9 @@ pub(crate) fn attention_normalizations(
         let weight =
             parameter_spec(config, format!("{prefix}.{field}.weight")).map_err(Error::backend)?;
         let mut spec = NormalizationConstructionSpec::learned(dimensions, epsilon, weight.clone());
+        // Per-head RMS obeys the same family reduction and gain rounding
+        // as the residual stream, independently of scale ownership.
+        spec.reduction = config.normalization_reduction();
         spec.groups = if config.query_key_norm_per_head_weights() {
             Some(heads)
         } else {

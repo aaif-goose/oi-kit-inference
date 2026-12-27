@@ -318,7 +318,8 @@ impl Declaration {
     /// Declares family parameters without artifact values or backend allocation.
     pub fn new(args: ModelArgs) -> Result<Self, Error> {
         args.validate().map_err(Error::invalid_input_source)?;
-        let statics = super::static_spec(&args).construction_specs()?;
+        let statics = super::static_spec(&args)
+            .construction_specs_with_reduction(args.normalization_reduction())?;
         let blocks = (0..args.num_hidden_layers as usize)
             .map(|i| BlockParameters::new(&args, i))
             .collect::<Result<_, _>>()?;

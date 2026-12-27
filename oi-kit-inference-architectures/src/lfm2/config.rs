@@ -424,6 +424,17 @@ fn parse_rope_theta(
 }
 
 impl ModelArgs {
+    /// Eager BF16 uses the same FP32 mean and pre-gain rounding in every
+    /// residual, query, key and final RMS normalization.
+    pub(crate) fn normalization_reduction(&self) -> oi_kit_inference_nn::NormalizationReduction {
+        use oi_kit_inference_nn::NormalizationReduction;
+        if self.eager_bf16 {
+            NormalizationReduction::EightLaneInputPrecision
+        } else {
+            NormalizationReduction::Native
+        }
+    }
+
     /// Validates all normalized geometry and supported execution policy.
     pub fn validate(&self) -> Result<(), ConfigError> {
         validate_args(self)

@@ -4438,7 +4438,7 @@ impl StaticModuleSpec {
         Ok(statics)
     }
 
-    fn construction_specs_with_reduction(
+    pub(crate) fn construction_specs_with_reduction(
         &self,
         reduction: oi_kit_inference_nn::NormalizationReduction,
     ) -> Result<StaticModuleConstruction, Error> {

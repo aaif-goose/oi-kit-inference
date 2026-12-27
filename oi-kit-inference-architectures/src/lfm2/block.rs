@@ -21,11 +21,12 @@ pub(crate) fn normalization_spec(
     parameter: &str,
     dimensions: i32,
 ) -> Result<NormalizationConstructionSpec, Error> {
-    let spec = NormalizationConstructionSpec::learned(
+    let mut spec = NormalizationConstructionSpec::learned(
         dimensions,
         args.norm_eps,
         ParameterSpec::trainable(parameter).map_err(Error::backend)?,
     );
+    spec.reduction = args.normalization_reduction();
     spec.logical_parameters()?;
     Ok(spec)
 }
