@@ -715,8 +715,10 @@ instantiated per storage width and index dtype, atomic-add scatter per
 dtype and index dtype. `LinalgKernel::catalogue` does the same for the
 fallback GEMM, im2col and direct convolution kernels (one instantiation
 per dtype in `LINALG_DTYPES`, and the matrix-vector and row-tiled kernels
-per dtype with 16-byte or element loads), which `kernels::shipped_sources`
-includes.
+per dtype with 16-byte or element loads) and the BF16 stored-row affine
+kernel. All are included in `kernels::shipped_sources`. `Array::bf16_row_affine`
+reduces complete 32-element groups in fixed FP32 lanes independently of
+batch size and adds an optional bias before rounding the result to BF16.
 hipRTC serializes compilations within a process, so bulk compilation
 parallelizes across processes sharing the disk cache.
 

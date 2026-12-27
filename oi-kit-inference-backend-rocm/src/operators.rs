@@ -8,8 +8,9 @@
 //! operand promotion: rounding the activation to the weight's dtype would
 //! round the activation and the product. An explicit F32 compute policy
 //! (`Compute`) requires F32 operands; with a narrower stored weight it
-//! widens it per call as well. The BF16 affine reductions
-//! (`RowMajorAffine`, `ChannelMajorAffine`) are refused at construction.
+//! widens it per call as well. Stored BF16 rows use the fixed FP32
+//! reduction for unbiased dense projections and explicit row-major
+//! affine arithmetic. Channel-major affine arithmetic is unsupported.
 //!
 //! Projections and embeddings declared over GGUF blocks hold the packed
 //! blocks and run the packed kernels on them, as F32 weights (see
@@ -75,6 +76,15 @@ pub(crate) fn native_projection(
     if weight.is_packed() {
         return packed_native(input, weight, bias, context);
     }
+    if input.dtype() == DType::BF16 && weight.dtype() == DType::BF16 && bias.is_none() {
+        return wrap(
+            input
+                .array()
+                .bf16_row_affine(context.stream(), weight.array(), None),
+            context,
+            "bf16_row_affine",
+        );
+    }
     let (from, to) = (input.dtype(), weight.dtype());
     let Some(promoted) = promotion(from, to) else {
         return RocmTensor::linear(input, weight, bias, context);
@@ -123,10 +133,7 @@ impl RocmLinear {
                 "the ROCm backend does not execute Q8 block projections",
             ));
         }
-        if matches!(
-            arithmetic,
-            LinearArithmetic::RowMajorAffine | LinearArithmetic::ChannelMajorAffine
-        ) {
+        if arithmetic == LinearArithmetic::ChannelMajorAffine {
             return Err(unsupported(format!(
                 "the ROCm backend does not execute the {arithmetic:?} reduction"
             )));
@@ -156,8 +163,9 @@ impl RocmLinear {
             | LinearArithmetic::StaticE4M3
             | LinearArithmetic::Q8Blocks(_) => None,
             LinearArithmetic::Compute(element) => Some(element),
+            LinearArithmetic::RowMajorAffine => Some(TensorElementType::F32),
             // Refused by `new`.
-            LinearArithmetic::RowMajorAffine | LinearArithmetic::ChannelMajorAffine => None,
+            LinearArithmetic::ChannelMajorAffine => None,
         }
     }
 }
@@ -198,6 +206,27 @@ impl LinearOperator<RocmTensor> for RocmLinear {
         context: &RocmContext,
         observer: Option<&mut dyn ProjectionInputObserver<RocmTensor>>,
     ) -> Result<RocmTensor, Error> {
+        let weight = self.weight.as_ref();
+        let bias = self.bias.as_ref().map(Parameter::as_ref);
+        if self.arithmetic == LinearArithmetic::RowMajorAffine
+            && !weight.is_packed()
+            && input.dtype() == DType::BF16
+            && weight.dtype() == DType::BF16
+            && bias.is_none_or(|b| b.dtype() == DType::BF16)
+        {
+            if let Some(observer) = observer {
+                observer.observe(&input.cast_dtype(DType::F32, context)?)?;
+            }
+            return wrap(
+                input.array().bf16_row_affine(
+                    context.stream(),
+                    weight.array(),
+                    bias.map(RocmTensor::array),
+                ),
+                context,
+                "bf16_row_affine",
+            );
+        }
         let compute_element = self.compute_element();
         let compute = compute_element
             .map(|element| input.cast_float(element, context))
@@ -206,8 +235,6 @@ impl LinearOperator<RocmTensor> for RocmLinear {
         if let Some(observer) = observer {
             observer.observe(source)?;
         }
-        let weight = self.weight.as_ref();
-        let bias = self.bias.as_ref().map(Parameter::as_ref);
         if self.arithmetic == LinearArithmetic::StaticE4M3 {
             let table: [f32; 256] =
                 std::array::from_fn(|i| oi_kit_inference_checkpoint::fp8::decode_e4m3(i as u8));

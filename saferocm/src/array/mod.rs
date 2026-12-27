@@ -47,6 +47,7 @@
 //! waiting, except readbacks to the host. Shape, dtype, aliasing and device
 //! checks happen before anything is enqueued.
 
+mod affine;
 mod arange;
 mod attention;
 mod conv;

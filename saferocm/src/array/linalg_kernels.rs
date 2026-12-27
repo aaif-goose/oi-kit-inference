@@ -162,6 +162,8 @@ extern "C" __global__ void ENTRY(T* out, const T* in, const T* w, saferocm_conv 
 /// One kernel instantiation behind matrix products and convolutions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LinalgKernel {
+    /// Stored-row BF16 matrix product with optional bias.
+    Bf16RowAffine,
     /// The strided batched fallback GEMM.
     Gemm { dtype: DType },
     /// The matrix-vector kernel for products with `m == 1` or `n == 1`,
@@ -193,6 +195,15 @@ impl LinalgKernel {
             ]
         };
         match *self {
+            Self::Bf16RowAffine => {
+                static TABLE: OnceLock<SourceTable> = OnceLock::new();
+                instantiated(
+                    &TABLE,
+                    super::affine::AFFINE,
+                    "saferocm_bf16_row_affine",
+                    &[("T", TemplateArg::Type(DType::BF16))],
+                )
+            }
             Self::Gemm { dtype } => gemm_fallback_source(dtype),
             Self::MatrixVector { dtype, vector } => crate::gemv::gemv_source(dtype, vector),
             Self::MatrixVectorRows { dtype, vector } => {
@@ -209,8 +220,7 @@ impl LinalgKernel {
         }
     }
 
-    /// Every instantiation, for ahead-of-time compilation: each family for
-    /// each dtype in [`LINALG_DTYPES`].
+    /// Every supported instantiation for ahead-of-time compilation.
     pub fn catalogue() -> Vec<LinalgKernel> {
         LINALG_DTYPES
             .into_iter()
@@ -237,6 +247,7 @@ impl LinalgKernel {
                     Self::Direct { dtype },
                 ]
             })
+            .chain([Self::Bf16RowAffine])
             .collect()
     }
 }

@@ -37,6 +37,10 @@
       "all": true
     },
     {
+      "prefix": "saferocm/src/",
+      "all": true
+    },
+    {
       "prefix": "oi-kit-inference-backend-rocm/src/",
       "all": true
     },
