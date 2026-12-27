@@ -1,0 +1,27 @@
+name: Numerical checkpoint calibration
+
+on:
+  schedule:
+    - cron: '17 4 * * 2'
+  workflow_dispatch:
+    inputs:
+      placement:
+        type: choice
+        options: [all, candle-cpu, mlx-cpu, candle-metal, mlx-metal]
+        default: all
+      release:
+        description: Include a pinned release alongside the numerical stress controls
+        type: choice
+        options: [none, lfm2-safetensors-bf16, qwen25-safetensors-bf16, qwen3-safetensors-bf16, all]
+        default: none
+
+permissions:
+  contents: read
+
+jobs:
+  calibrate:
+    uses: ./.github/workflows/generated-checkpoints.yml
+    with:
+      full: true
+      placement: ${{ inputs.placement || 'all' }}
+      release: ${{ inputs.release || 'rotate' }}

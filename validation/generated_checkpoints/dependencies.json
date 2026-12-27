@@ -908,6 +908,14 @@
       "all": true
     },
     {
+      "path": ".github/actions/build-generated-checkpoint/action.yml",
+      "all": true
+    },
+    {
+      "path": ".github/workflows/checkpoint-calibration.yml",
+      "all": true
+    },
+    {
       "path": ".github/workflows/generated-checkpoints.yml",
       "all": true
     },

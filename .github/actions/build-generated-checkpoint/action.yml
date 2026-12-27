@@ -1,0 +1,81 @@
+name: Build the generated checkpoint probe
+description: Compile the native executable once per placement.
+inputs:
+  placement:
+    description: Backend and operating system combination
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Install the repository Rust toolchain
+      shell: bash
+      run: |
+        for delay in 5 10; do
+          if rustup toolchain install; then exit 0; fi
+          sleep "$delay"
+        done
+        rustup toolchain install
+    - name: Install MLX CPU build tools
+      if: inputs.placement == 'mlx-cpu'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libopenblas-pthread-dev liblapacke-dev
+        # Keep BLAS workers from competing with parallel checkpoint cases.
+        echo "OPENBLAS_NUM_THREADS=1" >> "$GITHUB_ENV"
+        python3 -m pip install --user "cmake>=3.25" ninja
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        rustup component add llvm-tools-preview
+    - name: Install MLX Metal build tools
+      if: inputs.placement == 'mlx-metal'
+      shell: bash
+      run: |
+        brew install meson ninja pkg-config
+        rustup component add llvm-tools-preview
+    - name: Install the Metal toolchain
+      if: endsWith(inputs.placement, '-metal')
+      shell: bash
+      run: |
+        if xcrun --toolchain Metal metal --version; then exit 0; fi
+        if xcrun metal --version; then exit 0; fi
+        xcodebuild -downloadComponent MetalToolchain
+    - name: Restore Cargo downloads
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cargo/registry/cache
+          ~/.cargo/registry/index
+        key: generated-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+        restore-keys: generated-cargo-${{ runner.os }}-${{ runner.arch }}-
+    - uses: ./.github/actions/build-cache
+      if: startsWith(inputs.placement, 'mlx-')
+      id: cache
+      with:
+        variant: ${{ inputs.placement == 'mlx-metal' && 'macos-metal' || 'linux-cpu' }}
+        rust: 'true'
+        rust-scope: generated-checkpoints
+    - name: Build checkpoint runner
+      env:
+        PLACEMENT: ${{ inputs.placement }}
+      shell: bash
+      run: |
+        case "$PLACEMENT" in
+          candle-cpu) features=candle ;;
+          candle-metal) features=candle-metal ;;
+          mlx-cpu) features=mlx ;;
+          mlx-metal) features=mlx,metal,accelerate ;;
+          *) exit 1 ;;
+        esac
+        cargo build --locked --profile conformance -p oi-kit-inference --no-default-features --features "$features,image,audio,tensor-capture" --example generated_checkpoint
+        # The bounded Rust cache can prune example binaries.
+        cp target/conformance/examples/generated_checkpoint "$RUNNER_TEMP/generated_checkpoint"
+    - uses: ./.github/actions/save-native-cache
+      if: startsWith(inputs.placement, 'mlx-')
+      with:
+        key: ${{ steps.cache.outputs.native-key }}
+        hit: ${{ steps.cache.outputs.native-hit }}
+    - uses: ./.github/actions/save-rust-cache
+      if: startsWith(inputs.placement, 'mlx-')
+      with:
+        key: ${{ steps.cache.outputs.rust-key }}
+        hit: ${{ steps.cache.outputs.rust-hit }}

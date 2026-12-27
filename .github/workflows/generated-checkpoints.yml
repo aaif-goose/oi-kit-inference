@@ -3,6 +3,10 @@ name: Generated checkpoints
 on:
   workflow_call:
     inputs:
+      release:
+        description: Nonempty selects the independent calibration suite
+        type: string
+        default: ''
       verified:
         type: string
         default: ''
@@ -16,28 +20,22 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+  MLX_ENABLE_TF32: '0'
+
 jobs:
-  generated:
-    name: Generated checkpoints (${{ matrix.placement }})
+  plan:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
     outputs:
-      candle-cpu: ${{ steps.replay.outputs.candle-cpu }}
-      candle-metal: ${{ steps.replay.outputs.candle-metal }}
-      mlx-cpu: ${{ steps.replay.outputs.mlx-cpu }}
-      mlx-metal: ${{ steps.replay.outputs.mlx-metal }}
-    strategy:
-      fail-fast: false
-      matrix:
-        placement: ${{ fromJSON(inputs.placement == 'candle-metal' && '["candle-metal"]' || inputs.placement == 'mlx-metal' && '["mlx-metal"]' || '["candle-cpu","mlx-cpu","candle-metal","mlx-metal"]') }}
-    runs-on: ${{ endsWith(matrix.placement, '-metal') && (vars.GENERATED_CHECKPOINT_METAL_RUNNER || 'macos-26-xlarge') || (vars.GENERATED_CHECKPOINT_CPU_RUNNER || 'ubuntu-22.04') }}
-    # CPU placements run both native and publisher inference on the host.
-    # Leave room for the serial full-geometry cases after the compact suite.
-    timeout-minutes: ${{ endsWith(matrix.placement, '-cpu') && 300 || 240 }}
-    env:
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_INCREMENTAL: '0'
-      MLX_ENABLE_TF32: '0'
-      BACKEND: ${{ startsWith(matrix.placement, 'mlx-') && 'mlx' || 'candle' }}
-      DEVICE: ${{ endsWith(matrix.placement, '-metal') && 'metal:0' || 'cpu:0' }}
+      count: ${{ steps.plan.outputs.count }}
+      sha256: ${{ steps.plan.outputs.sha256 }}
+      jobs: ${{ steps.plan.outputs.jobs }}
+      builds: ${{ steps.plan.outputs.builds }}
+      split: ${{ steps.plan.outputs.split }}
+      release: ${{ steps.plan.outputs.release }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -50,7 +48,9 @@ jobs:
       - name: Plan checkpoint cases
         id: plan
         env:
-          FULL: ${{ inputs.full }}
+          FULL: ${{ inputs.full || inputs.release != '' }}
+          PLACEMENT: ${{ inputs.placement }}
+          RELEASE: ${{ inputs.release }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           VERIFIED: ${{ inputs.verified }}
         run: |
@@ -71,71 +71,115 @@ jobs:
           jq -r '"Generated checkpoint coverage: \(.mode), \(.cases | length) cases" +
             (if .inventory_complete then "" else " (partial catalog)" end) +
             "\nComparison baseline: " + (.base // "none")' "$plan" >> "$GITHUB_STEP_SUMMARY"
-      - name: Install the repository Rust toolchain
+          matrix_args=()
+          if [[ -n "$RELEASE" ]]; then
+            matrix_args+=(--stress)
+            if [[ "$RELEASE" == rotate ]]; then
+              RELEASE=$(jq -r --argjson week "$(( $(date -u +%s) / 604800 ))" \
+                'keys | .[$week % length]' validation/generated_checkpoints/calibration.json)
+            fi
+            echo "release=$RELEASE" >> "$GITHUB_OUTPUT"
+          fi
+          jobs=$(python3 validation/generated_checkpoints/shards.py --plan "$plan" --placement "$PLACEMENT" "${matrix_args[@]}")
+          echo "jobs=$jobs" >> "$GITHUB_OUTPUT"
+          echo "builds=$(jq -c '[.include[].placement] | unique' <<< "$jobs")" >> "$GITHUB_OUTPUT"
+          echo "split=$(jq 'any(.include[]; .count > 1)' <<< "$jobs")" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
         if: steps.plan.outputs.count != '0'
-        run: |
-          for delay in 5 10; do
-            if rustup toolchain install; then exit 0; fi
-            sleep "$delay"
-          done
-          rustup toolchain install
-      - name: Install MLX CPU build tools
-        if: steps.plan.outputs.count != '0' && matrix.placement == 'mlx-cpu'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libopenblas-pthread-dev liblapacke-dev
-          # Keep BLAS workers from competing with parallel checkpoint cases.
-          echo "OPENBLAS_NUM_THREADS=1" >> "$GITHUB_ENV"
-          python3 -m pip install --user "cmake>=3.25" ninja
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          rustup component add llvm-tools-preview
-      - name: Install MLX Metal build tools
-        if: steps.plan.outputs.count != '0' && matrix.placement == 'mlx-metal'
-        run: |
-          brew install meson ninja pkg-config
-          rustup component add llvm-tools-preview
-      - name: Install the Metal toolchain
-        if: steps.plan.outputs.count != '0' && endsWith(matrix.placement, '-metal')
-        run: |
-          if xcrun --toolchain Metal metal --version; then exit 0; fi
-          if xcrun metal --version; then exit 0; fi
-          xcodebuild -downloadComponent MetalToolchain
-      - name: Restore Cargo downloads
-        if: steps.plan.outputs.count != '0'
-        uses: actions/cache@v4
         with:
+          path: ${{ runner.temp }}/generated-reference/oi-publishers
+          key: generated-sources-${{ hashFiles('validation/generated_checkpoints/publisher_sources.py') }}
+      - name: Stage and verify publisher sources once
+        if: steps.plan.outputs.count != '0'
+        run: |
+          python3 -m venv --without-pip "$RUNNER_TEMP/generated-reference"
+          "$RUNNER_TEMP/generated-reference/bin/python" validation/generated_checkpoints/publisher_sources.py
+      - uses: actions/upload-artifact@v4
+        if: steps.plan.outputs.count != '0'
+        with:
+          name: generated-plan
           path: |
-            ~/.cargo/registry/cache
-            ~/.cargo/registry/index
-          key: generated-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: generated-cargo-${{ runner.os }}-${{ runner.arch }}-
-      - uses: ./.github/actions/build-cache
-        if: steps.plan.outputs.count != '0' && startsWith(matrix.placement, 'mlx-')
-        id: cache
+            ${{ runner.temp }}/generated-checkpoint-plan.json
+            ${{ runner.temp }}/generated-reference/oi-publishers
+          overwrite: true
+          retention-days: 1
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.split == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        placement: ${{ fromJSON(needs.plan.outputs.builds) }}
+    runs-on: ${{ endsWith(matrix.placement, '-metal') && (vars.GENERATED_CHECKPOINT_METAL_RUNNER || 'macos-26-xlarge') || (vars.GENERATED_CHECKPOINT_CPU_RUNNER || 'ubuntu-22.04') }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
         with:
-          variant: ${{ matrix.placement == 'mlx-metal' && 'macos-metal' || 'linux-cpu' }}
-          rust: 'true'
-          rust-scope: generated-checkpoints
-      - name: Build checkpoint runner
-        if: steps.plan.outputs.count != '0'
-        env:
-          PLACEMENT: ${{ matrix.placement }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: ./.github/actions/build-generated-checkpoint
+        with:
+          placement: ${{ matrix.placement }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: generated-runner-${{ matrix.placement }}
+          path: ${{ runner.temp }}/generated_checkpoint
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  generated:
+    name: Generated checkpoints (${{ matrix.placement }}, ${{ matrix.index }}/${{ matrix.count }})
+    needs: [plan, build]
+    if: >-
+      !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.count != '0' &&
+      (needs.plan.outputs.split == 'false' || needs.build.result == 'success')
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.jobs) }}
+    runs-on: ${{ endsWith(matrix.placement, '-metal') && (vars.GENERATED_CHECKPOINT_METAL_RUNNER || 'macos-26-xlarge') || (vars.GENERATED_CHECKPOINT_CPU_RUNNER || 'ubuntu-22.04') }}
+    timeout-minutes: ${{ endsWith(matrix.placement, '-cpu') && 300 || 240 }}
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      BACKEND: ${{ startsWith(matrix.placement, 'mlx-') && 'mlx' || 'candle' }}
+      DEVICE: ${{ endsWith(matrix.placement, '-metal') && 'metal:0' || 'cpu:0' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: validation/generated_checkpoints/requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          name: generated-plan
+          path: ${{ runner.temp }}
+      - uses: ./.github/actions/build-generated-checkpoint
+        if: matrix.count == 1
+        with:
+          placement: ${{ matrix.placement }}
+      - uses: actions/download-artifact@v4
+        if: matrix.count > 1
+        with:
+          name: generated-runner-${{ matrix.placement }}
+          path: ${{ runner.temp }}
+      - name: Prepare isolated runner
+        if: matrix.count > 1
         run: |
-          case "$PLACEMENT" in
-            candle-cpu) features=candle ;;
-            candle-metal) features=candle-metal ;;
-            mlx-cpu) features=mlx ;;
-            mlx-metal) features=mlx,metal,accelerate ;;
-            *) exit 1 ;;
-          esac
-          cargo build --locked --profile conformance -p oi-kit-inference --no-default-features --features "$features,image,audio,tensor-capture" --example generated_checkpoint
-      - uses: ./.github/actions/save-native-cache
-        if: steps.plan.outputs.count != '0' && startsWith(matrix.placement, 'mlx-')
-        with:
-          key: ${{ steps.cache.outputs.native-key }}
-          hit: ${{ steps.cache.outputs.native-hit }}
+          chmod +x "$RUNNER_TEMP/generated_checkpoint"
+          if [[ "$BACKEND" == mlx && "$DEVICE" == cpu:* ]]; then
+            sudo apt-get update
+            sudo apt-get install -y libopenblas-pthread-dev liblapacke-dev
+          fi
       - name: Install CPU publisher references
-        if: steps.plan.outputs.count != '0'
         run: |
           if [[ $(uname -sm) == 'Linux x86_64' ]] && ! command -v clang++ >/dev/null; then
             sudo apt-get update
@@ -147,24 +191,31 @@ jobs:
           echo "$VIRTUAL_ENV/bin" >> "$GITHUB_PATH"
       - name: Run planned cases
         id: run_cases
+        env:
+          INDEX: ${{ matrix.index }}
+          COUNT: ${{ matrix.count }}
+          CALIBRATE: ${{ inputs.release != '' }}
         run: |
           directory=$(mktemp -d "$RUNNER_TEMP/generated-checkpoint-results.XXXXXXXX")
           echo "directory=$directory" >> "$GITHUB_OUTPUT"
-          limits=()
+          limits=(--shard "$INDEX" "$COUNT")
+          if [[ "$CALIBRATE" == true ]]; then
+            limits=(--stress)
+          fi
           if [[ "$DEVICE" == cpu:* ]]; then
             limits+=(--exclusive-timeout 1500)
           fi
           python3 validation/generated_checkpoints/run.py \
             --plan "$RUNNER_TEMP/generated-checkpoint-plan.json" \
-            --executable target/conformance/examples/generated_checkpoint \
+            --executable "$RUNNER_TEMP/generated_checkpoint" \
             --backend "$BACKEND" --device "$DEVICE" \
             --results "$directory" "${limits[@]}"
       - name: Summarize generated coverage
-        if: always() && steps.plan.outcome == 'success'
+        if: always() && steps.run_cases.outputs.directory != ''
         env:
           RESULT_DIR: ${{ steps.run_cases.outputs.directory }}
           RUN_ID: ${{ steps.run_cases.outputs.run_id }}
-          PLAN_SHA256: ${{ steps.plan.outputs.sha256 }}
+          PLAN_SHA256: ${{ needs.plan.outputs.sha256 }}
         run: |
           results="$RESULT_DIR/results.json"
           if [[ -n "$RUN_ID" && -f "$results" ]]; then
@@ -177,45 +228,80 @@ jobs:
           else
             echo 'Generated checkpoint results unavailable for this run.' >> "$GITHUB_STEP_SUMMARY"
           fi
-      - name: Hash publisher inputs
-        id: replay
+      - name: Check generated FP32 arithmetic or calibrate both precisions
+        if: >-
+          !cancelled() && matrix.index == 1 && steps.run_cases.outputs.run_id != ''
         env:
-          PLACEMENT: ${{ matrix.placement }}
           RESULT_DIR: ${{ steps.run_cases.outputs.directory }}
+          RELEASE: ${{ needs.plan.outputs.release }}
         run: |
-          digest=$(python3 validation/generated_checkpoints/report.py "$RESULT_DIR/results.json" --input-digest)
-          echo "$PLACEMENT=$digest" >> "$GITHUB_OUTPUT"
-          echo "Publisher input SHA-256 \`$digest\`" >> "$GITHUB_STEP_SUMMARY"
+          root=validation/generated_checkpoints
+          probe=(python3 "$root/calibrate.py" --executable "$RUNNER_TEMP/generated_checkpoint"
+                 --backend "$BACKEND" --device "$DEVICE")
+          if [[ -z "$RELEASE" ]]; then
+            "${probe[@]}" --arithmetic --plan "$RUNNER_TEMP/generated-checkpoint-plan.json" \
+              --results "$RESULT_DIR/arithmetic"
+          else
+            status=0
+            "${probe[@]}" --shape deep --shape wide --results "$RESULT_DIR/generated" || status=1
+            if [[ "$RELEASE" != none ]]; then
+              cases=()
+              if [[ "$RELEASE" != all ]]; then cases=(--case "$RELEASE"); fi
+              "${probe[@]}" --shape release "${cases[@]}" --results "$RESULT_DIR/released" || status=1
+            fi
+            exit "$status"
+          fi
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: "!cancelled() && steps.run_cases.outputs.run_id != ''"
+        with:
+          name: generated-proof-${{ matrix.placement }}-${{ matrix.index }}
+          path: ${{ steps.run_cases.outputs.directory }}/results.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.run_cases.outputs.directory != ''
         # Case results remain available in the job log and summary.
         continue-on-error: true
         with:
-          name: generated-checkpoints-${{ matrix.placement }}
+          name: generated-checkpoints-${{ matrix.placement }}-${{ matrix.index }}
+          overwrite: true
           path: |
             ${{ runner.temp }}/generated-checkpoint-plan.json
             ${{ steps.run_cases.outputs.directory }}
           retention-days: 7
-      - uses: ./.github/actions/save-rust-cache
-        if: steps.plan.outputs.count != '0' && startsWith(matrix.placement, 'mlx-')
-        with:
-          key: ${{ steps.cache.outputs.rust-key }}
-          hit: ${{ steps.cache.outputs.rust-hit }}
 
   compare-inputs:
-    name: Identical publisher inputs across placements
-    needs: generated
-    if: inputs.placement == 'all'
+    name: Complete coverage and identical publisher inputs
+    needs: [plan, generated]
+    if: >-
+      !cancelled() && needs.plan.result == 'success' && needs.generated.result != 'skipped' &&
+      needs.plan.outputs.count != '0'
     runs-on: ubuntu-22.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
-      - name: Compare all four replay digests
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: generated-plan
+          path: ${{ runner.temp }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: generated-proof-*
+          path: ${{ runner.temp }}/proofs
+      - name: Check every partition against the complete plan
         env:
-          DIGESTS: ${{ toJSON(needs.generated.outputs) }}
+          PLACEMENT: ${{ inputs.placement }}
+          RELEASE: ${{ inputs.release }}
+        shell: bash
         run: |
-          echo "$DIGESTS"
-          if ! jq -e 'length == 4 and all(.[]; test("^[0-9a-f]{64}$")) and
-                     ([.[]] | unique | length == 1)' <<< "$DIGESTS"; then
-            echo "::error::Publisher inputs differ or are missing. Compare replay hashes by case and input in components.tsv."
-            exit 1
-          fi
+          args=()
+          if [[ -n "$RELEASE" ]]; then args+=(--stress); fi
+          python3 validation/generated_checkpoints/shards.py "${args[@]}" --plan "$RUNNER_TEMP/generated-checkpoint-plan.json" \
+            --placement "$PLACEMENT" --verify "$RUNNER_TEMP/proofs" | tee -a "$GITHUB_STEP_SUMMARY"

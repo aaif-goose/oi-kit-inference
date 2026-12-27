@@ -245,6 +245,9 @@ def summarize(data):
     counts = Counter(case["publisher"] for case in cases)
     compared = counts["passed"] + counts["numerical_failure"]
     print(f"## Generated checkpoints on {data['execution']['backend']} {data['execution']['device']}\n")
+    if data.get("shard"):
+        index, count = data["shard"]
+        print(f"Plan shard {index} of {count}\n")
     if data.get("distribution") == "stress":
         print("Family stress distribution. Compact catalog coverage is reported separately.\n")
     print(

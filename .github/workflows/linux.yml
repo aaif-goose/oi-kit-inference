@@ -221,6 +221,10 @@ jobs:
               --executable target/conformance/examples/generated_checkpoint \
               --backend "$backend" --device cuda:0 \
               --results "$directory/$backend" || status=1
+            python3 validation/generated_checkpoints/calibrate.py --arithmetic --plan "$plan" \
+              --executable target/conformance/examples/generated_checkpoint \
+              --backend "$backend" --device cuda:0 \
+              --results "$directory/$backend/arithmetic" || status=1
             results="$directory/$backend/results.json"
             if [[ -f "$results" ]]; then
               python3 validation/generated_checkpoints/report.py "$results" >> "$GITHUB_STEP_SUMMARY"

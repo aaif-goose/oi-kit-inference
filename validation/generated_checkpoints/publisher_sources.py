@@ -10,6 +10,7 @@ import sys
 import time
 import types
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.request import urlopen
 
 
@@ -258,13 +259,15 @@ if __name__ == "__main__":
         dest = ROOT / name
         if dest.exists() and hashlib.sha256(dest.read_bytes()).hexdigest() == digest:
             continue
-        for attempt in range(3):
+        for attempt in range(5):
             try:
                 with urlopen(url, timeout=60) as response:
                     data = response.read(2**21)
                 break
             except OSError as exc:
-                if attempt == 2:
+                if attempt == 4 or (
+                    isinstance(exc, HTTPError) and exc.code < 500 and exc.code not in {408, 429}
+                ):
                     raise
                 delay = 2 ** (attempt + 1)
                 print(f"Download of {name} failed ({exc}). Retrying in {delay}s.", file=sys.stderr, flush=True)

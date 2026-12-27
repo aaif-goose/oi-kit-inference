@@ -21,6 +21,7 @@ from pathlib import Path
 import reference_worker
 from outputs import check_outputs
 from plan import FULL_PREFILL_INPUTS, ROOT, parse_document, select, storage_inputs
+from shards import partition
 from supervision import Supervisor
 
 TERMINAL_FAILURE = b"\nGENERATED_CHECKPOINT_FAILED\n"
@@ -700,6 +701,8 @@ def main() -> int:
         action="store_true",
         help="start a fresh Python interpreter for every publisher input",
     )
+    parser.add_argument("--shard", type=int, nargs=2, metavar=("INDEX", "COUNT"),
+                        help="run a one-based partition of the verified plan")
     parser.add_argument("--stress", action="store_true", help="run the planned family stress controls")
     parser.add_argument("--verbose", action="store_true", help="print full per-case failure logs")
     parser.add_argument("--backend", default="candle")
@@ -735,6 +738,16 @@ def main() -> int:
         parser.error(str(error))
     cases = plan["cases"]
     mode = plan["mode"]
+    if args.shard:
+        mode = "shard"
+        if args.case or args.stress or args.ring_loopback:
+            output.unlink(missing_ok=True)
+            parser.error("--shard requires a standard plan without other case selection")
+        try:
+            cases = partition(cases, *args.shard)
+        except ValueError as exc:
+            output.unlink(missing_ok=True)
+            parser.error(str(exc))
     if args.stress:
         mode = "stress"
         cases = [case for case in cases if case["stress"]]
@@ -902,6 +915,7 @@ def main() -> int:
                 "fresh_references": args.fresh_references,
                 "worktree": args.worktree,
                 "mode": mode,
+                "shard": args.shard,
                 "distribution": "stress" if args.stress else "compact",
                 "base": plan["base"],
                 "numerical_reference": plan["numerical_reference"],
