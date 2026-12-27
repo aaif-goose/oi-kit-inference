@@ -787,10 +787,12 @@ fn exercise_facade_artifact(
     if crate::selected_ring_rank().is_none() {
         observations::full(root, retained, &construction)?;
     }
-    if let Some(host) = host_layerwise {
-        super::conformance("realtime_conformance", "voicechat", || {
-            bind_facade_artifact(&prepared, &construction, host)
-        })?;
+    if let Some(_host) = host_layerwise {
+        super::conformance(
+            "realtime_conformance",
+            "voicechat",
+            || realtime!(run bind_facade_artifact(&prepared, &construction, _host)),
+        )?;
     }
     Ok(())
 }
@@ -806,6 +808,7 @@ fn protobuf_bytes(output: &mut Vec<u8>, field: u8, bytes: &[u8]) {
     output.extend_from_slice(bytes);
 }
 
+realtime! {
 fn bind_facade_artifact(
     artifact: &oi_kit_inference::api::realtime::PreparedRealtimeArtifact,
     construction: &oi_kit_inference_architectures::voicechat::components::PreparedVoiceChatConstruction<'_>,
@@ -1095,6 +1098,8 @@ fn drain_facade_pcm(
         "VoiceChat facade committed {live_frames} live frames and published {samples} PCM samples, including {drain_samples} from drain"
     );
     Ok(pcm)
+}
+
 }
 
 #[cfg(feature = "audio")]

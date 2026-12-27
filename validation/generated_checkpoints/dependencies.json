@@ -1010,6 +1010,14 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/eager_backend.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference/examples/support/generated_checkpoints/rocm_backend.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference/examples/support/generated_checkpoints/candle_backend.rs",
       "all": true
     },

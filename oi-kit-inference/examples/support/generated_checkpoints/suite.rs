@@ -1,8 +1,10 @@
+realtime! {
 #[cfg(feature = "audio")]
 #[path = "audio.rs"]
 mod audio;
 #[path = "categorical.rs"]
 mod categorical;
+}
 #[path = "dense_profiles.rs"]
 mod dense_profiles;
 #[path = "diffusion.rs"]
@@ -1982,7 +1984,7 @@ fn exercise(args: &crate::Args) -> Result<()> {
     #[cfg(feature = "audio")]
     if recipe == "lfm3-audio-bf16" {
         arguments.validate_case("lfm3_audio", "safetensors", Encoding::Bf16)?;
-        return audio::lfm3(scratch.path());
+        return realtime!(run audio::lfm3(scratch.path()));
     }
     #[cfg(feature = "audio")]
     if let Some(encoding) = match recipe {
@@ -1994,7 +1996,7 @@ fn exercise(args: &crate::Args) -> Result<()> {
         _ => None,
     } {
         arguments.validate_case("lfm3_audio", "gguf", encoding)?;
-        return audio::lfm3_gguf(scratch.path(), encoding, recipe.starts_with("lfm3-omni-"));
+        return realtime!(run audio::lfm3_gguf(scratch.path(), encoding, recipe.starts_with("lfm3-omni-")));
     }
     #[cfg(feature = "image")]
     if recipe == "lfm3-vl-mlx-optiq-4bit" {
@@ -2100,7 +2102,7 @@ fn exercise(args: &crate::Args) -> Result<()> {
     }
     if matches!(recipe, "moshi-bf16" | "personaplex-bf16") {
         arguments.validate_case("moshi", "safetensors", Encoding::Bf16)?;
-        return categorical::moshi(scratch.path(), recipe == "personaplex-bf16");
+        return realtime!(run categorical::moshi(scratch.path(), recipe == "personaplex-bf16"));
     }
     if let Some((dspark, precision, encoding)) = {
         use oi_kit_inference_architectures::deepseek::checkpoint::V4GgufDraftPrecision;
