@@ -37,7 +37,8 @@ pub(super) fn forward(
                 RotaryArithmetic::InputProducts | RotaryArithmetic::VectorInputProducts,
                 Dtype::Float32,
             ) => false,
-            (
+            (RotaryArithmetic::InputProducts, Dtype::Bfloat16)
+            | (
                 RotaryArithmetic::InputTableFloat32Products,
                 Dtype::Bfloat16 | Dtype::Float16 | Dtype::Float32,
             ) => {
@@ -67,6 +68,10 @@ pub(super) fn forward(
             .with_template_arg_int("DIMENSIONS", dimensions)
             .with_template_arg_bool("TRADITIONAL", traditional)
             .with_template_arg_bool("INPUT_TABLE", input_table)
+            .with_template_arg_bool(
+                "ROUND_PRODUCTS",
+                input_table && arithmetic == RotaryArithmetic::InputProducts,
+            )
             .with_template_arg_bool(
                 "VECTOR_TABLE",
                 arithmetic == RotaryArithmetic::VectorInputProducts,

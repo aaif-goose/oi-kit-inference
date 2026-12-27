@@ -96,5 +96,13 @@ float first_cosine = float(row[left * stride]) * cosine;
 float second_sine = float(row[right * stride]) * sine;
 float second_cosine = float(row[right * stride]) * cosine;
 float first_sine = float(row[left * stride]) * sine;
+// InputProducts rounds each product before the add or subtract, even
+// though the table and both result components share this invocation.
+if constexpr (ROUND_PRODUCTS) {
+  first_cosine = float(T(first_cosine));
+  second_sine = float(T(second_sine));
+  second_cosine = float(T(second_cosine));
+  first_sine = float(T(first_sine));
+}
 output[base + left] = T(first_cosine - second_sine);
 output[base + right] = T(second_cosine + first_sine);
