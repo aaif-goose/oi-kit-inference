@@ -1062,6 +1062,19 @@ pub trait ComponentEquations<B: NeuralBackend, S: RuntimeState<B>>: ComponentKer
         self.finish(hidden, state, forward, context)
     }
 
+    /// Finishes an unobserved one-row decode. Any family transform or
+    /// shared use of scores can retain ordinary output by ignoring the offer.
+    fn finish_greedy(
+        &mut self,
+        hidden: &B::Tensor,
+        state: &mut S,
+        forward: &Self::ForwardContext,
+        context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
+        _projection: &mut crate::inspection::GreedyProjection,
+    ) -> Result<B::Tensor, Self::Error> {
+        self.finish(hidden, state, forward, context)
+    }
+
     /// Prepares a typed operation.
     fn begin<'a>(
         &mut self,
@@ -2018,6 +2031,20 @@ where
     ) -> Result<B::Tensor, K::Error> {
         self.kernel.finish_text(hidden, state, forward, context)
     }
+    /// Finishes an unobserved one-row decode. Any family transform or
+    /// shared use of scores can retain ordinary output by ignoring the offer.
+    fn finish_greedy(
+        &mut self,
+        hidden: &B::Tensor,
+        state: &mut S,
+        forward: &K::ForwardContext,
+        context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
+        projection: &mut crate::inspection::GreedyProjection,
+    ) -> Result<B::Tensor, K::Error> {
+        self.kernel
+            .finish_greedy(hidden, state, forward, context, projection)
+    }
+
     fn retained_context_values<'a>(
         &'a self,
         forward: &'a K::ForwardContext,

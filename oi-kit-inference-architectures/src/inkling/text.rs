@@ -246,9 +246,11 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Attention
         let batch = hidden.dim(0);
         let sequence = hidden.dim(1);
         let query_offset = state.as_ref().map_or(0, |state| state.offset());
-        let query = self.query.forward(hidden, context)?;
-        let key = self.key.forward(hidden, context)?;
-        let value = self.value.forward(hidden, context)?;
+        let [query, key, value] = B::Linear::forward_shared(
+            [&mut self.query, &mut self.key, &mut self.value],
+            hidden,
+            context,
+        )?;
         let relative = self.relative.forward(hidden, context)?;
         instrumentation.observe("attention.query.projected", &query)?;
         instrumentation.observe("attention.key.projected", &key)?;
@@ -508,9 +510,8 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> DenseMlp<
         context: &<B::Tensor as Tensor>::Context,
         instrumentation: &mut ComponentInstrumentation<'_, B::Tensor>,
     ) -> Result<B::Tensor, Error> {
-        let gate = self.gate.forward(hidden, context)?;
-        let up = self.up.forward(hidden, context)?;
-        let units = B::gated_product(gate, up, self.policy, context)?;
+        let units =
+            B::project_gated_product(&mut self.gate, &mut self.up, hidden, self.policy, context)?;
         let units = instrumentation.apply("feed_forward.units", units)?;
         let write = instrumentation.project::<B>(
             "feed_forward.write_input",
@@ -1195,12 +1196,14 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> De
         let attention =
             residual_convolution(&self.attention_convolution, &attention, history, context)?;
         let attention = instrumentation.apply("attention.contribution", attention)?;
-        let hidden =
-            instrumentation.apply("attention.residual", hidden.add(&attention, context)?)?;
-        let normalized = instrumentation.apply(
-            "feed_forward.input",
-            self.post_attention_norm.forward(&hidden, context)?,
+        let (hidden, normalized) = instrumentation.residual_normalized(
+            "attention.residual",
+            hidden,
+            &attention,
+            &mut self.post_attention_norm,
+            context,
         )?;
+        let normalized = instrumentation.apply("feed_forward.input", normalized)?;
         let feed_forward = feed_forward(&mut self.feed_forward, &normalized, instrumentation)?;
         let feed_forward = instrumentation.apply("feed_forward.write", feed_forward)?;
         let mut temporary_history = None;

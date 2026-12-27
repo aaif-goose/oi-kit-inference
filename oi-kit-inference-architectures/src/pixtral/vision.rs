@@ -469,17 +469,14 @@ impl<B: NeuralBackend> ImageLayer<B> {
                 .reshape(&[1, hidden.dim(1), self.heads, self.head_dim], context)?
                 .transpose_axes(&[0, 2, 1, 3], context)
         };
-        let query = rotate(
-            &reshape(self.query.forward(&normalized, context)?)?,
-            state,
+        let [query, key, value] = B::Linear::forward_shared(
+            [&mut self.query, &mut self.key, &mut self.value],
+            &normalized,
             context,
         )?;
-        let key = rotate(
-            &reshape(self.key.forward(&normalized, context)?)?,
-            state,
-            context,
-        )?;
-        let value = reshape(self.value.forward(&normalized, context)?)?;
+        let query = rotate(&reshape(query)?, state, context)?;
+        let key = rotate(&reshape(key)?, state, context)?;
+        let value = reshape(value)?;
         let mut offset = 0;
         let mut attended = Vec::new();
         for &(height, width) in &state.grids {
@@ -523,16 +520,22 @@ impl<B: NeuralBackend> ImageLayer<B> {
             None => self.output.forward(&attended, context)?,
         };
         let attention = hooks.apply("attention.output", attention)?;
-        let hidden = hooks.apply("attention.residual", hidden.add(&attention, context)?)?;
-        let normalized =
-            hooks.apply("ffn_norm.output", self.ffn_norm.forward(&hidden, context)?)?;
-        let gate = self.gate.forward(&normalized, context)?;
+        let (hidden, normalized) = hooks.residual_normalized(
+            "attention.residual",
+            hidden,
+            &attention,
+            &mut self.ffn_norm,
+            context,
+        )?;
+        let normalized = hooks.apply("ffn_norm.output", normalized)?;
+        let [gate, up] =
+            B::Linear::forward_shared([&mut self.gate, &mut self.up], &normalized, context)?;
         let gate = if state.eager_f32 {
             B::eager_f32_silu(gate, context)?
         } else {
             B::silu(gate, context)?
         };
-        let feed = gate.multiply(&self.up.forward(&normalized, context)?, context)?;
+        let feed = gate.multiply(&up, context)?;
         let feed = match parallel {
             Some(parallel) => B::row_parallel_linear(&mut self.down, &feed, parallel, context)?,
             None => self.down.forward(&feed, context)?,

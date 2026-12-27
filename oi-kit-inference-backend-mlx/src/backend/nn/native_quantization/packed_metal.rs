@@ -16,36 +16,33 @@ pub(crate) fn dense_q8_matrix_tile(rows: u64) -> bool {
     rows >= GROUP_TILE_ROWS as u64
 }
 
-pub(super) fn linear(
-    input: &Array,
-    view: &storage::NativeQuantizedTensor,
-    encoding: GgmlType,
-    q8_block_pairs: bool,
-    stream: &Stream,
-) -> Result<Array, Exception> {
-    project(input, view, encoding, q8_block_pairs, None, stream)
+/// One activation on one stream. Only packed-dot projections of this
+/// exact activation can reuse its quantization. The lazy graph retains
+/// the buffers after all consumers have been built.
+pub(crate) struct ProjectionInput<'a> {
+    array: &'a Array,
+    stream: &'a Stream,
+    encoded: Option<ActivationBlocks>,
 }
 
-/// The two Q5_0 matrices consume the same FP32 rows on the same stream.
-/// Only their lazy graphs own the quantized activation after this call returns.
-pub(crate) fn q5_prefill_pair(
-    input: &Array,
-    left: &NativeQuantizedTensor,
-    right: &NativeQuantizedTensor,
-    stream: &Stream,
-) -> Result<(Array, Array), Exception> {
-    let mut blocks = None;
-    let mut apply = |weight| {
-        project(
-            input,
-            weight,
-            GgmlType::Q5_0,
-            false,
-            Some(&mut blocks),
+struct ActivationBlocks {
+    width: i32,
+    matrix_tile: bool,
+    values: Vec<Array>,
+}
+
+impl<'a> ProjectionInput<'a> {
+    pub(crate) fn new(array: &'a Array, stream: &'a Stream) -> Self {
+        Self {
+            array,
             stream,
-        )
-    };
-    Ok((apply(left)?, apply(right)?))
+            encoded: None,
+        }
+    }
+
+    pub(crate) fn parts(&self) -> (&'a Array, &'a Stream) {
+        (self.array, self.stream)
+    }
 }
 
 fn q5_decode(
@@ -136,14 +133,13 @@ fn paired_q8_tiles(
 
 // Only explicit packed activation contracts enter this path. Grouped
 // weight-only projections use the floating kernels in dispatch.
-fn project(
-    input: &Array,
+pub(super) fn linear(
+    source: &mut ProjectionInput<'_>,
     view: &storage::NativeQuantizedTensor,
     encoding: GgmlType,
     q8_block_pairs: bool,
-    shared_q5_blocks: Option<&mut Option<Vec<Array>>>,
-    stream: &Stream,
 ) -> Result<Array, Exception> {
+    let (input, stream) = source.parts();
     let dtype = dispatch::validate_activation_dtype(input)?;
     let rows = i32::try_from(input.size() / view.columns as usize)
         .map_err(|_| Exception::custom("packed Metal activation row count overflows"))?;
@@ -174,42 +170,51 @@ fn project(
     } else {
         Dtype::Int8
     };
-    let activation = CustomKernelConfig::new()
-        .with_template_arg_int("WIDTH", width)
-        .with_template_arg_bool("MATRIX_CODES", matrix_tile)
-        .with_output_arg([count, width], code_dtype)
-        .with_output_arg([count], Dtype::Float32)
-        .with_output_arg([count, if width == 32 { 1 } else { 8 }], Dtype::Int32);
-    let inputs = {
+    // Block width determines the quantizer and matrix tiling determines
+    // code layout and dtype. The packed weight encoding and dot reduction
+    // remain independent for every consumer.
+    if !source
+        .encoded
+        .as_ref()
+        .is_some_and(|packed| packed.width == width && packed.matrix_tile == matrix_tile)
+    {
+        let activation = CustomKernelConfig::new()
+            .with_template_arg_int("WIDTH", width)
+            .with_template_arg_bool("MATRIX_CODES", matrix_tile)
+            .with_output_arg([count, width], code_dtype)
+            .with_output_arg([count], Dtype::Float32)
+            .with_output_arg([count, if width == 32 { 1 } else { 8 }], Dtype::Int32);
         let grid = count
             .checked_mul(if width == 32 { 32 } else { 1 })
             .ok_or_else(|| Exception::custom("packed activation grid overflows"))?;
         let config = activation
             .with_grid([grid, 1, 1])
             .with_thread_group([64, 1, 1]);
-        let make = || {
-            QUANTIZE.with(|cell| {
-                if cell.borrow().is_none() {
-                    *cell.borrow_mut() = Some(activation_kernel()?);
-                }
-                cell.borrow()
-                    .as_ref()
-                    .expect("quantizer initialized")
-                    .apply_device([input], &config, stream)
-            })
-        };
-        match shared_q5_blocks {
-            Some(Some(blocks)) => blocks.clone(),
-            Some(slot) => {
-                let blocks = make()?;
-                *slot = Some(blocks.clone());
-                blocks
+        let values = QUANTIZE.with(|cell| {
+            if cell.borrow().is_none() {
+                *cell.borrow_mut() = Some(activation_kernel()?);
             }
-            None => make()?,
-        }
-    };
+            cell.borrow()
+                .as_ref()
+                .expect("quantizer initialized")
+                .apply_device([input], &config, stream)
+        })?;
+        oi_kit_inference_core::performance::implementation("mlx.packed_activation_encode");
+        source.encoded = Some(ActivationBlocks {
+            width,
+            matrix_tile,
+            values,
+        });
+    } else {
+        oi_kit_inference_core::performance::implementation("mlx.packed_activation_reuse");
+    }
+    let inputs = &source
+        .encoded
+        .as_ref()
+        .expect("activation blocks initialized")
+        .values;
     if q8_block_pairs && rows >= 32 && view.rows >= 32 {
-        return paired_q8_tiles(&inputs, view, blocks, rows, &shape, dtype, stream);
+        return paired_q8_tiles(inputs, view, blocks, rows, &shape, dtype, stream);
     }
     if matrix_tile {
         // Dense tiles share each packed weight across rows.

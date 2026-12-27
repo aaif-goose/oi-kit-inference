@@ -840,6 +840,18 @@ where
             &mut crate::decoder::ComponentInstrumentation::new("readout", &mut borrowed),
         )
     }
+    fn finish_greedy(
+        &mut self,
+        hidden: &B::Tensor,
+        _state: &mut S,
+        _forward: &Self::ForwardContext,
+        context: &<B::Tensor as Tensor>::Context,
+        projection: &mut oi_kit_inference_runtime::inspection::GreedyProjection,
+    ) -> Result<B::Tensor, Error> {
+        self.static_modules
+            .decoder_resources_mut()
+            .finish_greedy(hidden, context, projection)
+    }
     fn projects_final_text_position() -> bool {
         true
     }
@@ -1113,6 +1125,18 @@ where
             context,
             &mut crate::decoder::ComponentInstrumentation::new("readout", &mut borrowed),
         )
+    }
+    fn finish_greedy(
+        &mut self,
+        hidden: &B::Tensor,
+        _state: &mut S,
+        _forward: &Self::ForwardContext,
+        context: &<B::Tensor as Tensor>::Context,
+        projection: &mut oi_kit_inference_runtime::inspection::GreedyProjection,
+    ) -> Result<B::Tensor, Error> {
+        self.static_modules
+            .decoder_resources_mut()
+            .finish_greedy(hidden, context, projection)
     }
     fn projects_final_text_position() -> bool {
         true

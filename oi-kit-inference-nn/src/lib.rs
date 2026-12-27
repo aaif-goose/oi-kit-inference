@@ -2336,20 +2336,22 @@ pub trait LinearOperator<T: Tensor>: Clone + Debug + Parameterized<T> {
             .multiply(weight_scale, context)
     }
 
-    /// Projects one input with two independent weights, allowing shared activation preparation.
-    fn forward_pair(
-        &mut self,
-        other: &mut Self,
+    /// Applies independent projections to a common input, in output order.
+    ///
+    /// Backends may share activation preparation or dispatch. Each output
+    /// retains its projection's bias, quantization, accumulation and rounding
+    /// contract, including any prescribed reduction order. Mixed or unsupported
+    /// combinations use [`project_independently`]. The output count is fixed
+    /// by the caller, including for pairs and Q/K/V with unequal widths.
+    fn forward_shared<const N: usize>(
+        projections: [&mut Self; N],
         input: &T,
         context: &T::Context,
-    ) -> Result<(T, T), Error>
+    ) -> Result<[T; N], Error>
     where
         Self: Sized,
     {
-        Ok((
-            self.forward(input, context)?,
-            other.forward(input, context)?,
-        ))
+        project_independently(projections, input, context)
     }
     /// For FP32 activations and a reduced-precision floating weight, rounds
     /// the dot operands to the weight's scalar type and returns FP32.
@@ -2383,6 +2385,20 @@ pub trait LinearOperator<T: Tensor>: Clone + Debug + Parameterized<T> {
         }
         self.forward(input, context)
     }
+}
+
+/// Ordinary composition for [`LinearOperator::forward_shared`]. Stops at the
+/// first failure without submitting any later projections.
+pub fn project_independently<T: Tensor, L: LinearOperator<T>, const N: usize>(
+    projections: [&mut L; N],
+    input: &T,
+    context: &T::Context,
+) -> Result<[T; N], Error> {
+    let mut outputs = [const { None }; N];
+    for (slot, projection) in outputs.iter_mut().zip(projections) {
+        *slot = Some(projection.forward(input, context)?);
+    }
+    Ok(outputs.map(|slot| slot.expect("one output per projection")))
 }
 
 /// Backend-native token embedding used by shared architectures.
@@ -2455,6 +2471,20 @@ pub trait EmbeddingOperator<T: Tensor>: Clone + Debug + Parameterized<T> {
 pub trait NormalizationOperator<T: Tensor>: Clone + Debug + Parameterized<T> {
     /// Applies normalization.
     fn forward(&mut self, input: &T, context: &T::Context) -> Result<T, Error>;
+
+    /// Returns both the updated residual stream and its normalized value.
+    /// The sum follows [`Tensor::add`] promotion and rounding. Normalization
+    /// consumes exactly that stored sum, including at reduced precision.
+    fn forward_residual(
+        &mut self,
+        residual: &T,
+        branch: &T,
+        context: &T::Context,
+    ) -> Result<(T, T), Error> {
+        let sum = residual.add(branch, context)?;
+        let normalized = self.forward(&sum, context)?;
+        Ok((sum, normalized))
+    }
 }
 
 /// Construction specification for a normalized low-rank projection.
@@ -2608,6 +2638,23 @@ pub trait RotaryOperator<T: Tensor>: Clone + Debug + Parameterized<T> {
         }
         T::concatenate(&pieces, -1, context)
     }
+
+    /// Rotates two independent tensors with common positions and subspace.
+    /// Their head counts may differ. Both results follow [`Self::forward_subspace`],
+    /// including validation, feature placement and intermediate precision.
+    fn forward_pair(
+        &mut self,
+        queries: &T,
+        keys: &T,
+        subspace: RotarySubspace,
+        position: RotaryPosition<'_, T>,
+        context: &T::Context,
+    ) -> Result<(T, T), Error> {
+        Ok((
+            self.forward_subspace(queries, subspace, position, context)?,
+            self.forward_subspace(keys, subspace, position, context)?,
+        ))
+    }
 }
 
 /// Final-axis feature range selected for rotary position encoding.
@@ -2625,7 +2672,8 @@ pub enum RotarySubspace {
 }
 
 impl RotarySubspace {
-    fn resolve(self, width: i32) -> Result<(i32, i32), Error> {
+    /// Validates the input width and returns the first feature and even extent.
+    pub fn resolve(self, width: i32) -> Result<(i32, i32), Error> {
         let (start, dimensions) = match self {
             Self::Full => (0, width),
             Self::Range { start, dimensions } => (start, dimensions),
@@ -6119,8 +6167,54 @@ pub trait NeuralBackend: Sized + 'static {
     ) -> Result<Self::Tensor, Error> {
         arithmetic::ordered_f32::unit_rms::<Self>(input, epsilon, context)
     }
-    /// Applies two linear projections to a common input and combines them with
-    /// the selected gated-product equation.
+    /// Optionally reduces one complete vocabulary projection directly to
+    /// its first largest token. Apply the full affine arithmetic and final
+    /// rounding before comparing the admitted prefix (clipped to the output
+    /// width). Ignore negative infinity and report NaN, positive infinity and
+    /// an empty finite domain exactly as ordinary greedy selection does.
+    ///
+    /// The native word has shape [1, 1, 1] and type U32. It stays opaque
+    /// until the same backend reads it under the originating submission.
+    /// Return None before executing any part of an ineligible projection.
+    fn project_greedy(
+        _projection: &mut Self::Linear,
+        _input: &Self::Tensor,
+        _admitted: std::num::NonZeroUsize,
+        _context: &<Self::Tensor as Tensor>::Context,
+    ) -> Result<Option<Self::Tensor>, Error> {
+        Ok(None)
+    }
+
+    /// Adds a complete affine projection to a residual stream. A native
+    /// epilogue must include the bias and round the projection to its output
+    /// type before [`Tensor::add`], preserving the addition's own promotion
+    /// and rounding. Any required cross-rank reduction precedes the addition.
+    fn project_residual(
+        projection: &mut Self::Linear,
+        input: &Self::Tensor,
+        residual: &Self::Tensor,
+        context: &<Self::Tensor as Tensor>::Context,
+    ) -> Result<Self::Tensor, Error> {
+        residual.add(&projection.forward(input, context)?, context)
+    }
+
+    /// Returns the updated residual stream and its normalization after a
+    /// projection. Backends may combine the addition with either neighbor,
+    /// preserving both the rounded projection and the rounded sum.
+    fn project_residual_normalized(
+        projection: &mut Self::Linear,
+        input: &Self::Tensor,
+        residual: &Self::Tensor,
+        normalization: &mut Self::Normalization,
+        context: &<Self::Tensor as Tensor>::Context,
+    ) -> Result<(Self::Tensor, Self::Tensor), Error> {
+        normalization.forward_residual(residual, &projection.forward(input, context)?, context)
+    }
+
+    /// Applies two projections to a common input and combines them with
+    /// [`Self::gated_product`]. Each projection rounds independently before
+    /// activation. Fused implementations preserve the complete policy,
+    /// including clipping, softcaps and the order of multiplication.
     fn project_gated_product(
         gate: &mut Self::Linear,
         up: &mut Self::Linear,
@@ -6128,8 +6222,7 @@ pub trait NeuralBackend: Sized + 'static {
         policy: GatedProductPolicy,
         context: &<Self::Tensor as Tensor>::Context,
     ) -> Result<Self::Tensor, Error> {
-        let gate = gate.forward(input, context)?;
-        let up = up.forward(input, context)?;
+        let [gate, up] = Self::Linear::forward_shared([gate, up], input, context)?;
         Self::gated_product(gate, up, policy, context)
     }
 

@@ -736,11 +736,12 @@ impl NeuralBackend for MlxNeuralBackend {
                 input.as_array(),
                 context,
             ))? {
+                oi_kit_inference_core::performance::implementation("mlx.q4k_gated_decode");
                 return Ok(MlxTensor::from_array(value));
             }
         }
-        let gate = gate.forward(input, context)?;
-        let up = up.forward(input, context)?;
+        oi_kit_inference_core::performance::implementation("mlx.separate_gated_product");
+        let [gate, up] = MlxLinear::forward_shared([gate, up], input, context)?;
         Self::gated_product(gate, up, policy, context)
     }
 

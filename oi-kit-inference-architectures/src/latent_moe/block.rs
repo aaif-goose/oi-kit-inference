@@ -2,7 +2,7 @@
 
 use oi_kit_inference_nn::{
     BlockwiseAttentionBackend, CompressedAttentionCache, Error, GroupedNeuralBackend,
-    LinearOperator, NeuralBackend, NormalizationOperator, Parameterized, Tensor,
+    NeuralBackend, NormalizationOperator, Parameterized, Tensor,
 };
 use oi_kit_inference_runtime::{
     observe_and_intervene, ActivationObserver, ExpertPass, ParameterProvider,
@@ -68,9 +68,8 @@ impl<B: NeuralBackend> DenseSwiGlu<B> {
         context: &<B::Tensor as Tensor>::Context,
         instrumentation: &mut ComponentInstrumentation<'_, B::Tensor>,
     ) -> Result<B::Tensor, Error> {
-        let gate = self.gate.forward(input, context)?;
-        let up = self.up.forward(input, context)?;
-        let activated = B::gated_product(gate, up, self.policy, context)?;
+        let activated =
+            B::project_gated_product(&mut self.gate, &mut self.up, input, self.policy, context)?;
         let activated = instrumentation.apply("feed_forward.units", activated)?;
         instrumentation.project::<B>(
             "feed_forward.write_input",
@@ -146,9 +145,13 @@ where
     let attention = instrumentation.apply("attention.write", reduce(attention, context)?)?;
     // Retain the existing complete MLA-output intervention identity.
     let attention = instrumentation.apply("compressed_attention.output", attention)?;
-    let residual = input.add(&attention, context)?;
-    let residual = instrumentation.apply("attention.residual", residual)?;
-    let normalized = post_attention_norm.forward(&residual, context)?;
+    let (residual, normalized) = instrumentation.residual_normalized(
+        "attention.residual",
+        input,
+        &attention,
+        post_attention_norm,
+        context,
+    )?;
     let normalized = instrumentation.apply("feed_forward.input", normalized)?;
     let feed_forward = feed_forward(&normalized, context, instrumentation, &mut reduce)?;
     instrumentation.apply(
@@ -417,8 +420,9 @@ impl<
     {
         let normalized = self.input_norm.forward(input, context)?;
         let attention = self.attention.forward(&normalized, mask, cache, context)?;
-        let residual = input.add(&attention, context)?;
-        let normalized = self.post_attention_norm.forward(&residual, context)?;
+        let (residual, normalized) = self
+            .post_attention_norm
+            .forward_residual(input, &attention, context)?;
         let feed_forward = match &mut self.feed_forward {
             MlaMoeFeedForward::Dense(mlp) => mlp.forward(&normalized, context)?,
             MlaMoeFeedForward::Routed(moe) => moe.forward_with_provider(
@@ -451,8 +455,9 @@ impl<
             self.attention.forward(&normalized, mask, cache, context)?,
             context,
         )?;
-        let residual = input.add(&attention, context)?;
-        let normalized = self.post_attention_norm.forward(&residual, context)?;
+        let (residual, normalized) = self
+            .post_attention_norm
+            .forward_residual(input, &attention, context)?;
         let feed_forward = match &mut self.feed_forward {
             MlaMoeFeedForward::Dense(mlp) => mlp.forward(&normalized, context)?,
             MlaMoeFeedForward::Routed(moe) => {
@@ -539,8 +544,9 @@ impl<
             self.attention.forward(&normalized, mask, cache, context)?,
             context,
         )?;
-        let residual = input.add(&attention, context)?;
-        let normalized = self.post_attention_norm.forward(&residual, context)?;
+        let (residual, normalized) = self
+            .post_attention_norm
+            .forward_residual(input, &attention, context)?;
         let feed_forward = match &mut self.feed_forward {
             MlaMoeFeedForward::Dense(mlp) => reduce(mlp.forward(&normalized, context)?, context)?,
             MlaMoeFeedForward::Routed(moe) => moe.forward_tensor_parallel_with_provider(

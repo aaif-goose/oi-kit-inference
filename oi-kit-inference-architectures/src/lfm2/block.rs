@@ -136,9 +136,10 @@ impl<B: NeuralBackend> ReplicatedBlock<B> {
     where
         C: AttentionCache<B::Tensor> + RuntimeStateComponents<B>,
     {
-        let hidden = forward_mixer::<B, C>(
+        let (hidden, normalized) = forward_mixer::<B, C>(
             &mut self.mixer,
             &mut self.operator_norm,
+            &mut self.feed_forward_norm,
             hidden,
             mask,
             state,
@@ -146,7 +147,6 @@ impl<B: NeuralBackend> ReplicatedBlock<B> {
             context,
             instrumentation,
         )?;
-        let normalized = self.feed_forward_norm.forward(&hidden, context)?;
         let normalized = instrumentation.apply("feed_forward.input", normalized)?;
         let feed_forward =
             self.feed_forward
@@ -313,9 +313,10 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Bl
             &mut ComponentInstrumentation<'_, B::Tensor>,
         ) -> Result<B::Tensor, Error>,
     {
-        let hidden = forward_mixer::<B, C>(
+        let (hidden, normalized) = forward_mixer::<B, C>(
             &mut self.mixer,
             &mut self.operator_norm,
+            &mut self.feed_forward_norm,
             hidden,
             mask,
             state,
@@ -323,7 +324,6 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Bl
             context,
             instrumentation,
         )?;
-        let normalized = self.feed_forward_norm.forward(&hidden, context)?;
         let normalized = instrumentation.apply("feed_forward.input", normalized)?;
         let feed_forward = feed_forward(
             &mut self.feed_forward,
@@ -436,13 +436,14 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Bl
 fn forward_mixer<B: NeuralBackend, C>(
     mixer: &mut TokenMixer<B>,
     normalization: &mut B::Normalization,
+    feed_forward_norm: &mut B::Normalization,
     hidden: &B::Tensor,
     mask: Option<&B::Tensor>,
     state: &mut C,
     parallel: Option<&B::ParallelContext>,
     context: &<B::Tensor as Tensor>::Context,
     instrumentation: &mut ComponentInstrumentation<'_, B::Tensor>,
-) -> Result<B::Tensor, Error>
+) -> Result<(B::Tensor, B::Tensor), Error>
 where
     C: AttentionCache<B::Tensor> + RuntimeStateComponents<B>,
 {
@@ -505,14 +506,16 @@ where
         },
         mixed,
     )?;
-    let hidden = hidden.add(&mixed, context)?;
-    instrumentation.apply(
+    instrumentation.residual_normalized(
         if attention {
             "attention.residual"
         } else {
             "mixer.residual"
         },
         hidden,
+        &mixed,
+        feed_forward_norm,
+        context,
     )
 }
 

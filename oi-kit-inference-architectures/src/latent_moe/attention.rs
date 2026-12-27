@@ -302,9 +302,29 @@ impl<B: BlockwiseAttentionBackend> Attention<B> {
             }
         };
         let query_rope = slice_last(&query, self.nope, self.nope + self.rope_dimensions, context)?;
-        let query_rope =
-            self.rotary
-                .forward(&query_rope, RotaryPosition::Offset(offset), context)?;
+        let kv = if let Some(scales) = &self.scales {
+            scales.kv_a.project(&mut self.kv_a, input, context)?
+        } else {
+            self.kv_a.forward(input, context)?
+        };
+        let latent = self.kv_norm.forward(
+            &slice_last(&kv, 0, self.latent_dimensions, context)?,
+            context,
+        )?;
+        let latent = instrumentation.apply("attention.key_value.latent", latent)?;
+        let rotary = slice_last(
+            &kv,
+            self.latent_dimensions,
+            self.latent_dimensions + self.rope_dimensions,
+            context,
+        )?;
+        let (query_rope, rotary) = self.rotary.forward_pair(
+            &query_rope,
+            &rotary,
+            oi_kit_inference_nn::RotarySubspace::Full,
+            RotaryPosition::Offset(offset),
+            context,
+        )?;
         // Match the contiguous real and imaginary halves used for the
         // eager dot product after rotating adjacent projection pairs.
         let rotary_layout = |value: B::Tensor| -> Result<B::Tensor, Error> {
@@ -322,25 +342,6 @@ impl<B: BlockwiseAttentionBackend> Attention<B> {
             Some(gain) => gain.apply(queries, offset, tokens, context)?,
             None => queries,
         };
-        let kv = if let Some(scales) = &self.scales {
-            scales.kv_a.project(&mut self.kv_a, input, context)?
-        } else {
-            self.kv_a.forward(input, context)?
-        };
-        let latent = self.kv_norm.forward(
-            &slice_last(&kv, 0, self.latent_dimensions, context)?,
-            context,
-        )?;
-        let latent = instrumentation.apply("attention.key_value.latent", latent)?;
-        let rotary = slice_last(
-            &kv,
-            self.latent_dimensions,
-            self.latent_dimensions + self.rope_dimensions,
-            context,
-        )?;
-        let rotary = self
-            .rotary
-            .forward(&rotary, RotaryPosition::Offset(offset), context)?;
         let rotary = rotary_layout(rotary)?;
         let current = CompressedAttentionState { latent, rotary };
 

@@ -296,8 +296,10 @@ impl<B: NeuralBackend> MogBlock<B> {
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<B::Tensor, oi_kit_inference_nn::Error> {
         let normalized = self.pre.forward(hidden, context)?;
-        let gate = B::gelu_approximate(self.gate.forward(&normalized, context)?, context)?;
-        let activated = gate.multiply(&self.up.forward(&normalized, context)?, context)?;
+        let [gate, up] =
+            B::Linear::forward_shared([&mut self.gate, &mut self.up], &normalized, context)?;
+        let gate = B::gelu_approximate(gate, context)?;
+        let activated = gate.multiply(&up, context)?;
         self.down.forward(&activated, context)
     }
     fn finish(

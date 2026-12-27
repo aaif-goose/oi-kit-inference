@@ -369,12 +369,56 @@ impl<T> RoutingObservation<'_, T> {
     }
 }
 
+/// A terminal consumer for one unobserved, single-rank decode. The same
+/// borrowed invocation crosses tensor and error mappings without retaining
+/// mutable intent on the session or queue. An architecture may decline the
+/// projection by producing its usual scores.
+#[derive(Clone, Copy)]
+pub struct GreedyProjection {
+    pub(crate) admitted: std::num::NonZeroUsize,
+    pub(crate) selected: bool,
+}
+
+impl GreedyProjection {
+    /// Offers a complete, unmodified linear readout. A declined operation
+    /// leaves the normalized input available for ordinary projection.
+    pub fn project<B: oi_kit_inference_nn::NeuralBackend>(
+        &mut self,
+        head: &mut B::Linear,
+        input: &B::Tensor,
+        context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
+    ) -> Result<Option<B::Tensor>, oi_kit_inference_nn::Error> {
+        let word = B::project_greedy(head, input, self.admitted, context)?;
+        self.selected = word.is_some();
+        Ok(word)
+    }
+}
+
+impl<T, E> ActivationObserver<T, E> for GreedyProjection {
+    fn is_noop(&self) -> bool {
+        true
+    }
+    fn greedy_projection(&mut self) -> Option<&mut GreedyProjection> {
+        Some(self)
+    }
+    fn observe(&mut self, _: &str, _: &T) -> Result<(), E> {
+        Ok(())
+    }
+}
+
 /// Statically dispatched activation observation and intervention contract.
 pub trait ActivationObserver<T, E> {
     /// Certifies that the observer has no observable callbacks or interventions.
     #[doc(hidden)]
     fn is_noop(&self) -> bool {
         false
+    }
+
+    /// Optional terminal consumer. Only transparent invocation mappings
+    /// forward this borrow. Observers and interventions require scores.
+    #[doc(hidden)]
+    fn greedy_projection(&mut self) -> Option<&mut GreedyProjection> {
+        None
     }
 
     /// Whether realizing a tensor at this path can affect observation or intervention.
@@ -511,6 +555,9 @@ impl<T, E, O: ActivationObserver<T, E> + ?Sized> ActivationObserver<T, E>
 {
     fn is_noop(&self) -> bool {
         self.0.is_noop()
+    }
+    fn greedy_projection(&mut self) -> Option<&mut crate::inspection::GreedyProjection> {
+        self.0.greedy_projection()
     }
     fn wants_tensor(&self, path: &str) -> bool {
         self.0.wants_tensor(path)

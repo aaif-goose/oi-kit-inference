@@ -107,11 +107,11 @@ impl<B: NeuralBackend> KimiDeltaAttention<B> {
         }
         let (batch, sequence) = (shape[0], shape[1]);
         let projection = self.num_heads * self.head_dim;
-        let projected = [
-            self.q_proj.forward(input, context)?,
-            self.k_proj.forward(input, context)?,
-            self.v_proj.forward(input, context)?,
-        ];
+        let projected = B::Linear::forward_shared(
+            [&mut self.q_proj, &mut self.k_proj, &mut self.v_proj],
+            input,
+            context,
+        )?;
         for (suffix, value) in ["query", "key", "value"].into_iter().zip(&projected) {
             if instrumentation.enabled() {
                 instrumentation.observe(&format!("attention.{suffix}.projected"), value)?;

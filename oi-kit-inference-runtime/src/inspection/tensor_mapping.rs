@@ -33,6 +33,9 @@ where
     M: ObserverTensorMapping,
     O: ActivationObserver<M::ObserverTensor, M::ObserverError> + ?Sized,
 {
+    fn greedy_projection(&mut self) -> Option<&mut crate::inspection::GreedyProjection> {
+        self.inner.greedy_projection()
+    }
     fn wants_tensor(&self, path: &str) -> bool {
         self.inner.wants_tensor(path)
     }

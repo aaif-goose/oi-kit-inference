@@ -161,9 +161,9 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> At
             self.key_value_heads,
             self.head_dimensions,
         ];
-        let keys = self
-            .key
-            .forward(hidden, context)?
+        let [keys, values] =
+            B::Linear::forward_shared([&mut self.key, &mut self.value], hidden, context)?;
+        let keys = keys
             .reshape(&shape, context)?
             .transpose_axes(&[0, 2, 1, 3], context)?;
         let keys = self.normalize_keys(&keys, context)?;
@@ -173,9 +173,7 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> At
         } else {
             keys
         };
-        let values = self
-            .value
-            .forward(hidden, context)?
+        let values = values
             .reshape(&shape, context)?
             .transpose_axes(&[0, 2, 1, 3], context)?;
         Ok(super::DFlashLayerContext { keys, values })
@@ -198,9 +196,14 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> At
                 .reshape(&[batch, sequence, heads, head_dimensions], context)?
                 .transpose_axes(&[0, 2, 1, 3], context)
         };
-        let mut queries = reshape(self.query.forward(hidden, context)?, self.query_heads)?;
-        let mut keys = reshape(self.key.forward(hidden, context)?, self.key_value_heads)?;
-        let values = reshape(self.value.forward(hidden, context)?, self.key_value_heads)?;
+        let [query, key, value] = B::Linear::forward_shared(
+            [&mut self.query, &mut self.key, &mut self.value],
+            hidden,
+            context,
+        )?;
+        let mut queries = reshape(query, self.query_heads)?;
+        let mut keys = reshape(key, self.key_value_heads)?;
+        let values = reshape(value, self.key_value_heads)?;
         queries = match self.query_norm.as_mut() {
             Some(norm) => norm.forward(&queries, context)?,
             None if self.package.is_some() => super::equations::ordered_rms::<B>(
@@ -228,12 +231,13 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> At
         };
         keys = self.normalize_keys(&keys, context)?;
         if self.uses_rope {
-            queries = self
-                .rotary
-                .forward(&queries, RotaryPosition::Offset(offset), context)?;
-            keys = self
-                .rotary
-                .forward(&keys, RotaryPosition::Offset(offset), context)?;
+            (queries, keys) = self.rotary.forward_pair(
+                &queries,
+                &keys,
+                oi_kit_inference_nn::RotarySubspace::Full,
+                RotaryPosition::Offset(offset),
+                context,
+            )?;
         }
         let fractional = self.package == Some(Package::Fractional) && self.window.is_none();
         instrumentation.observe("attention.queries", &queries)?;
@@ -449,26 +453,26 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Ml
         context: &<B::Tensor as Tensor>::Context,
         instrumentation: &mut ComponentInstrumentation<'_, B::Tensor>,
     ) -> Result<B::Tensor, Error> {
-        let (gate_input, up_input) = if self.fractional {
-            let rounded = quantization::int8::<B>(hidden, None, context)?;
-            (rounded.clone(), rounded)
-        } else if let [gate, up, _] = self.activation_scales.as_slice() {
-            (
-                quantization::nvfp4(hidden, gate.as_ref(), context)?,
-                quantization::nvfp4(hidden, up.as_ref(), context)?,
-            )
-        } else {
-            (hidden.clone(), hidden.clone())
-        };
-        let gate = self.gate.forward(&gate_input, context)?;
-        let up = self.up.forward(&up_input, context)?;
-        // Packed down projections round the product to an activation grid.
-        // Keep the FP32 sigmoid separate from the two multiplications.
         let hidden = if self.fractional || !self.activation_scales.is_empty() {
+            let [gate, up] = if self.fractional {
+                let rounded = quantization::int8::<B>(hidden, None, context)?;
+                B::Linear::forward_shared([&mut self.gate, &mut self.up], &rounded, context)?
+            } else if let [gate, up, _] = self.activation_scales.as_slice() {
+                let gate_input = quantization::nvfp4(hidden, gate.as_ref(), context)?;
+                let up_input = quantization::nvfp4(hidden, up.as_ref(), context)?;
+                [
+                    self.gate.forward(&gate_input, context)?,
+                    self.up.forward(&up_input, context)?,
+                ]
+            } else {
+                B::Linear::forward_shared([&mut self.gate, &mut self.up], hidden, context)?
+            };
+            // Packed down projections round the product to an activation grid.
+            // Keep the FP32 sigmoid separate from the two multiplications.
             gate.multiply(&B::sigmoid(gate.clone(), context)?, context)?
                 .multiply(&up, context)?
         } else {
-            B::gated_product(gate, up, self.policy, context)?
+            B::project_gated_product(&mut self.gate, &mut self.up, hidden, self.policy, context)?
         };
         let hidden = instrumentation.apply("feed_forward.units", hidden)?;
         let hidden = if self.fractional {

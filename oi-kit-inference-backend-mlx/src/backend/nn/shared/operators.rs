@@ -1,5 +1,6 @@
 use super::parameters::*;
 use super::*;
+use common::native_quantization::ProjectionInput;
 use safemlx::error::Exception;
 mod grouped_units;
 
@@ -110,54 +111,28 @@ impl LinearOperator<MlxTensor> for MlxLinear {
             context,
         ))
     }
-    fn forward_pair(
-        &mut self,
-        other: &mut Self,
+    fn forward_shared<const N: usize>(
+        projections: [&mut Self; N],
         input: &MlxTensor,
         context: &Stream,
-    ) -> Result<(MlxTensor, MlxTensor), ComputeError> {
-        use common::native_quantization::{
-            q5_prefill_pair, uses_metal_device, NativeQuantizedTensor,
-        };
-        use oi_kit_inference_checkpoint::{Endian, GgmlType};
-        let array = input.as_array();
-        let width = array.shape().last().copied().unwrap_or(0);
-        let eligible = |linear: &Self| {
-            linear.arithmetic == oi_kit_inference_nn::LinearArithmetic::GgmlBlockDot
-                && linear.module.input_dimensions == width
-                && linear.module.gguf.and_then(|format| format.gguf_iquant())
-                    == Some((GgmlType::Q5_0, Endian::Little))
-                && linear.module.weight.as_ref().dtype() == Dtype::Uint8
-                && linear.module.global_scale.as_ref().is_none()
-                && linear.module.bias.as_ref().is_none()
-        };
-        if array.dtype() == Dtype::Float32
-            && width > 0
-            && array.size() > width as usize
-            && eligible(self)
-            && eligible(other)
-            && uses_metal_device(compute(context.get_device().and_then(|d| d.get_type()))?)
-        {
-            let view = |linear: &Self| {
-                NativeQuantizedTensor::from_iq_array(
-                    linear.module.weight.as_ref().clone(),
-                    &[linear.module.output_dimensions, width],
-                    GgmlType::Q5_0,
-                    Endian::Little,
-                )
-            };
-            let (left, right) = compute(q5_prefill_pair(
-                array,
-                &compute(view(self))?,
-                &compute(view(other))?,
-                context,
-            ))?;
-            return Ok((MlxTensor::from_array(left), MlxTensor::from_array(right)));
+    ) -> Result<[MlxTensor; N], ComputeError> {
+        use oi_kit_inference_nn::LinearArithmetic::{GgmlBlockDot, Q8Blocks};
+        let mut source = ProjectionInput::new(input.as_array(), context);
+        let mut outputs = [const { None }; N];
+        for (slot, projection) in outputs.iter_mut().zip(projections) {
+            // Only these policies quantize the common FP32 input directly.
+            // Every projection retains its own physical dispatch and bias.
+            *slot = Some(
+                if matches!(projection.arithmetic, GgmlBlockDot | Q8Blocks(_))
+                    && input.as_array().dtype() == Dtype::Float32
+                {
+                    compute_tensor(projection.module.project(&mut source, None))?
+                } else {
+                    projection.forward(input, context)?
+                },
+            );
         }
-        Ok((
-            self.forward(input, context)?,
-            other.forward(input, context)?,
-        ))
+        Ok(outputs.map(|slot| slot.expect("one output per projection")))
     }
     fn forward_with_input_observer(
         &mut self,
@@ -342,9 +317,8 @@ impl MlxLinear {
         let observed = adapter
             .as_mut()
             .map(|adapter| adapter as &mut dyn common::linear::NativeProjectionInputObserver);
-        let result = self.module.forward_with_input_observer(
-            cast.as_ref().unwrap_or(input).as_array(),
-            context,
+        let result = self.module.project(
+            &mut ProjectionInput::new(cast.as_ref().unwrap_or(input).as_array(), context),
             observed,
         );
         if let Some(error) = adapter.and_then(|adapter| adapter.failure) {
@@ -396,8 +370,7 @@ impl MlxLinear {
             .as_mut()
             .map(|adapter| adapter as &mut dyn common::linear::NativeProjectionInputObserver);
         let result = self.module.project_without_bias(
-            cast.as_ref().unwrap_or(input).as_array(),
-            context,
+            &mut ProjectionInput::new(cast.as_ref().unwrap_or(input).as_array(), context),
             observed,
         );
         if let Some(error) = adapter.and_then(|adapter| adapter.failure) {

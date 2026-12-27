@@ -185,32 +185,26 @@ impl<B: NeuralBackend> Attention<B> {
         context: &<B::Tensor as Tensor>::Context,
     ) -> Result<B::Tensor, Error> {
         let sequence = hidden.dim(0);
-        let query = self
-            .query
-            .forward(hidden, context)?
-            .reshape(&[sequence, self.query_heads, self.head_dim], context)?;
-        let key = self
-            .key
-            .forward(hidden, context)?
-            .reshape(&[sequence, self.kv_heads, self.head_dim], context)?;
-        let value = self
-            .value
-            .forward(hidden, context)?
-            .reshape(&[sequence, self.kv_heads, self.head_dim], context)?;
+        let [query, key, value] = B::Linear::forward_shared(
+            [&mut self.query, &mut self.key, &mut self.value],
+            hidden,
+            context,
+        )?;
+        let query = query.reshape(&[sequence, self.query_heads, self.head_dim], context)?;
+        let key = key.reshape(&[sequence, self.kv_heads, self.head_dim], context)?;
+        let value = value.reshape(&[sequence, self.kv_heads, self.head_dim], context)?;
         let heads_first =
             |tensor: &B::Tensor| tensor.swap_axes(0, 1, context)?.expand_dims(0, context);
-        let mut rotate = |tensor: &B::Tensor| {
-            self.rotary.forward(
-                &heads_first(tensor)?,
-                RotaryPosition::Embeddings {
-                    cosine: &state.cosine,
-                    sine: &state.sine,
-                },
-                context,
-            )
-        };
-        let query = rotate(&self.query_norm.forward(&query, context)?)?;
-        let key = rotate(&self.key_norm.forward(&key, context)?)?;
+        let (query, key) = self.rotary.forward_pair(
+            &heads_first(&self.query_norm.forward(&query, context)?)?,
+            &heads_first(&self.key_norm.forward(&key, context)?)?,
+            oi_kit_inference_nn::RotarySubspace::Full,
+            RotaryPosition::Embeddings {
+                cosine: &state.cosine,
+                sine: &state.sine,
+            },
+            context,
+        )?;
         let value = heads_first(&value)?;
         // Eager BF16 attention rounds the scores and softmax probabilities
         // before the value projection.
@@ -454,15 +448,15 @@ impl<B: NeuralBackend> VisionBlock<B> {
             Mixer::Attention(a) => a.forward(&normalized, state, context)?,
             Mixer::Convolution(c) => c.forward(&normalized, state, context)?,
         };
-        let hidden = hidden.add(&mixed, context)?;
-        let normalized = self.ffn_norm.forward(&hidden, context)?;
-        let product = B::gated_product(
-            self.gate.forward(&normalized, context)?,
-            self.up.forward(&normalized, context)?,
+        let (hidden, normalized) = self.ffn_norm.forward_residual(hidden, &mixed, context)?;
+        let product = B::project_gated_product(
+            &mut self.gate,
+            &mut self.up,
+            &normalized,
             self.gated_product,
             context,
         )?;
-        hidden.add(&self.down.forward(&product, context)?, context)
+        B::project_residual(&mut self.down, &product, &hidden, context)
     }
 }
 

@@ -113,8 +113,13 @@ impl<B: NeuralBackend> KdaReplicatedBlock<B> {
         let mixed =
             self.mixer
                 .forward_instrumented(&normalized, state, None, context, instrumentation)?;
-        let hidden = finish_mixer::<B>(hidden, mixed, context, instrumentation)?;
-        let normalized = self.post_attention_norm.forward(&hidden, context)?;
+        let (hidden, normalized) = finish_mixer::<B>(
+            hidden,
+            mixed,
+            &mut self.post_attention_norm,
+            context,
+            instrumentation,
+        )?;
         let normalized = instrumentation.apply("feed_forward.input", normalized)?;
         let output =
             self.feed_forward
@@ -195,8 +200,13 @@ impl<B: NeuralBackend + BlockwiseAttentionBackend> ReplicatedBlock<B> {
             context,
             instrumentation,
         )?;
-        let hidden = finish_mixer::<B>(hidden, mixed, context, instrumentation)?;
-        let normalized = self.post_attention_norm.forward(&hidden, context)?;
+        let (hidden, normalized) = finish_mixer::<B>(
+            hidden,
+            mixed,
+            &mut self.post_attention_norm,
+            context,
+            instrumentation,
+        )?;
         let normalized = instrumentation.apply("feed_forward.input", normalized)?;
         let output =
             self.feed_forward
@@ -349,8 +359,13 @@ where
             context,
             instrumentation,
         )?;
-        let hidden = finish_mixer::<B>(hidden, mixed, context, instrumentation)?;
-        let normalized = self.post_attention_norm.forward(&hidden, context)?;
+        let (hidden, normalized) = finish_mixer::<B>(
+            hidden,
+            mixed,
+            &mut self.post_attention_norm,
+            context,
+            instrumentation,
+        )?;
         let normalized = instrumentation.apply("feed_forward.input", normalized)?;
         let output = feed_forward(
             &mut self.feed_forward,
@@ -452,12 +467,19 @@ where
 fn finish_mixer<B: NeuralBackend>(
     hidden: &B::Tensor,
     output: B::Tensor,
+    normalization: &mut B::Normalization,
     context: &<B::Tensor as Tensor>::Context,
     instrumentation: &mut ComponentInstrumentation<'_, B::Tensor>,
-) -> Result<B::Tensor, Error> {
+) -> Result<(B::Tensor, B::Tensor), Error> {
     let write = instrumentation.apply("attention.write", output)?;
     let output = instrumentation.apply("attention.output", write)?;
-    instrumentation.apply("attention.residual", hidden.add(&output, context)?)
+    instrumentation.residual_normalized(
+        "attention.residual",
+        hidden,
+        &output,
+        normalization,
+        context,
+    )
 }
 
 fn finish_feed_forward<B: NeuralBackend>(

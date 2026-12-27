@@ -1240,6 +1240,19 @@ where
         self.finish_forward(hidden, state, forward, context)
     }
 
+    /// Finishes an unobserved one-row decode. Any family transform or
+    /// shared use of scores can retain ordinary output by ignoring the offer.
+    fn finish_greedy(
+        &mut self,
+        hidden: &B::Tensor,
+        state: &mut S,
+        forward: &Self::ForwardContext,
+        context: &<B::Tensor as oi_kit_inference_nn::Tensor>::Context,
+        _projection: &mut crate::inspection::GreedyProjection,
+    ) -> Result<B::Tensor, Self::Error> {
+        self.finish_forward(hidden, state, forward, context)
+    }
+
     /// Applies the same final readout with architecture-owned internal hooks.
     fn finish_forward_observed<O>(
         &mut self,
@@ -3034,6 +3047,38 @@ where
         ) -> Result<B::Tensor, A::Error>,
         Observer: ActivationObserver<B::Tensor, A::Error> + ?Sized,
     {
+        if observer.is_noop() {
+            // Skip path discovery and shared observer allocation. Keep the
+            // caller's executor, including routing and residency decisions.
+            let mut projection = observer.greedy_projection().copied();
+            let result = self.forward_with_unit_executor_and_traversal_hook_impl(
+                input,
+                state,
+                context,
+                &mut |architecture, group, index, unit, hidden, state, forward, context| {
+                    execute(
+                        architecture,
+                        group,
+                        index,
+                        unit,
+                        hidden,
+                        state,
+                        forward,
+                        context,
+                        observer,
+                    )
+                },
+                &mut NoopLayeredTraversalHook as &mut dyn LayeredTraversalHook<_, _, _>,
+                false,
+                projection.as_mut(),
+            );
+            if let Some(projection) = projection {
+                *observer
+                    .greedy_projection()
+                    .expect("borrowed terminal projection") = projection;
+            }
+            return result;
+        }
         let mut hook =
             ActivationObserverTraversalHook::new::<A, B, S>(&self.architecture, observer)
                 .map_err(LayerwiseRuntimeError::from)?;
@@ -3278,6 +3323,7 @@ where
             },
             hook,
             true,
+            None,
         )
     }
 
@@ -3310,6 +3356,7 @@ where
             &mut execute,
             hook,
             false,
+            None,
         )
     }
 
@@ -3350,10 +3397,12 @@ where
             },
             &mut NoopLayeredTraversalHook,
             false,
+            None,
         )
         .map(|(output, _)| output)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn forward_with_unit_executor_and_traversal_hook_impl<'a, S2, H>(
         &mut self,
         input: <A as LayeredArchitecture<B, S2>>::Input<'a>,
@@ -3362,6 +3411,7 @@ where
         execute: &mut LayerwiseUnitExecutor<'_, A, B, S2>,
         hook: &mut H,
         observe_unit_internals: bool,
+        projection: Option<&mut crate::inspection::GreedyProjection>,
     ) -> Result<
         (B::Tensor, <A as LayeredArchitecture<B, S2>>::ForwardContext),
         LayerwiseRuntimeError<<A as LayeredArchitecture<B, S2>>::Error, P::Error>,
@@ -3629,6 +3679,15 @@ where
                 state,
                 &forward_context,
                 context,
+            )
+        } else if let Some(projection) = projection {
+            <A as LayeredArchitecture<B, S2>>::finish_greedy(
+                &mut self.architecture,
+                &hidden,
+                state,
+                &forward_context,
+                context,
+                projection,
             )
         } else if hook.observes_activations() {
             <A as LayeredArchitecture<B, S2>>::finish_forward_observed(

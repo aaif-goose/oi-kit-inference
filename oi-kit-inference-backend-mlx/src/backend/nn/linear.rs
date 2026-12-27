@@ -16,7 +16,7 @@ use safemlx::{
 
 use crate::{
     module::{Module, ModuleParamMut, ModuleParamRef, PhysicalParam, PhysicalParameters},
-    native_quantization::NativeQuantizedTensor,
+    native_quantization::{NativeQuantizedTensor, ProjectionInput},
     nn,
 };
 
@@ -457,16 +457,16 @@ impl PhysicalLinear {
     /// Applies the selected dense or packed projection without materializing
     /// weights on the host.
     pub fn forward(&mut self, input: &Array, stream: &Stream) -> Result<Array, Exception> {
-        self.forward_with_input_observer(input, stream, None)
+        self.project(&mut ProjectionInput::new(input, stream), None)
     }
 
-    pub(crate) fn forward_with_input_observer(
+    pub(crate) fn project(
         &mut self,
-        input: &Array,
-        stream: &Stream,
+        source: &mut ProjectionInput<'_>,
         observer: Option<&mut dyn NativeProjectionInputObserver>,
     ) -> Result<Array, Exception> {
-        let output = self.project_without_bias(input, stream, observer)?;
+        let (_, stream) = source.parts();
+        let output = self.project_without_bias(source, observer)?;
         match self.bias.as_ref() {
             Some(bias) => output.add(bias, stream),
             None => Ok(output),
@@ -478,10 +478,10 @@ impl PhysicalLinear {
     /// while invoking fallible, user-controlled input observers.
     pub(crate) fn project_without_bias(
         &self,
-        input: &Array,
-        stream: &Stream,
+        source: &mut ProjectionInput<'_>,
         mut observer: Option<&mut dyn NativeProjectionInputObserver>,
     ) -> Result<Array, Exception> {
+        let (input, stream) = source.parts();
         let floating = self.weight.as_ref().dtype().is_float();
         let transforms_input = !floating
             && self.gguf.is_none()
@@ -493,7 +493,7 @@ impl PhysicalLinear {
             }
             if !floating {
                 if let Some(output) = cuda_scalar_rows(input, stream, |row| {
-                    self.project_without_bias(row, stream, None)
+                    self.project_without_bias(&mut ProjectionInput::new(row, stream), None)
                 })? {
                     return Ok(output);
                 }
@@ -530,7 +530,7 @@ impl PhysicalLinear {
                     .multiply(scale, stream)?
                     .as_dtype(input_dtype, stream)?
             } else {
-                native.linear_with_arithmetic(input, true, self.arithmetic, stream)?
+                native.linear_with_arithmetic(source, true, self.arithmetic)?
             }
         } else if let Some(global) = self.global_scale.as_ref() {
             super::nvfp4::linear(

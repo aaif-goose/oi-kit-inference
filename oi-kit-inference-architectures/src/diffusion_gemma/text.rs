@@ -125,15 +125,18 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Se
         instrumentation.observe("embedding", embeddings)?;
         instrumentation.observe("feedback", feedback)?;
         let normalized = self.pre_norm.forward(feedback, context)?;
-        let gate = B::gelu_approximate(self.gate.forward(&normalized, context)?, context)?;
-        let up = self.up.forward(&normalized, context)?;
+        let [gate, up] =
+            B::Linear::forward_shared([&mut self.gate, &mut self.up], &normalized, context)?;
+        let gate = B::gelu_approximate(gate, context)?;
         let units = gate.multiply(&up, context)?;
-        let signal = match parallel {
-            Some(parallel) => B::row_parallel_linear(&mut self.down, &units, parallel, context)?,
-            None => self.down.forward(&units, context)?,
+        let sum = match parallel {
+            Some(parallel) => embeddings.add(
+                &B::row_parallel_linear(&mut self.down, &units, parallel, context)?,
+                context,
+            )?,
+            None => B::project_residual(&mut self.down, &units, embeddings, context)?,
         };
-        let output =
-            B::rms_norm_without_weight(&embeddings.add(&signal, context)?, self.epsilon, context)?;
+        let output = B::rms_norm_without_weight(&sum, self.epsilon, context)?;
         instrumentation.apply("conditioning", output)
     }
 }

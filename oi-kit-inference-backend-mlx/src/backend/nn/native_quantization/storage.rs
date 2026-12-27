@@ -254,20 +254,19 @@ impl NativeQuantizedTensor {
         stream: &Stream,
     ) -> Result<Array, Exception> {
         self.linear_with_arithmetic(
-            input,
+            &mut ProjectionInput::new(input, stream),
             transpose,
             oi_kit_inference_nn::LinearArithmetic::Native,
-            stream,
         )
     }
 
     pub(crate) fn linear_with_arithmetic(
         &self,
-        input: &Array,
+        source: &mut ProjectionInput<'_>,
         transpose: bool,
         arithmetic: oi_kit_inference_nn::LinearArithmetic,
-        stream: &Stream,
     ) -> Result<Array, Exception> {
+        let (input, stream) = source.parts();
         if self.matrix_count != 1 {
             return Err(Exception::custom(
                 "native linear expects a single logical matrix",
@@ -319,7 +318,11 @@ impl NativeQuantizedTensor {
                 bytes: self.storage.bytes.copy(&cpu)?,
             });
             return view
-                .linear_with_arithmetic(&input.copy(&cpu)?, transpose, arithmetic, &cpu)?
+                .linear_with_arithmetic(
+                    &mut ProjectionInput::new(&input.copy(&cpu)?, &cpu),
+                    transpose,
+                    arithmetic,
+                )?
                 .copy(stream);
         }
         // Only the explicit block-dot contracts quantize the activations.
@@ -344,7 +347,7 @@ impl NativeQuantizedTensor {
             let q8_block_pairs = q8_reduction == Some(oi_kit_inference_nn::Q8BlockReduction::Pairs);
             return match backend {
                 NativeExecutionBackend::Metal => {
-                    super::packed_metal::linear(input, self, encoding, q8_block_pairs, stream)
+                    super::packed_metal::linear(source, self, encoding, q8_block_pairs)
                 }
                 NativeExecutionBackend::GenericFallback => {
                     packed_linear_cpu(input, self, encoding, q8_block_pairs, stream)

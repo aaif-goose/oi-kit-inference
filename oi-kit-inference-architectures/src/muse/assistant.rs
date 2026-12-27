@@ -546,7 +546,9 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> DFlashAtt
     ) -> Result<DFlashLayerContext<B::Tensor>, Error> {
         let batch = hidden.dim(0);
         let length = hidden.dim(1);
-        let keys = self.key.forward(hidden, context)?.reshape(
+        let [keys, values] =
+            B::Linear::forward_shared([&mut self.key, &mut self.value], hidden, context)?;
+        let keys = keys.reshape(
             &[batch, length, self.key_value_heads, self.head_dim],
             context,
         )?;
@@ -556,9 +558,7 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> DFlashAtt
         let keys = self
             .rotary
             .forward(&keys, RotaryPosition::Offset(offset), context)?;
-        let values = self
-            .value
-            .forward(hidden, context)?
+        let values = values
             .reshape(
                 &[batch, length, self.key_value_heads, self.head_dim],
                 context,
@@ -584,18 +584,26 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> DFlashAtt
                 .reshape(&[batch, block, heads, self.head_dim], context)?
                 .transpose_axes(&[0, 2, 1, 3], context)
         };
-        let queries = reshape(self.query.forward(hidden, context)?, self.query_heads)?;
-        let queries = self.query_norm.forward(&queries, context)?;
-        let queries =
-            self.rotary
-                .forward(&queries, RotaryPosition::Offset(absolute_end), context)?;
+        let [query, key, value] = B::Linear::forward_shared(
+            [&mut self.query, &mut self.key, &mut self.value],
+            hidden,
+            context,
+        )?;
+        let queries = self
+            .query_norm
+            .forward(&reshape(query, self.query_heads)?, context)?;
+        let block_keys = self
+            .key_norm
+            .forward(&reshape(key, self.key_value_heads)?, context)?;
+        let (queries, block_keys) = self.rotary.forward_pair(
+            &queries,
+            &block_keys,
+            oi_kit_inference_nn::RotarySubspace::Full,
+            RotaryPosition::Offset(absolute_end),
+            context,
+        )?;
         instrumentation.observe("attention.queries", &queries)?;
-        let block_keys = reshape(self.key.forward(hidden, context)?, self.key_value_heads)?;
-        let block_keys = self.key_norm.forward(&block_keys, context)?;
-        let block_keys =
-            self.rotary
-                .forward(&block_keys, RotaryPosition::Offset(absolute_end), context)?;
-        let block_values = reshape(self.value.forward(hidden, context)?, self.key_value_heads)?;
+        let block_values = reshape(value, self.key_value_heads)?;
         let keys = B::Tensor::concatenate(&[committed.keys.clone(), block_keys], 2, context)?;
         let values = B::Tensor::concatenate(&[committed.values.clone(), block_values], 2, context)?;
         let mask = window
@@ -726,20 +734,20 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> DFlashBlo
             (Some(conv), Some(kernel)) => conv.finish(&attended, kernel, context)?,
             _ => attended,
         };
-        let sum = match self.equation {
-            DFlashDecoderEquation::InputRounded => residual.add(&attended, context)?,
-            DFlashDecoderEquation::Float32ResidualNorm => residual
-                .cast_float(oi_kit_inference_nn::TensorElementType::F32, context)?
-                .add(
+        let (sum, normalized) = match self.equation {
+            DFlashDecoderEquation::InputRounded => self
+                .post_attention_norm
+                .forward_residual(&residual, &attended, context)?,
+            DFlashDecoderEquation::Float32ResidualNorm => {
+                self.post_attention_norm.forward_residual(
+                    &residual.cast_float(oi_kit_inference_nn::TensorElementType::F32, context)?,
                     &attended.cast_float(oi_kit_inference_nn::TensorElementType::F32, context)?,
                     context,
-                )?,
+                )?
+            }
         };
         let hidden = sum.cast_float(dtype, context)?;
-        let normalized = self
-            .post_attention_norm
-            .forward(&sum, context)?
-            .cast_float(dtype, context)?;
+        let normalized = normalized.cast_float(dtype, context)?;
         let (normalized, mlp_kernel) = match &mut self.mlp_conv {
             Some(conv) => {
                 let (input, kernel) = conv.prepare(&normalized, context)?;
@@ -747,9 +755,13 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> DFlashBlo
             }
             None => (normalized, None),
         };
-        let gate = self.gate.forward(&normalized, context)?;
-        let up = self.up.forward(&normalized, context)?;
-        let feed_forward = B::gated_product(gate, up, self.mlp_policy, context)?;
+        let feed_forward = B::project_gated_product(
+            &mut self.gate,
+            &mut self.up,
+            &normalized,
+            self.mlp_policy,
+            context,
+        )?;
         let feed_forward = self.down.forward(&feed_forward, context)?;
         let feed_forward = match (&self.mlp_conv, mlp_kernel) {
             (Some(conv), Some(kernel)) => conv.finish(&feed_forward, kernel, context)?,

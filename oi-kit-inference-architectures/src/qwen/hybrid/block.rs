@@ -262,9 +262,10 @@ impl<B: NeuralBackend> ReplicatedBlock<B> {
     where
         S: AttentionCache<B::Tensor> + RuntimeStateComponents<B>,
     {
-        let hidden = forward_mixer::<B, S>(
+        let (hidden, normalized) = forward_mixer::<B, S>(
             &mut self.mixer,
             &mut self.input_norm,
+            &mut self.post_attention_norm,
             hidden,
             mask,
             None,
@@ -272,10 +273,12 @@ impl<B: NeuralBackend> ReplicatedBlock<B> {
             context,
             instrumentation,
         )?;
-        let normalized = instrumentation.apply(
-            "feed_forward.input",
-            self.post_attention_norm.forward(&hidden, context)?,
-        )?;
+        let normalized = instrumentation.apply("feed_forward.input", normalized)?;
+        if !instrumentation.observed() {
+            return self
+                .feed_forward
+                .forward_feed_forward_residual(&normalized, &hidden, context);
+        }
         let feed_forward = self.feed_forward.forward_feed_forward_observed(
             &normalized,
             context,
@@ -448,9 +451,10 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Bl
             &mut ComponentInstrumentation<'_, B::Tensor>,
         ) -> Result<B::Tensor, Error>,
     {
-        let hidden = forward_mixer::<B, S>(
+        let (hidden, normalized) = forward_mixer::<B, S>(
             &mut self.mixer,
             &mut self.input_norm,
+            &mut self.post_attention_norm,
             hidden,
             mask,
             rotary_position,
@@ -458,10 +462,7 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Bl
             context,
             instrumentation,
         )?;
-        let normalized = instrumentation.apply(
-            "feed_forward.input",
-            self.post_attention_norm.forward(&hidden, context)?,
-        )?;
+        let normalized = instrumentation.apply("feed_forward.input", normalized)?;
         let output = feed_forward(
             &mut self.feed_forward,
             &normalized,
@@ -621,18 +622,18 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Bl
             },
             mixed,
         )?;
-        let hidden = instrumentation.apply(
+        let (hidden, normalized) = instrumentation.residual_normalized(
             if boundary == "attention" {
                 "attention.residual"
             } else {
                 "mixer.residual"
             },
-            hidden.add(&mixed, context)?,
+            hidden,
+            &mixed,
+            &mut self.post_attention_norm,
+            context,
         )?;
-        let normalized = instrumentation.apply(
-            "feed_forward.input",
-            self.post_attention_norm.forward(&hidden, context)?,
-        )?;
+        let normalized = instrumentation.apply("feed_forward.input", normalized)?;
         let feed_forward = match &mut self.feed_forward {
             FeedForward::Dense(mlp) => mlp.forward_feed_forward_parallel_observed(
                 &normalized,
@@ -903,13 +904,14 @@ impl super::HybridPolicy {
 fn forward_mixer<B: NeuralBackend, S>(
     mixer: &mut TokenMixer<B>,
     norm: &mut B::Normalization,
+    feed_forward_norm: &mut B::Normalization,
     hidden: &B::Tensor,
     mask: Option<&B::Tensor>,
     rotary_position: Option<RotaryPosition<'_, B::Tensor>>,
     state: &mut S,
     context: &<B::Tensor as Tensor>::Context,
     instrumentation: &mut ComponentInstrumentation<'_, B::Tensor>,
-) -> Result<B::Tensor, Error>
+) -> Result<(B::Tensor, B::Tensor), Error>
 where
     S: AttentionCache<B::Tensor> + RuntimeStateComponents<B>,
 {
@@ -949,7 +951,7 @@ where
     };
     let mixed = instrumentation.apply(write, mixed)?;
     let mixed = instrumentation.apply(output, mixed)?;
-    instrumentation.apply(residual, hidden.add(&mixed, context)?)
+    instrumentation.residual_normalized(residual, hidden, &mixed, feed_forward_norm, context)
 }
 fn finish_feed_forward<B: NeuralBackend>(
     hidden: &B::Tensor,

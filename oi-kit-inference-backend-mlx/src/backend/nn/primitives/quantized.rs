@@ -171,7 +171,11 @@ impl QuantizedEmbedding {
             return self.inner.as_linear(x.as_ref(), stream);
         }
         if let Some(native) = &self.native {
-            return native.linear_with_arithmetic(x.as_ref(), true, self.arithmetic, stream);
+            return native.linear_with_arithmetic(
+                &mut crate::native_quantization::ProjectionInput::new(x.as_ref(), stream),
+                true,
+                self.arithmetic,
+            );
         }
         if let Some(format) = self.native_format {
             let native = NativeQuantizedTensor::from_iq_array(
@@ -180,7 +184,11 @@ impl QuantizedEmbedding {
                 format.ggml_type().expect("IQ format"),
                 self.native_endian,
             )?;
-            return native.linear_with_arithmetic(x.as_ref(), true, self.arithmetic, stream);
+            return native.linear_with_arithmetic(
+                &mut crate::native_quantization::ProjectionInput::new(x.as_ref(), stream),
+                true,
+                self.arithmetic,
+            );
         }
         let scales = self
             .scales

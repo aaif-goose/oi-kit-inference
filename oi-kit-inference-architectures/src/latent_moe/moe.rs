@@ -2,7 +2,7 @@
 
 use oi_kit_inference_nn::{
     DeclareLogicalParameters, Error, GatedProductPolicy, GroupSelectionOperator,
-    GroupedNeuralBackend, LinearOperator, Parameterized, Tensor,
+    GroupedNeuralBackend, Parameterized, Tensor,
 };
 use oi_kit_inference_runtime::{
     observe_and_intervene, ActivationObserver, ExpertPass, ParameterProvider,
@@ -441,25 +441,25 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Ro
         instrumentation: &mut crate::decoder::ComponentInstrumentation<'_, B::Tensor>,
     ) -> Result<B::Tensor, Error> {
         let input = instrumentation.apply("input", input.clone())?;
-        let (gate, up) = if let Some(scales) = &self.scales {
-            (
-                scales
-                    .gate
-                    .project(&mut self.shared_gate, &input, context)?,
-                scales.up.project(&mut self.shared_up, &input, context)?,
-            )
-        } else {
-            (
-                self.shared_gate.forward(&input, context)?,
-                self.shared_up.forward(&input, context)?,
-            )
-        };
-        let units =
-            if self.scales.is_some() && self.shared_policy == GatedProductPolicy::ordinary_silu() {
+        let units = if let Some(scales) = &self.scales {
+            let gate = scales
+                .gate
+                .project(&mut self.shared_gate, &input, context)?;
+            let up = scales.up.project(&mut self.shared_up, &input, context)?;
+            if self.shared_policy == GatedProductPolicy::ordinary_silu() {
                 B::eager_f32_silu(gate, context)?.multiply(&up, context)?
             } else {
                 B::gated_product(gate, up, self.shared_policy, context)?
-            };
+            }
+        } else {
+            B::project_gated_product(
+                &mut self.shared_gate,
+                &mut self.shared_up,
+                &input,
+                self.shared_policy,
+                context,
+            )?
+        };
         let units = instrumentation.apply("units", units)?;
         instrumentation.project_scaled::<B>(
             "write_input",

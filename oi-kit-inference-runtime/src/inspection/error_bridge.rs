@@ -57,6 +57,12 @@ where
     ToObserver: FnMut(X) -> E,
     ToExecution: FnMut(&E) -> X,
 {
+    fn is_noop(&self) -> bool {
+        self.observer.is_noop()
+    }
+    fn greedy_projection(&mut self) -> Option<&mut crate::inspection::GreedyProjection> {
+        self.observer.greedy_projection()
+    }
     fn wants_tensor(&self, path: &str) -> bool {
         self.observer.wants_tensor(path)
     }

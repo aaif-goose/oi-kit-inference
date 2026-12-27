@@ -144,8 +144,35 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Attention
                 .reshape(&[batch, sequence, heads, -1], context)?
                 .transpose_axes(&[0, 2, 1, 3], context)
         };
-        let queries = reshape(self.query.forward(input.hidden, context)?, self.query_heads)?;
-        let queries = self.query_norm.forward(&queries, context)?;
+        let (query, key_value) = if let Some(source) = self.state_source.value() {
+            let key = self
+                .key
+                .as_mut()
+                .ok_or_else(|| Error::backend("state-owning attention has no key projection"))?;
+            match source {
+                AttentionValueSource::ReuseKey => {
+                    let [query, key] =
+                        B::Linear::forward_shared([&mut self.query, key], input.hidden, context)?;
+                    (query, Some((key.clone(), key)))
+                }
+                AttentionValueSource::Projected => {
+                    let value = self.value.as_mut().ok_or_else(|| {
+                        Error::backend("projected-value attention has no value projection")
+                    })?;
+                    let [query, key, value] = B::Linear::forward_shared(
+                        [&mut self.query, key, value],
+                        input.hidden,
+                        context,
+                    )?;
+                    (query, Some((key, value)))
+                }
+            }
+        } else {
+            (self.query.forward(input.hidden, context)?, None)
+        };
+        let queries = self
+            .query_norm
+            .forward(&reshape(query, self.query_heads)?, context)?;
         let position = match input.rotary_position {
             Some(position) => position,
             None => {
@@ -166,15 +193,28 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Attention
                 RotaryPosition::Offset(offset)
             }
         };
-        let queries = self.rotary.forward_subspace(
-            &queries,
-            RotarySubspace::Range {
-                start: 0,
-                dimensions: self.rotary_dimensions,
-            },
-            position,
-            context,
-        )?;
+        let subspace = RotarySubspace::Range {
+            start: 0,
+            dimensions: self.rotary_dimensions,
+        };
+        let (queries, key_value) = match key_value {
+            Some((key, value)) => {
+                let keys = self
+                    .key_norm
+                    .as_mut()
+                    .ok_or_else(|| Error::backend("state-owning attention has no key norm"))?
+                    .forward(&reshape(key, self.key_value_heads)?, context)?;
+                let (queries, keys) = self
+                    .rotary
+                    .forward_pair(&queries, &keys, subspace, position, context)?;
+                (queries, Some((keys, value)))
+            }
+            None => (
+                self.rotary
+                    .forward_subspace(&queries, subspace, position, context)?,
+                None,
+            ),
+        };
         let attended = match input.shared {
             AttentionPublications::Committed(read) => {
                 if self.state_source != AttentionStateSource::Shared || cache.is_some() {
@@ -194,47 +234,7 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Attention
                         unreachable!("committed attention handled above")
                     }
                 };
-                let (keys, values) = if self.state_source == AttentionStateSource::Shared {
-                    shared.get(&self.policy).cloned().ok_or_else(|| {
-                        Error::backend(format!(
-                            "missing shared attention state for {:?}",
-                            self.policy
-                        ))
-                    })?
-                } else {
-                    let key_projection = self
-                        .key
-                        .as_mut()
-                        .ok_or_else(|| {
-                            Error::backend("state-owning attention has no key projection")
-                        })?
-                        .forward(input.hidden, context)?;
-                    let value_projection = match self.state_source.value() {
-                        Some(AttentionValueSource::ReuseKey) => key_projection.clone(),
-                        Some(AttentionValueSource::Projected) => self
-                            .value
-                            .as_mut()
-                            .ok_or_else(|| {
-                                Error::backend("projected-value attention has no value projection")
-                            })?
-                            .forward(input.hidden, context)?,
-                        None => return Err(Error::backend("invalid shared state owner")),
-                    };
-                    let keys = reshape(key_projection, self.key_value_heads)?;
-                    let keys = self
-                        .key_norm
-                        .as_mut()
-                        .ok_or_else(|| Error::backend("state-owning attention has no key norm"))?
-                        .forward(&keys, context)?;
-                    let keys = self.rotary.forward_subspace(
-                        &keys,
-                        RotarySubspace::Range {
-                            start: 0,
-                            dimensions: self.rotary_dimensions,
-                        },
-                        position,
-                        context,
-                    )?;
+                let (keys, values) = if let Some((keys, value_projection)) = key_value {
                     let values = value_projection
                         .reshape(&[batch, sequence, self.key_value_heads, -1], context)?;
                     let values =
@@ -251,6 +251,13 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> Attention
                         capture.insert(self.policy, (keys.clone(), values.clone()));
                     }
                     (keys, values)
+                } else {
+                    shared.get(&self.policy).cloned().ok_or_else(|| {
+                        Error::backend(format!(
+                            "missing shared attention state for {:?}",
+                            self.policy
+                        ))
+                    })?
                 };
                 // A paged publication contains only this submission's tensors. Its
                 // older history remains owned by the publisher or pipeline receiver.
@@ -414,9 +421,8 @@ impl<B: NeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> DenseMlp<
         context: &<B::Tensor as Tensor>::Context,
         instrumentation: &mut ComponentInstrumentation<'_, B::Tensor>,
     ) -> Result<B::Tensor, Error> {
-        let gate = self.gate.forward(input, context)?;
+        let [gate, up] = B::Linear::forward_shared([&mut self.gate, &mut self.up], input, context)?;
         let gate = self.activate(gate, context)?;
-        let up = self.up.forward(input, context)?;
         let hidden = gate.multiply(&up, context)?;
         let hidden = instrumentation.apply("dense_feed_forward.units", hidden)?;
         instrumentation.project::<B>(
@@ -893,9 +899,13 @@ impl<B: GroupedNeuralBackend + oi_kit_inference_nn::DistributedNeuralBackend> De
         let attention = instrumentation.apply("attention.write", attention)?;
         let attention = self.post_attention_norm.forward(&attention, context)?;
         let attention = instrumentation.apply("attention.output", attention)?;
-        let hidden = input.hidden.add(&attention, context)?;
-        let hidden = instrumentation.apply("attention.residual", hidden)?;
-        let normalized = self.pre_feed_forward_norm.forward(&hidden, context)?;
+        let (hidden, normalized) = instrumentation.residual_normalized(
+            "attention.residual",
+            input.hidden,
+            &attention,
+            &mut self.pre_feed_forward_norm,
+            context,
+        )?;
         let normalized = instrumentation.apply("dense_feed_forward.input", normalized)?;
         let dense =
             self.mlp

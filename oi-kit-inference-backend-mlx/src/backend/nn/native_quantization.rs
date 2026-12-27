@@ -156,7 +156,7 @@ pub(crate) use dispatch::{
 };
 #[cfg(all(feature = "metal", not(feature = "cuda")))]
 pub(crate) use dispatch::{packed_routed_encoding, routed_decode_projection};
-pub(crate) use packed_metal::{dense_q8_matrix_tile, fused_q5_decode, q5_prefill_pair};
+pub(crate) use packed_metal::{dense_q8_matrix_tile, fused_q5_decode, ProjectionInput};
 pub(crate) use scalar_window::cuda_scalar_projections;
 #[cfg(all(feature = "metal", not(feature = "cuda")))]
 pub(crate) use scalar_window::has_scalar_projection_scope;
