@@ -130,19 +130,7 @@ impl<'a> HostScoreRow<'a> {
     }
 
     pub(super) fn best(&self) -> Result<(u32, f32), BackendFailure> {
-        let mut best = None;
-        for (index, &score) in self.0.iter().enumerate() {
-            if score == f32::NEG_INFINITY {
-                continue;
-            }
-            if !score.is_finite() {
-                return Err(invalid("non-finite score in the admitted vocabulary"));
-            }
-            if best.is_none_or(|(_, maximum)| score > maximum) {
-                best = Some((index as u32, score));
-            }
-        }
-        best.ok_or_else(|| invalid("no finite score in the admitted vocabulary"))
+        GreedyOutcome::best(self.0.iter().copied()).map_err(GreedyOutcome::failure)
     }
 
     pub(super) fn top_k_threshold(
@@ -339,6 +327,64 @@ pub(super) fn exclude_below(scores: &mut [f32], threshold: f32) {
     for score in scores {
         if *score < threshold {
             *score = f32::NEG_INFINITY;
+        }
+    }
+}
+
+/// Greedy selection over the admitted scores of one row, wherever it was
+/// evaluated. The rule is that of every host sampling step: negative
+/// infinity excludes a token, NaN or positive infinity among the admitted
+/// scores is an error, and otherwise the first of the largest admitted
+/// scores wins (`-0` equals `+0`). Scores a filter does not admit take no
+/// part, whatever their values, NaN and infinities included.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GreedyOutcome {
+    /// The selected token.
+    Token(u32),
+    /// An admitted score is NaN or positive infinity.
+    NonFinite,
+    /// Every admitted score is negative infinity.
+    Empty,
+}
+
+impl GreedyOutcome {
+    /// Reduces one token-addressable row, in ascending token order.
+    /// The caller checks that the row's token IDs fit in u32.
+    pub fn from_scores(scores: impl Iterator<Item = f32>) -> Self {
+        match Self::best(scores) {
+            Ok((token, _)) => Self::Token(token),
+            Err(outcome) => outcome,
+        }
+    }
+
+    fn best(scores: impl Iterator<Item = f32>) -> Result<(u32, f32), Self> {
+        let mut best = None;
+        for (index, score) in scores.enumerate() {
+            if score == f32::NEG_INFINITY {
+                continue;
+            }
+            if !score.is_finite() {
+                return Err(Self::NonFinite);
+            }
+            if best.is_none_or(|(_, maximum)| score > maximum) {
+                best = Some((index as u32, score));
+            }
+        }
+        best.ok_or(Self::Empty)
+    }
+
+    /// The token, or the failure host sampling reports for the same row.
+    pub fn token(self) -> Result<u32, BackendFailure> {
+        match self {
+            Self::Token(token) => Ok(token),
+            other => Err(other.failure()),
+        }
+    }
+
+    fn failure(self) -> BackendFailure {
+        match self {
+            Self::NonFinite => invalid("non-finite score in the admitted vocabulary"),
+            _ => invalid("no finite score in the admitted vocabulary"),
         }
     }
 }

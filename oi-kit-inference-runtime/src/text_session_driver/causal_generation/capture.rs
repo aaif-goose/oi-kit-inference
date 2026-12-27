@@ -1,7 +1,10 @@
 //! Local capture and intervention on the shared causal submission boundary.
 
 use oi_kit_inference_core::{
-    capture::{AdmittedCapturePlan, CaptureDeclarations, CaptureDiscovery, CaptureError},
+    capture::{
+        AdmittedCapturePlan, CaptureDeclarations, CaptureDiscovery, CaptureError,
+        CaptureTokenDomain,
+    },
     intervention::{AdmittedInterventionPlan, InterventionDiscovery, InterventionEstimator},
 };
 
@@ -183,7 +186,13 @@ impl<R: 'static, N> TextSessionDriver<R, N, CausalTextGeneration> {
             }
         }
         self.submit_local_observed(backend, domain, capture, 0, |session, observer| {
-            session.run_prefill(backend, Ok(prompt), Some(request), Some(observer))
+            session.run_prefill(
+                backend,
+                Ok(prompt),
+                Some(request),
+                Some(observer),
+                oi_kit_inference_core::backend::TextOutputRequest::Scores,
+            )
         })
     }
 
@@ -216,7 +225,12 @@ impl<R: 'static, N> TextSessionDriver<R, N, CausalTextGeneration> {
             )?;
         }
         self.submit_local_observed(backend, domain, capture, prediction, |session, observer| {
-            session.run_decode(backend, input, Some(observer))
+            session.run_decode(
+                backend,
+                input,
+                Some(observer),
+                oi_kit_inference_core::backend::TextOutputRequest::Scores,
+            )
         })
     }
 
@@ -229,8 +243,7 @@ impl<R: 'static, N> TextSessionDriver<R, N, CausalTextGeneration> {
         execute: impl FnOnce(
             &mut Self,
             &mut super::super::TextObserver<'_, B, N>,
-        )
-            -> Result<(super::super::RawTextSubmission<B, N>, bool), BackendFailure>,
+        ) -> Result<super::super::Forward<B, N>, BackendFailure>,
     ) -> Result<Output<B, N>, BackendFailure>
     where
         B: TextGenerationBackend<Error = BackendFailure>,
@@ -240,11 +253,7 @@ impl<R: 'static, N> TextSessionDriver<R, N, CausalTextGeneration> {
         let collector = local_collector::<B, N>(backend, domain)?;
         let mut observer =
             crate::text_session_driver::capture::local_text_capture(capture, collector, prediction);
-        let (submission, publish) = execute(self, &mut observer)?;
-        Ok(Submission {
-            output: N::publish_scores(submission.output, publish),
-            completion: submission.completion,
-        })
+        execute(self, &mut observer).map(super::super::Forward::publish)
     }
 }
 

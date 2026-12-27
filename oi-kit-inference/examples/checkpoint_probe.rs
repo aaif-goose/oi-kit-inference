@@ -949,8 +949,10 @@ fn run_probe(
 
 // A submission can publish a lazy score tensor. Force its evaluation inside
 // the timed region, before the observation path copies scores to the host.
-fn evaluate_logits(output: &oi_kit_inference_backend_mlx::native::MlxModelOutput) -> Result<()> {
-    let logits = output.logits().context("missing local logits")?;
+fn evaluate_logits(
+    output: &<LoadedSession as oi_kit_inference_core::BackendSession<MlxBackend<'static>>>::Output,
+) -> Result<()> {
+    let logits = output.scores().context("missing local logits")?;
     safemlx::transforms::eval([logits.as_array()])?;
     Ok(())
 }
@@ -958,7 +960,7 @@ fn evaluate_logits(output: &oi_kit_inference_backend_mlx::native::MlxModelOutput
 fn copy_logits(
     session: &LoadedSession,
     backend: &MlxBackend<'static>,
-    output: &oi_kit_inference_backend_mlx::native::MlxModelOutput,
+    output: &<LoadedSession as oi_kit_inference_core::BackendSession<MlxBackend<'static>>>::Output,
 ) -> Result<(Vec<f32>, usize)> {
     let observations = session.observe_output(backend, output)?;
     let tensor = match observations.get(oi_kit_inference_core::MODEL_LOGITS_OBSERVATION_PATH) {

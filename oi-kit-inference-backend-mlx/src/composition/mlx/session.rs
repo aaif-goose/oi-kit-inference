@@ -33,9 +33,7 @@ mod text_snapshot;
 pub(super) use crate::backend::submission_recovery as recovery;
 
 pub use model_session::MlxSessionMechanisms;
-pub use output_completion::{
-    MlxModelOutput, MlxSessionCompletion, MlxTextCompletion, MlxTextToken,
-};
+pub use output_completion::{MlxSessionCompletion, MlxTextCompletion, MlxTextToken};
 
 use observation::observe_tensor;
 use output_completion::MlxSessionCompletionKind;

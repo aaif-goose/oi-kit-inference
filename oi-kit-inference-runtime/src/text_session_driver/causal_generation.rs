@@ -13,10 +13,9 @@ use crate::{
 };
 use oi_kit_inference_core::{
     backend::{
-        CausalTextGeneration, CausalTextSession, NativeTextValues, TextOperationDriver,
-        TextSamplingNative,
+        CausalTextGeneration, CausalTextSession, NativeTextValues, SampleInput,
+        TextOperationDriver, TextSamplingNative, TokenSamplingDecision,
     },
-    capture::CaptureTokenDomain,
     execution_control::ControlSupport,
     BackendFailure, BackendFailureKind, ModelRuntime, Submission, TextGenerationBackend,
     TextGenerationConfig, TextOperationError, TextOperationKind,
@@ -264,14 +263,17 @@ impl<B: LocalCausalBackend> TextOperationDriver<B> for LocalCausalSession<B> {
             &self.resources().model,
             backend,
             submission,
-            |scores, _| {
-                let sample = HostSample::select(
-                    &state.sampling.sampler,
-                    HostScores::from_row(scores)?,
-                    filter,
-                    state.sampling.temperature,
-                    random.as_mut(),
-                )?;
+            |input, _| {
+                let sample = match input {
+                    SampleInput::Greedy(token) => HostSample::greedy(token),
+                    SampleInput::Row(scores) => HostSample::select(
+                        &state.sampling.sampler,
+                        HostScores::from_row(scores)?,
+                        filter,
+                        state.sampling.temperature,
+                        random.as_mut(),
+                    )?,
+                };
                 let token = sample.token;
                 selected = Some(sample);
                 Ok(token)
@@ -687,18 +689,27 @@ impl<B: LocalCausalBackend>
         &mut self,
         backend: &B,
         prompt: TextPromptFor<B>,
-        domain: Option<CaptureTokenDomain<'_>>,
+        decision: &TokenSamplingDecision<'_>,
         state: &mut CausalRequest<B>,
     ) -> Result<Output<B, B>, TextOperationError<BackendFailure>> {
         state.require_committed()?;
         #[cfg(feature = "tensor-capture")]
         if let Some(capture) = state.capture.as_mut() {
             return self
-                .submit_local_capture_prefill(backend, prompt, domain, capture, true)
+                .submit_local_capture_prefill(
+                    backend,
+                    prompt,
+                    decision.capture_domain(),
+                    capture,
+                    true,
+                )
                 .map_err(TextOperationError::Backend);
         }
-        let _ = domain;
-        self.advance_prefill(backend, Ok(prompt))
+        let request = state
+            .sampling
+            .sampler
+            .output_request(decision.filter(), state.sampling.temperature);
+        self.advance_prefill(backend, Ok(prompt), request)
             .map_err(TextOperationError::Backend)
     }
 
@@ -706,7 +717,7 @@ impl<B: LocalCausalBackend>
         &mut self,
         backend: &B,
         token: <B as TextGenerationBackend>::Token,
-        domain: Option<CaptureTokenDomain<'_>>,
+        decision: &TokenSamplingDecision<'_>,
         state: &mut CausalRequest<B>,
     ) -> Result<Output<B, B>, TextOperationError<BackendFailure>> {
         state.require_committed()?;
@@ -717,14 +728,17 @@ impl<B: LocalCausalBackend>
                 .submit_local_capture_decode(
                     backend,
                     input,
-                    domain,
+                    decision.capture_domain(),
                     state.sampling.next_prediction,
                     capture,
                 )
                 .map_err(TextOperationError::Backend);
         }
-        let _ = domain;
-        self.advance_decode(backend, input)
+        let request = state
+            .sampling
+            .sampler
+            .output_request(decision.filter(), state.sampling.temperature);
+        self.advance_decode(backend, input, request)
             .map_err(TextOperationError::Backend)
     }
 }

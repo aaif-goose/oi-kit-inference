@@ -37,6 +37,7 @@ impl<Dispatch> TextSnapshotNative for MlxBackend<'_, Dispatch> {
     }
     fn copy_token(backend: &Self, token: &MlxTextToken) -> Result<MlxTextToken, Error> {
         Ok(MlxTextToken {
+            observed: Default::default(),
             value: copy_array(&token.value, backend.stream())?,
             stream: backend.stream().clone(),
             owner: std::rc::Rc::clone(&token.owner),

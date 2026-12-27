@@ -17,7 +17,7 @@ pub mod structural;
 pub use inspection::{inspection_mechanisms, inspection_media_features};
 #[cfg(any(feature = "image", feature = "audio"))]
 pub use processor::MlxMediaInputLowering;
+pub use session::MlxSessionCompletion;
 pub use session::MlxSessionMechanisms;
-pub use session::{MlxModelOutput, MlxSessionCompletion};
 
 pub(crate) use crate::backend::{error::Error, MlxBackend, MlxCompletion, MlxDistributedSession};

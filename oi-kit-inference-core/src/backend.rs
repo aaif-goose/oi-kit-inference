@@ -2169,6 +2169,71 @@ impl TokenFilterController for FixedTokenFilter {
     }
 }
 
+/// Result required by the consumer before the forward starts. A producer
+/// may return a superset of the requested scores. Greedy selection permits
+/// falling back to the final score row, never discarding a required row.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TextOutputRequest {
+    /// Preserve all rows for verification, refinement or observation.
+    Scores,
+    /// Only the last prediction will be consumed.
+    LastRow,
+    /// Only the first largest token of the final row is required. The
+    /// prefix is clipped to the actual output width.
+    Greedy {
+        /// Number of leading token IDs allowed by the decision.
+        admitted: std::num::NonZeroUsize,
+    },
+}
+
+/// Rank-local output attached to its own submission, including any pending
+/// readback. A discarded selection must retain resources until safe release.
+#[derive(Debug, Clone)]
+pub enum TextReadout<T, G> {
+    /// A score tensor.
+    Scores(T),
+    /// A native selection or its pending result.
+    Greedy(G),
+    /// This rank does not publish an output.
+    Absent,
+}
+
+impl<T, G> TextReadout<T, G> {
+    /// Takes the published scores for a score-producing invocation.
+    pub fn into_scores(self) -> Option<T> {
+        match self {
+            Self::Scores(scores) => Some(scores),
+            _ => None,
+        }
+    }
+
+    /// Borrows a published score tensor when present.
+    pub fn scores(&self) -> Option<&T> {
+        match self {
+            Self::Scores(scores) => Some(scores),
+            _ => None,
+        }
+    }
+}
+
+/// Input to the portable sampling and commitment step.
+pub enum SampleInput<R, S> {
+    /// Score processing is still required.
+    Row(R),
+    /// Selection is complete or enqueued on the native queue.
+    Greedy(S),
+}
+
+impl<R, S> SampleInput<R, S> {
+    /// Extracts scores for a consumer that requires the row.
+    pub fn row(self) -> Option<R> {
+        match self {
+            Self::Row(row) => Some(row),
+            Self::Greedy(_) => None,
+        }
+    }
+}
+
 /// Causal submissions owned by an installed text session.
 pub trait CausalTextSession<B: BackendProvider, Prompt, Token, State>: BackendSession<B> {
     /// Submits native causal prompt work using the selected session.
@@ -2176,7 +2241,7 @@ pub trait CausalTextSession<B: BackendProvider, Prompt, Token, State>: BackendSe
         &mut self,
         _backend: &B,
         _prompt: Prompt,
-        _domain: Option<crate::capture::CaptureTokenDomain<'_>>,
+        _decision: &TokenSamplingDecision<'_>,
         _state: &mut State,
     ) -> Result<SessionSubmission<B, Self>, TextOperationError<B::Error>> {
         Err(TextOperationPolicyError::UnsupportedCausalSubmission.into())
@@ -2187,7 +2252,7 @@ pub trait CausalTextSession<B: BackendProvider, Prompt, Token, State>: BackendSe
         &mut self,
         _backend: &B,
         _token: Token,
-        _domain: Option<crate::capture::CaptureTokenDomain<'_>>,
+        _decision: &TokenSamplingDecision<'_>,
         _state: &mut State,
     ) -> Result<SessionSubmission<B, Self>, TextOperationError<B::Error>> {
         Err(TextOperationPolicyError::UnsupportedCausalSubmission.into())
@@ -3105,6 +3170,31 @@ pub trait TextSessionNative<B: BackendProvider>:
         ))
     }
 
+    /// Enqueues selection under the live forward scope, before sealing
+    /// completion and validation. Only the publishing rank receives this
+    /// request. Respect the admitted prefix and the exact greedy arithmetic
+    /// of the sampling mechanism. Return None to use ordinary score sampling.
+    fn prepare_greedy(
+        _scores: &<Self::TextValues as NativeTextValues>::Scores,
+        _admitted: usize,
+        _context: &<Self::TextValues as NativeTextValues>::Context,
+    ) -> Result<Option<Self::Output>, B::Error> {
+        Ok(None)
+    }
+
+    /// Queues readback of a native word returned by the corresponding
+    /// neural backend's greedy projection. Backends providing that
+    /// specialization must also supply this operation.
+    fn read_greedy_projection(
+        _word: &<Self::TextValues as NativeTextValues>::Scores,
+        _context: &<Self::TextValues as NativeTextValues>::Context,
+    ) -> Result<Self::Output, BackendFailure> {
+        Err(BackendFailure::new(
+            crate::BackendFailureKind::Unsupported,
+            std::io::Error::other("missing native greedy projection reader"),
+        ))
+    }
+
     /// Publishes scores on the selected output rank.
     fn publish_scores(
         scores: <Self::TextValues as NativeTextValues>::Scores,
@@ -3411,11 +3501,12 @@ pub trait TextSamplingNative<B: TextGenerationBackend>: TextSessionNative<B> {
     /// adapter establishes safe readback here before its score-row method runs.
     fn begin_sampling(completion: &Self::Completion) -> Result<Self::SamplingScope, B::Error>;
 
-    /// Returns the final physical score row when the backend owns the submitted output.
-    fn last_score_row(
-        output: &Self::Output,
+    /// Resolves the exact submission's selection or provides its last row.
+    /// Errors enter the same rank agreement as ordinary selection failures.
+    fn sample_input(
+        output: Self::Output,
         context: &<Self::TextValues as NativeTextValues>::Context,
-    ) -> Result<Option<Self::ScoreRow>, B::Error>;
+    ) -> Result<Option<SampleInput<Self::ScoreRow, Self::Sample>>, B::Error>;
 
     /// Observes the realized collective coordinates without submitting work.
     fn sampling_group_coordinates(
@@ -3572,6 +3663,7 @@ where
         TextOperationError<B::Error>,
     > {
         if S::text_operation_kind(self, &input, state) != TextOperationKind::CausalDecision {
+            let _phase = crate::performance::phase(crate::performance::Phase::Refinement);
             return S::submit_specialized_text_operation(
                 self,
                 input,
@@ -3586,13 +3678,14 @@ where
         let (backend, session) = self.parts_mut();
         let submission = match input {
             PendingTextInput::Prefill(prompt) => {
-                session.submit_causal_prefill(backend, prompt, decision.capture_domain(), state)
+                session.submit_causal_prefill(backend, prompt, decision, state)
             }
             PendingTextInput::Decode(token) => {
-                session.submit_causal_decode(backend, token, decision.capture_domain(), state)
+                session.submit_causal_decode(backend, token, decision, state)
             }
             PendingTextInput::Continue => session.submit_causal_continuation(backend, state),
         }?;
+        let _phase = crate::performance::phase(crate::performance::Phase::Sampling);
         let sampled =
             session.sample_causal_submission(backend, submission, decision.filter(), state)?;
         Ok(Submission {

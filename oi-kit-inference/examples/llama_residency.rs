@@ -162,7 +162,7 @@ fn main() -> anyhow::Result<()> {
     let mut logits = session
         .prefill(&backend, TextPromptView::new(&prompt_parts).into())?
         .wait()?
-        .into_logits()
+        .into_scores()
         .expect("replicated model session returns logits");
     stream.synchronize()?;
     let repeated_prefill = repeated_prefill_started.elapsed();
@@ -178,7 +178,7 @@ fn main() -> anyhow::Result<()> {
         logits = session
             .decode(&backend, token)?
             .wait()?
-            .into_logits()
+            .into_scores()
             .expect("replicated model session returns logits");
         stream.synchronize()?;
     }

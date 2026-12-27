@@ -566,6 +566,7 @@ where
         state: &mut super::TextRequestFor<B>,
         sampling: SnapshotSamplingFor<B>,
     ) {
+        state.commit_history = false;
         state.sampling = sampling;
     }
     fn assemble_generation_state(
@@ -573,6 +574,7 @@ where
         #[cfg(feature = "tensor-capture")] capture: Option<CaptureSession>,
     ) -> super::TextRequestFor<B> {
         super::TextRequestState {
+            commit_history: false,
             sampling,
             #[cfg(feature = "tensor-capture")]
             capture,

@@ -100,9 +100,9 @@ pub(super) fn materialize_recipe(
 }
 
 pub(super) fn logits(
-    output: oi_kit_inference_backend_mlx::native::MlxModelOutput,
+    output: <MlxSessionMechanisms as TextSessionNative<TextBackend>>::Output,
 ) -> Option<NativeTensor> {
-    output.into_logits()
+    output.into_scores()
 }
 
 #[cfg(feature = "distributed")]

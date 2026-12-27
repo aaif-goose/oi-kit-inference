@@ -1,10 +1,15 @@
-//! Native score readback and completion handoff for host sampling.
+//! Native token reduction, score readback and completion handoff.
 
 use std::convert::Infallible;
 
+use candle_core::{CpuStorage, DType, Storage};
+
 use oi_kit_inference_core::{
-    backend::TextSamplingNative, eager_completion::EagerCompletion, BackendFailure, Submission,
-    SubmissionLease,
+    backend::{SampleInput, TextReadout, TextSamplingNative},
+    eager_completion::EagerCompletion,
+    performance,
+    sampling::host::GreedyOutcome,
+    BackendFailure, Submission, SubmissionLease,
 };
 use oi_kit_inference_nn::{Index, Tensor};
 
@@ -23,14 +28,15 @@ impl TextSamplingNative<CandleContext> for CandleContext {
     fn begin_sampling(_: &Self::SamplingCompletion) -> Result<(), BackendFailure> {
         Ok(())
     }
-    fn last_score_row(
-        output: &Option<CandleTensor>,
+    fn sample_input(
+        output: Self::Output,
         context: &Self,
-    ) -> Result<Option<Vec<f32>>, BackendFailure> {
-        output
-            .as_ref()
-            .map(|scores| score_row(scores, -1, context))
-            .transpose()
+    ) -> Result<Option<SampleInput<Self::ScoreRow, Self::Sample>>, BackendFailure> {
+        Ok(match output {
+            TextReadout::Scores(scores) => Some(SampleInput::Row(score_row(&scores, -1, context)?)),
+            TextReadout::Greedy(outcome) => Some(SampleInput::Greedy(outcome.token()?)),
+            TextReadout::Absent => None,
+        })
     }
     fn sampling_group_coordinates(group: &Infallible) -> (usize, usize) {
         match *group {}
@@ -129,6 +135,8 @@ impl oi_kit_inference_core::backend::local_text::HostCausalVerification for Cand
     }
 }
 
+/// Read only the chosen row. A narrowed Candle view can retain a much
+/// larger backing store, and to_vec1 copies the complete store on a GPU.
 fn score_row(
     scores: &CandleTensor,
     position: i32,
@@ -143,8 +151,79 @@ fn score_row(
             ))
         }
     };
-    scores
+    let row = scores
         .index(axes, context)
-        .and_then(|row| row.to_f32_vec(context))
-        .map_err(BackendFailure::from_error)
+        .map_err(BackendFailure::from_error)?;
+    let row = if !row.value.device().is_cpu()
+        && row.value.dtype() == DType::F32
+        && row.value.elem_count() < scores.value.elem_count()
+    {
+        row.independent_copy().map_err(BackendFailure::from_error)?
+    } else {
+        row
+    };
+    performance::implementation("candle.score_row");
+    row.to_f32_vec(context).map_err(BackendFailure::from_error)
+}
+
+/// Only a final row is reduced. Clamp before widening so padding, including
+/// NaNs, never participates. The caller retains the forward's lease and
+/// state root through readback and the subsequent queue error check.
+pub(crate) fn greedy(
+    scores: &CandleTensor,
+    admitted: usize,
+    context: &CandleContext,
+) -> Result<Option<GreedyOutcome>, BackendFailure> {
+    let (row, width) = match *scores.value.dims() {
+        [1, width] => (0, width),
+        [1, rows, width] if rows > 0 => (rows - 1, width),
+        _ => return Ok(None),
+    };
+    let width = width.min(admitted);
+    if width == 0 || !matches!(scores.value.dtype(), DType::F32 | DType::F16 | DType::BF16) {
+        return Ok(None);
+    }
+    context.validate_tensor_device(scores)?;
+    let values = (|| {
+        let row = match scores.value.rank() {
+            2 => scores.value.as_ref().clone(),
+            _ => scores.value.narrow(1, row, 1)?.squeeze(1)?,
+        };
+        row.narrow(1, 0, width)
+    })()
+    .map_err(BackendFailure::from_error)?;
+    if values.device().is_cpu() {
+        let (storage, layout) = values.storage_and_layout();
+        let Some((start, end)) = layout.contiguous_offsets() else {
+            return Ok(None);
+        };
+        performance::implementation("candle.cpu.greedy_borrowed");
+        return Ok(Some(match &*storage {
+            Storage::Cpu(CpuStorage::F32(v)) => {
+                GreedyOutcome::from_scores(v[start..end].iter().copied())
+            }
+            Storage::Cpu(CpuStorage::BF16(v)) => {
+                GreedyOutcome::from_scores(v[start..end].iter().map(|x| x.to_f32()))
+            }
+            Storage::Cpu(CpuStorage::F16(v)) => {
+                GreedyOutcome::from_scores(v[start..end].iter().map(|x| x.to_f32()))
+            }
+            _ => return Ok(None),
+        }));
+    }
+    #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
+    {
+        let word = values
+            .to_dtype(DType::F32)
+            .and_then(|row| crate::row_kernels::greedy(&row, context))
+            .map_err(BackendFailure::from_error)?;
+        performance::implementation("candle.greedy_row");
+        Ok(Some(match word {
+            u32::MAX => GreedyOutcome::Empty,
+            0xffff_fffe => GreedyOutcome::NonFinite,
+            id => GreedyOutcome::Token(id),
+        }))
+    }
+    #[cfg(not(any(feature = "cuda", all(feature = "metal", target_os = "macos"))))]
+    Ok(None)
 }

@@ -243,12 +243,22 @@ impl<B: LocalCausalBackend> LocalCausalSession<B> {
                     capture,
                 )?
             } else {
-                session.advance_decode(backend, input)?
+                session.advance_decode(
+                    backend,
+                    input,
+                    oi_kit_inference_core::backend::TextOutputRequest::LastRow,
+                )?
             };
             #[cfg(not(feature = "tensor-capture"))]
-            let submission = session.advance_decode(backend, input)?;
+            let submission = session.advance_decode(
+                backend,
+                input,
+                oi_kit_inference_core::backend::TextOutputRequest::LastRow,
+            )?;
             let output = submission.wait()?;
-            let row = B::last_score_row(&output, queue)?.ok_or_else(outcome)?;
+            let row = B::sample_input(output, queue)?
+                .and_then(oi_kit_inference_core::backend::SampleInput::row)
+                .ok_or_else(outcome)?;
             shared.tail_scores = Some(HostScores::from_row(row)?);
         }
         Ok(Submission {

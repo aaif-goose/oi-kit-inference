@@ -2,7 +2,7 @@
 
 use super::*;
 use oi_kit_inference_core::backend::{
-    read_sampled_token_exchange, sampled_token_exchange_row, SampledTokenContribution,
+    read_sampled_token_exchange, sampled_token_exchange_row, SampledTokenContribution, TextReadout,
     UndeliveredSamplingFailure,
 };
 use oi_kit_inference_core::communication::{
@@ -10,23 +10,84 @@ use oi_kit_inference_core::communication::{
 };
 use oi_kit_inference_core::BackendFailure;
 
-pub(super) fn last_score_row(
-    output: &MlxModelOutput,
+use oi_kit_inference_core::performance;
+
+pub(super) fn last_row(scores: &Array, stream: &Stream) -> Result<Array, Exception> {
+    match scores.shape() {
+        [_, sequence, _] if *sequence > 0 => scores.try_index_device((.., -1, ..), stream),
+        _ => Ok(scores.clone()),
+    }
+}
+
+/// Builds only lazy operations here. Both the winning index and invalid-row
+/// status travel in the same word. Prefix slicing precedes every reduction.
+pub(super) fn prepare_greedy(
+    scores: &Array,
+    admitted: usize,
     stream: &Stream,
-) -> Result<Option<MlxTensor>, Error> {
-    output
-        .logits()
-        .map(|logits| {
-            let array = logits.as_array();
-            match array.shape() {
-                [_, sequence, _] if *sequence > 0 => array
-                    .try_index_device((.., -1, ..), stream)
-                    .map(MlxTensor::from_array)
-                    .map_err(Into::into),
-                _ => Ok(logits.clone()),
+) -> Result<Option<TextReadout<MlxTensor, MlxTensor>>, Error> {
+    let row = last_row(scores, stream)?;
+    let [1, width] = *row.shape() else {
+        return Ok(None);
+    };
+    if width <= 0
+        || !matches!(
+            row.dtype(),
+            Dtype::Float32 | Dtype::Float16 | Dtype::Bfloat16
+        )
+    {
+        return Ok(None);
+    }
+    let row = if admitted < width as usize {
+        row.try_index_device((.., ..admitted as i32), stream)?
+    } else {
+        row
+    };
+    let token = reduce(&row, stream)?;
+    Ok(Some(TextReadout::Greedy(MlxTensor::from_array(token))))
+}
+
+fn reduce(row: &Array, stream: &Stream) -> Result<Array, Exception> {
+    #[cfg(feature = "metal")]
+    if stream.get_device()?.get_type()? == safemlx::DeviceType::Gpu {
+        use safemlx::fast::{CustomKernelConfig, MetalKernel};
+        use std::cell::RefCell;
+        thread_local! {
+            static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
+        }
+        performance::implementation("mlx.metal.greedy");
+        let config = CustomKernelConfig::new()
+            .with_grid([512, 1, 1])
+            .with_thread_group([512, 1, 1])
+            .with_output_arg([1], Dtype::Uint32);
+        return KERNEL.with(|cell| {
+            if cell.borrow().is_none() {
+                *cell.borrow_mut() = Some(MetalKernel::new(
+                    "greedy_prefix",
+                    ["row"],
+                    ["token"],
+                    include_str!("greedy.metal"),
+                    "",
+                    false,
+                    false,
+                )?);
             }
-        })
-        .transpose()
+            cell.borrow()
+                .as_ref()
+                .expect("initialized greedy kernel")
+                .apply_one_device([row], &config, stream)
+        });
+    }
+    performance::implementation("mlx.greedy");
+    let best = safemlx::argmax_axis!(row, -1, stream = stream)?;
+    let invalid = row
+        .is_nan(stream)?
+        .logical_or(&row.is_pos_inf(stream)?, stream)?
+        .any(false, stream)?;
+    let empty = row.is_neg_inf(stream)?.all(false, stream)?;
+    let word = |x: u32| Array::from_slice(&[x], &[1]);
+    let valid = safemlx::ops::r#where(empty, word(u32::MAX), best, stream)?;
+    safemlx::ops::r#where(invalid, word(u32::MAX - 1), valid, stream)
 }
 
 pub(super) fn exchange_sampled_token(
@@ -114,10 +175,13 @@ pub(super) fn finish_sampling(
     token: Result<MlxTensor, Error>,
     stream: &Stream,
 ) -> Result<Submission<MlxTextToken, MlxTextCompletion>, Error> {
-    let submitted = token.and_then(|token| MlxCompletion::submission(token.into_array()));
+    let submitted = token.and_then(|token| {
+        MlxCompletion::submission_retaining(token.into_array(), model.validation_roots().cloned())
+    });
     let (sampled, recovery) = scope.finish(submitted, true)?;
     Ok(Submission {
         output: MlxTextToken {
+            observed: Default::default(),
             value: sampled.output,
             stream: stream.clone(),
             owner: std::rc::Rc::clone(model.owner()),

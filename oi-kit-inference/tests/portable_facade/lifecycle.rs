@@ -154,7 +154,7 @@ impl oi_kit_inference_core::backend::CausalTextSession<StatefulBackend, Vec<u32>
         &mut self,
         backend: &StatefulBackend,
         prompt: Vec<u32>,
-        _: Option<oi_kit_inference_core::capture::CaptureTokenDomain<'_>>,
+        _: &oi_kit_inference_core::backend::TokenSamplingDecision<'_>,
         _: &mut (),
     ) -> Result<
         oi_kit_inference_core::backend::SessionSubmission<StatefulBackend, Self>,
@@ -168,7 +168,7 @@ impl oi_kit_inference_core::backend::CausalTextSession<StatefulBackend, Vec<u32>
         &mut self,
         backend: &StatefulBackend,
         token: Token,
-        _: Option<oi_kit_inference_core::capture::CaptureTokenDomain<'_>>,
+        _: &oi_kit_inference_core::backend::TokenSamplingDecision<'_>,
         _: &mut (),
     ) -> Result<
         oi_kit_inference_core::backend::SessionSubmission<StatefulBackend, Self>,

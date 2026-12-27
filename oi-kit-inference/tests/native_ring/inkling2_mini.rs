@@ -114,7 +114,7 @@ fn scores(checkpoint: &Path, fixture: &Fixture, rank: Option<ParallelRankTopolog
     let mut output = runtime.prefill(prompt).unwrap().wait().unwrap();
     let mut scores = Vec::with_capacity((1 + fixture.decode.len()) * VOCABULARY);
     for token in fixture.decode.iter().copied().map(Some).chain([None]) {
-        let logits = output.into_logits();
+        let logits = output.into_scores();
         if rank.is_some_and(|rank| rank.global_rank() != publishing_rank(rank.topology())) {
             assert!(logits.is_none(), "a non-publishing rank returned scores");
         } else {

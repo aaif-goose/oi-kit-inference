@@ -16,6 +16,40 @@ pub enum TextSampler {
 }
 
 impl TextSampler {
+    /// Truncation preserves the first maximum. A prefix filter can be
+    /// applied by narrowing the row before reduction. All other masks and
+    /// active penalties require the original scores.
+    pub(crate) fn output_request(
+        &self,
+        filter: &TokenFilter,
+        temperature: f32,
+    ) -> oi_kit_inference_core::backend::TextOutputRequest {
+        use oi_kit_inference_core::backend::TextOutputRequest::{Greedy, LastRow};
+        let Self::Standard(sampler) = self else {
+            return LastRow;
+        };
+        let penalties = sampler.penalty_config();
+        if temperature != 0.0
+            || sampler.min_p > 1.0
+            || (!penalties.is_identity()
+                && penalties.repeat_last_n != 0
+                && !sampler.generated_tokens().is_empty())
+        {
+            return LastRow;
+        }
+        let count = match filter.allowed_mask() {
+            None => usize::MAX,
+            Some(mask) => {
+                let prefix = mask.iter().position(|v| !v).unwrap_or(mask.len());
+                if mask[prefix..].iter().any(|v| *v) {
+                    return LastRow;
+                }
+                prefix
+            }
+        };
+        std::num::NonZeroUsize::new(count).map_or(LastRow, |admitted| Greedy { admitted })
+    }
+
     pub(crate) fn requires_positive_temperature(&self) -> bool {
         matches!(self, Self::MirostatV2(_))
     }

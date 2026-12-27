@@ -251,7 +251,7 @@ fn run_cases(device: DeviceType, families: Vec<(&str, tempfile::TempDir)>) {
                     )
                     .unwrap();
                 let output = runtime.prefill(prompt).unwrap().wait().unwrap();
-                let reference = values(output.logits().unwrap());
+                let reference = values(output.scores().unwrap());
                 drop(output);
                 assert!(
                     <_ as GenerationForecastSession<_>>::loaded_memory_profile(&runtime)
@@ -267,7 +267,7 @@ fn run_cases(device: DeviceType, families: Vec<(&str, tempfile::TempDir)>) {
                         .unwrap()
                         .wait()
                         .unwrap();
-                    decode_reference.push(values(output.logits().unwrap()));
+                    decode_reference.push(values(output.scores().unwrap()));
                 }
                 for chunk in [1, 2, 3, 4, 32] {
                     runtime.reset().unwrap();
@@ -339,15 +339,15 @@ fn run_cases(device: DeviceType, families: Vec<(&str, tempfile::TempDir)>) {
                             .unwrap();
                     }
                     let output = runtime.prefill(prompt).unwrap().wait().unwrap();
-                    assert_eq!(output.logits().unwrap().as_array().shape(), &[1, 64]);
-                    assert_close(&values(output.logits().unwrap()), &reference);
+                    assert_eq!(output.scores().unwrap().as_array().shape(), &[1, 64]);
+                    assert_close(&values(output.scores().unwrap()), &reference);
                     for (token, expected) in [5_u32, 8, 13].into_iter().zip(&decode_reference) {
                         let output = runtime
                             .decode(Array::from_slice(&[token], &[1, 1]))
                             .unwrap()
                             .wait()
                             .unwrap();
-                        assert_close(&values(output.logits().unwrap()), expected);
+                        assert_close(&values(output.scores().unwrap()), expected);
                     }
                 }
                 runtime.reset().unwrap();
@@ -585,7 +585,7 @@ fn released_checkpoint_chunked_prefill_and_cached_decode_match_reference() {
         .unwrap()
         {}
         let output = runtime.prefill(prompt).unwrap().wait().unwrap();
-        let mut actual = vec![values(output.logits().unwrap())];
+        let mut actual = vec![values(output.scores().unwrap())];
         drop(output);
         for token in &decode {
             let output = runtime
@@ -593,7 +593,7 @@ fn released_checkpoint_chunked_prefill_and_cached_decode_match_reference() {
                 .unwrap()
                 .wait()
                 .unwrap();
-            actual.push(values(output.logits().unwrap()));
+            actual.push(values(output.scores().unwrap()));
         }
         let mut maximum = 0.0_f32;
         for (actual, expected) in actual.iter().zip(&expected) {

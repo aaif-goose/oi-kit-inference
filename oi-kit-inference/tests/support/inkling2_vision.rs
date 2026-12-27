@@ -139,7 +139,7 @@ pub fn acceptance(
     let mut output = runtime.prefill(prompt).unwrap().wait().unwrap();
     let mut actual = Vec::with_capacity((1 + decode.len()) * vocab);
     for token in decode.iter().copied().map(Some).chain([None]) {
-        let logits = output.into_logits();
+        let logits = output.into_scores();
         if publishes_scores {
             actual.extend(row(logits.unwrap().as_array()));
         } else {

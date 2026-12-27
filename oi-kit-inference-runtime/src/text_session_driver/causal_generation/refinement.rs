@@ -192,6 +192,9 @@ impl<R: 'static, N> TextSessionDriver<R, N, CausalTextGeneration> {
             > + oi_kit_inference_core::backend::TextTransactionMechanisms<Error = BackendFailure>,
         R: DerefMut<Target = TextSessionResourcesFor<B, N>>,
     {
+        let _phase = oi_kit_inference_core::performance::phase(
+            oi_kit_inference_core::performance::Phase::Refinement,
+        );
         let local =
             state.sampling.refinement.as_mut().ok_or_else(|| {
                 BackendFailure::from_error(TextOperationPolicyError::OutcomeMismatch)
@@ -276,9 +279,11 @@ impl<R: 'static, N> TextSessionDriver<R, N, CausalTextGeneration> {
                 }
                 let scores = if block.needs_context_seed(local.declaration.seed_first) {
                     let published = N::publish_scores(submission, true);
-                    let row = N::last_score_row(&published, context)?.ok_or_else(|| {
-                        BackendFailure::from_error(TextOperationPolicyError::OutcomeMismatch)
-                    })?;
+                    let row = N::sample_input(published, context)?
+                        .and_then(oi_kit_inference_core::backend::SampleInput::row)
+                        .ok_or_else(|| {
+                            BackendFailure::from_error(TextOperationPolicyError::OutcomeMismatch)
+                        })?;
                     Some(ScoreMatrix::new(
                         row,
                         [1, geometry.vocabulary_size.get() as usize],

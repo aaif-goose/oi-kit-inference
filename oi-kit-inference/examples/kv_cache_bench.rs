@@ -171,14 +171,17 @@ fn sample(args: &Args, backend: &str, ids: &[u32], compression: KvCompression) -
                 [],
                 []
             ),
-            |x: Option<CandleTensor>| -> Result<Vec<f32>> {
-                Ok(x.context("no logits")?.to_f32_vec(&queue)?)
+            |x: <CandleContext as oi_kit_inference_core::backend::TextSessionNative<
+                CandleContext,
+            >>::Output|
+             -> Result<Vec<f32>> {
+                Ok(x.into_scores().context("no logits")?.to_f32_vec(&queue)?)
             }
         )
     } else {
         use oi_kit_inference_backend_mlx::{
             backend::{runtime::media::input::token_ids_part, MlxBackend},
-            native::{MlxModelOutput, MlxSessionMechanisms},
+            native::MlxSessionMechanisms,
             MlxBackendFactory,
         };
         use oi_kit_inference_core::backend::TextSessionNative;
@@ -192,8 +195,8 @@ fn sample(args: &Args, backend: &str, ids: &[u32], compression: KvCompression) -
             runtime,
             |s: &[u32]| Ok::<_, anyhow::Error>(safemlx::Array::from_slice(s, &[1, s.len() as i32])),
             |t| token_ids_part(&t),
-            |x: MlxModelOutput| -> Result<Vec<f32>> {
-                Ok(x.into_logits().context("no logits")?.to_f32_vec(&queue)?)
+            |x: <MlxSessionMechanisms as TextSessionNative<MlxBackend<'static>>>::Output| -> Result<Vec<f32>> {
+                Ok(x.into_scores().context("no logits")?.to_f32_vec(&queue)?)
             }
         )
     }

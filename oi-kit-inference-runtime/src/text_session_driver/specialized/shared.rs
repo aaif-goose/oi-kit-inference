@@ -337,18 +337,20 @@ where
             B::shared_context(backend, None),
         )?;
         let submission = session.retain_scores(backend, scores)?;
-        let sampled = crate::text_session_driver::causal::sample_causal_scores::<B, N>(
-            &session.resources().model,
-            backend,
-            Submission {
-                output: N::publish_scores(submission.output, true),
-                completion: submission.completion,
-            },
-            decision.filter(),
-            &mut state.sampling.sampler,
-            state.sampling.prng.as_mut(),
-            state.sampling.temperature,
-        )?;
+        let (sampled, commit_history) =
+            crate::text_session_driver::causal::sample_causal_scores::<B, N>(
+                &session.resources().model,
+                backend,
+                Submission {
+                    output: N::publish_scores(submission.output, true),
+                    completion: submission.completion,
+                },
+                decision.filter(),
+                &mut state.sampling.sampler,
+                state.sampling.prng.as_mut(),
+                state.sampling.temperature,
+            )?;
+        state.commit_history = commit_history;
         let frontier = shared_state::<B>(state);
         crate::text_session_driver::causal::advance_sample(frontier.prediction, frontier.capture)
             .map_err(oi_kit_inference_core::BackendFailure::from_error)?;

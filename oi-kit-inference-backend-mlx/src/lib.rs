@@ -45,7 +45,7 @@ pub mod native {
     };
     pub use crate::composition::mlx::speculative::MlxAssistantBinder;
     pub use crate::composition::mlx::{
-        inspection_media_features, MlxModelOutput, MlxSessionCompletion, MlxSessionMechanisms,
+        inspection_media_features, MlxSessionCompletion, MlxSessionMechanisms,
     };
 
     /// Constructs an MLX backend from explicitly selected native streams.

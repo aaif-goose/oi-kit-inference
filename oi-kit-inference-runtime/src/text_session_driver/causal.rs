@@ -8,8 +8,11 @@ use oi_kit_inference_core::{backend::TextTransactionMechanisms, sampling::Sampli
 use std::ops::DerefMut;
 
 use oi_kit_inference_core::{
-    backend::{CausalTextSession, NativeTextValues, TextSamplingNative},
-    capture::{CaptureError, CapturePhase, CaptureTensorOperations, CaptureTokenDomain},
+    backend::{
+        CausalTextSession, NativeTextValues, SampleInput, TextOutputRequest, TextSamplingNative,
+        TokenSamplingDecision,
+    },
+    capture::{CaptureError, CapturePhase, CaptureTensorOperations},
     BackendError, BackendProvider, ModelRuntime, Submission, TextOperationError,
     TextOperationPolicyError,
 };
@@ -71,19 +74,6 @@ where
 {
 }
 
-/// Samples the exact final score row with the portable token filter and history policy.
-pub fn sample_text_row<S: oi_kit_inference_core::sampling::SamplingBackend>(
-    sampler: &mut crate::generation::TextSampler,
-    scores: &S::Logits,
-    filter: &oi_kit_inference_core::TokenFilter,
-    temperature: f32,
-    random: Option<&mut S::RandomState>,
-    context: &S::Context,
-) -> Result<S::Token, S::Error> {
-    let scores = S::apply_token_filter(scores, filter, context)?;
-    sampler.sample::<S>(&scores, temperature, random, context)
-}
-
 pub(super) fn sample_causal_scores<B, N>(
     model: &N::Model,
     backend: &B,
@@ -94,33 +84,42 @@ pub(super) fn sample_causal_scores<B, N>(
         &mut <N::Sampling as oi_kit_inference_core::sampling::SamplingBackend>::RandomState,
     >,
     temperature: f32,
-) -> Result<Submission<N::Token, N::SamplingCompletion>, B::Error>
+) -> Result<(Submission<N::Token, N::SamplingCompletion>, bool), B::Error>
 where
     B: oi_kit_inference_core::TextGenerationBackend,
     N: TextSessionMechanisms<B> + oi_kit_inference_core::backend::DeviceTextSampling<B>,
 {
-    sample_causal_with::<B, N>(model, backend, submission, |scores, context| {
-        sample_text_row::<N::Sampling>(sampler, &scores, filter, temperature, random, context)
-            .map_err(|error| {
+    let mut commit_history = false;
+    let sample = sample_or_receive_causal::<B, N>(
+        model,
+        backend,
+        submission,
+        |input, context| {
+            commit_history = matches!(sampler, crate::generation::TextSampler::Standard(_));
+            let scores = match input {
+                SampleInput::Row(scores) => scores,
+                SampleInput::Greedy(token) => return Ok(token),
+            };
+            let select = || {
+                let scores = N::Sampling::apply_token_filter(&scores, filter, context)?;
+                match sampler {
+                    // Standard history is recorded once the portable driver commits
+                    // the observed ID. Reading it here would settle a lazy sample.
+                    crate::generation::TextSampler::Standard(policy) => {
+                        policy.select::<N::Sampling>(&scores, temperature, random, context)
+                    }
+                    crate::generation::TextSampler::MirostatV2(_) => {
+                        sampler.sample::<N::Sampling>(&scores, temperature, random, context)
+                    }
+                }
+            };
+            select().map_err(|error| {
                 N::preparation_error(oi_kit_inference_core::BackendFailure::classified(error))
             })
-    })
-}
-
-pub(super) fn sample_causal_with<B, N>(
-    model: &N::Model,
-    backend: &B,
-    submission: Submission<N::Output, N::Completion>,
-    sample_row: impl FnOnce(
-        N::ScoreRow,
-        &<N::TextValues as NativeTextValues>::Context,
-    ) -> Result<N::Sample, B::Error>,
-) -> Result<Submission<N::Token, N::SamplingCompletion>, B::Error>
-where
-    B: oi_kit_inference_core::TextGenerationBackend,
-    N: TextSessionMechanisms<B> + TextSamplingNative<B>,
-{
-    sample_or_receive_causal::<B, N>(model, backend, submission, sample_row, |_| {})
+        },
+        |_| {},
+    )?;
+    Ok((sample, commit_history))
 }
 
 /// Samples on the partition's sampling rank and passes the token that any
@@ -133,7 +132,7 @@ pub(super) fn sample_or_receive_causal<B, N>(
     backend: &B,
     submission: Submission<N::Output, N::Completion>,
     sample_row: impl FnOnce(
-        N::ScoreRow,
+        SampleInput<N::ScoreRow, N::Sample>,
         &<N::TextValues as NativeTextValues>::Context,
     ) -> Result<N::Sample, B::Error>,
     received: impl FnOnce(&N::Sample),
@@ -145,10 +144,13 @@ where
     use crate::executable_binding::ErasedTextExecutable as _;
 
     let context = N::context(backend);
+    let _phase = oi_kit_inference_core::performance::phase(
+        oi_kit_inference_core::performance::Phase::Sampling,
+    );
     let setup = N::begin_sampling(&submission.completion);
     let Submission { output, completion } = submission;
     let sample = || {
-        let scores = N::last_score_row(&output, context)?.ok_or_else(|| {
+        let scores = N::sample_input(output, context)?.ok_or_else(|| {
             N::preparation_error(oi_kit_inference_core::BackendFailure::from_error(
                 std::io::Error::other("sampling rank requires its submitted text scores"),
             ))
@@ -286,16 +288,18 @@ where
         &mut self,
         backend: &B,
         prompt: Prefill<B, N>,
-        domain: Option<CaptureTokenDomain<'_>>,
+        decision: &TokenSamplingDecision<'_>,
         state: &mut super::TextRequestFor<B>,
     ) -> CausalSubmission<B, N> {
+        let request = state.sampling.sampler.output_request(decision.filter(), state.sampling.temperature);
+        let domain = decision.capture_domain();
         let state = causal_state::<B>(state);
         let prepared = self
             .validate_parameter_epoch(state.parameter_epoch)
             .map(|()| prompt);
         let Some(capture) = state.capture else {
             return self
-                .advance_prefill(backend, prepared)
+                .advance_prefill(backend, prepared, request)
                 .map_err(TextOperationError::Backend);
         };
 
@@ -346,22 +350,21 @@ where
             self.prepare_text_capture_observer(capture, 0, CapturePhase::Prefill, geometry);
         let mut observer =
             prepared_capture.open::<N::Collector>(capture, N::context(backend), domain, 0);
-        let (submission, publish) = self
-            .run_prefill(backend, prepared, Some(request), Some(&mut *observer))
+        let forward = self
+            .run_prefill(backend, prepared, Some(request), Some(&mut *observer), TextOutputRequest::Scores)
             .map_err(TextOperationError::Backend)?;
-        Ok(Submission {
-            output: N::publish_scores(submission.output, publish),
-            completion: submission.completion,
-        })
+        Ok(forward.publish())
     }
 
     fn submit_causal_decode(
         &mut self,
         backend: &B,
         token: N::Token,
-        domain: Option<CaptureTokenDomain<'_>>,
+        decision: &TokenSamplingDecision<'_>,
         state: &mut super::TextRequestFor<B>,
     ) -> CausalSubmission<B, N> {
+        let request = state.sampling.sampler.output_request(decision.filter(), state.sampling.temperature);
+        let domain = decision.capture_domain();
         let state = causal_state::<B>(state);
         let input = TextDecodeInput::Sampled(
             self.validate_parameter_epoch(state.parameter_epoch)
@@ -369,7 +372,7 @@ where
         );
         let Some(capture) = state.capture else {
             return self
-                .advance_decode(backend, input)
+                .advance_decode(backend, input, request)
                 .map_err(TextOperationError::Backend);
         };
 
@@ -386,13 +389,10 @@ where
             domain,
             prediction,
         );
-        let (submission, publish) = self
-            .run_decode(backend, input, Some(&mut *observer))
+        let forward = self
+            .run_decode(backend, input, Some(&mut *observer), TextOutputRequest::Scores)
             .map_err(TextOperationError::Backend)?;
-        Ok(Submission {
-            output: N::publish_scores(submission.output, publish),
-            completion: submission.completion,
-        })
+        Ok(forward.publish())
     }
 
     fn submit_causal_continuation(
@@ -521,8 +521,14 @@ where
             let prepared = session.prepare_capture_observer(capture);
             let mut observer = prepared.open::<N::Collector>(capture, N::context(backend), None, 0);
             session
-                .run_prefill(backend, Ok(prefix), Some(request), Some(&mut *observer))?
-                .0
+                .run_prefill(
+                    backend,
+                    Ok(prefix),
+                    Some(request),
+                    Some(&mut *observer),
+                    TextOutputRequest::Scores,
+                )?
+                .submission
                 .wait()?;
             *prompt = suffix;
             return Ok(true);

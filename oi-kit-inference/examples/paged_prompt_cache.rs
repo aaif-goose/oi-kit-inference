@@ -72,7 +72,7 @@ fn prefill_tokens(
     session
         .prefill(backend, input)?
         .wait()?
-        .into_logits()
+        .into_scores()
         .map(MlxTensor::into_array)
         .ok_or_else(|| anyhow::anyhow!("selected MLX rank does not own prefill logits"))
 }
@@ -85,7 +85,7 @@ fn decode_tokens(
     session
         .decode(backend, tokens.clone())?
         .wait()?
-        .into_logits()
+        .into_scores()
         .map(MlxTensor::into_array)
         .ok_or_else(|| anyhow::anyhow!("selected MLX rank does not own decode logits"))
 }

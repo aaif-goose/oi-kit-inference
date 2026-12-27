@@ -116,7 +116,7 @@ fn main() -> Result<()> {
             .wait()?;
         logits.0
     } else {
-        runtime.prefill(input)?.wait()?
+        runtime.prefill(input)?.wait()?.into_scores()
     };
     let mut passed = true;
     for (step, &expected_id) in report.output.greedy_token_ids.iter().enumerate() {
@@ -174,7 +174,7 @@ fn main() -> Result<()> {
         passed &= parity.passed && expected_id == id;
         if let Some(token) = decode.get(step) {
             let input = CandleTensor::from_i32_slice(&[*token], &[1, 1], runtime.backend())?;
-            output = runtime.decode(input)?.wait()?;
+            output = runtime.decode(input)?.wait()?.into_scores();
         }
     }
     ensure!(passed, "reference scores or greedy tokens differ");

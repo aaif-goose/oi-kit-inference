@@ -368,7 +368,7 @@ impl<'a, Dispatch> oi_kit_inference_core::backend::TextSessionNative<MlxBackend<
     type Retained = MlxRetainedSession;
     type ParameterValue = MlxTensor;
     type Retired<R: 'static> = OrdinaryRetirement<R>;
-    type Output = MlxModelOutput;
+    type Output = oi_kit_inference_core::backend::TextReadout<MlxTensor, MlxTensor>;
     type Completion = MlxSessionCompletion;
     type Scope<'s> = MlxTextSubmissionScope;
 
@@ -417,8 +417,21 @@ impl<'a, Dispatch> oi_kit_inference_core::backend::TextSessionNative<MlxBackend<
         backend.stream()
     }
 
-    fn publish_scores(scores: Array, publish: bool) -> MlxModelOutput {
-        MlxModelOutput::new(publish.then(|| MlxTensor::from_array(scores)))
+    fn publish_scores(scores: Array, publish: bool) -> Self::Output {
+        use oi_kit_inference_core::backend::TextReadout;
+        if publish {
+            TextReadout::Scores(MlxTensor::from_array(scores))
+        } else {
+            TextReadout::Absent
+        }
+    }
+
+    fn prepare_greedy(
+        scores: &Array,
+        admitted: usize,
+        stream: &Stream,
+    ) -> Result<Option<Self::Output>, Error> {
+        super::generation::prepare_greedy(scores, admitted, stream)
     }
 
     fn validate_native_target(
@@ -469,7 +482,7 @@ impl<'a, Dispatch> oi_kit_inference_core::backend::TextSessionNative<MlxBackend<
     }
 
     fn output_scores(output: &Self::Output) -> Option<&MlxTensor> {
-        output.logits()
+        output.scores()
     }
 
     fn read_observation_tensors(
@@ -503,11 +516,19 @@ impl<'a, Dispatch> oi_kit_inference_core::backend::TextSamplingNative<MlxBackend
         super::recovery::ResourceOperation::begin(completion.owner())
     }
 
-    fn last_score_row(
-        output: &MlxModelOutput,
+    fn sample_input(
+        output: Self::Output,
         stream: &Stream,
-    ) -> Result<Option<MlxTensor>, Error> {
-        super::generation::last_score_row(output, stream)
+    ) -> Result<Option<oi_kit_inference_core::backend::SampleInput<MlxTensor, MlxTensor>>, Error>
+    {
+        use oi_kit_inference_core::backend::{SampleInput, TextReadout};
+        Ok(match output {
+            TextReadout::Absent => None,
+            TextReadout::Greedy(token) => Some(SampleInput::Greedy(token)),
+            TextReadout::Scores(scores) => Some(SampleInput::Row(MlxTensor::from_array(
+                super::generation::last_row(scores.as_array(), stream)?,
+            ))),
+        })
     }
 
     fn sampling_group_coordinates(

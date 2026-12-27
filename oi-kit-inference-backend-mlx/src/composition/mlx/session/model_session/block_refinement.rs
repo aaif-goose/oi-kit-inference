@@ -103,6 +103,7 @@ impl<Dispatch> TextRefinementNative for MlxBackend<'_, Dispatch> {
         submission: &Submission<Array, MlxSessionCompletion>,
     ) -> MlxTextToken {
         MlxTextToken {
+            observed: Default::default(),
             value: token.into_array(),
             stream: backend.stream().clone(),
             owner: Rc::clone(submission.completion.owner()),

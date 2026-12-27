@@ -68,8 +68,10 @@ pub(super) fn materialize_recipe(
     )?)?)
 }
 
-pub(super) fn logits(output: Option<NativeTensor>) -> Option<NativeTensor> {
-    output
+pub(super) fn logits(
+    output: <Context as oi_kit_inference_core::backend::TextSessionNative<Context>>::Output,
+) -> Option<NativeTensor> {
+    output.into_scores()
 }
 
 #[cfg(feature = "audio")]

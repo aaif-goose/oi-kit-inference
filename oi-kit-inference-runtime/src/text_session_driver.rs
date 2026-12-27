@@ -1,7 +1,8 @@
 //! Ownership and submission of an erased, already-bound text executable.
 
 use crate::executable_binding::ErasedTextExecutable;
-use oi_kit_inference_core::backend::{TextExecutableTypes, TextSessionNative};
+use oi_kit_inference_core::backend::{TextExecutableTypes, TextOutputRequest, TextSessionNative};
+use oi_kit_inference_core::performance::{self, Phase};
 use std::{
     any::Any,
     cell::RefCell,
@@ -811,6 +812,63 @@ type RawTextSubmission<B, N> = Submission<
     <N as oi_kit_inference_core::backend::TextSessionNative<B>>::Completion,
 >;
 
+/// A selection belongs to exactly one forward. Score consumers keep the
+/// original submission and its native completion without evaluating it here.
+struct Forward<B: BackendProvider, N: TextSessionMechanisms<B>> {
+    submission: RawTextSubmission<B, N>,
+    publish: bool,
+    selection: Option<N::Output>,
+}
+
+impl<B: BackendProvider, N: TextSessionMechanisms<B>> Forward<B, N> {
+    fn publish(self) -> Submission<N::Output, N::Completion> {
+        Submission {
+            output: self
+                .selection
+                .unwrap_or_else(|| N::publish_scores(self.submission.output, self.publish)),
+            completion: self.submission.completion,
+        }
+    }
+
+    fn finish<
+        R: 'static,
+        S: TextSubmissionScope<TextScores<B, N>, B::Error, Completion = N::Completion>,
+    >(
+        invocation: ActiveTextInvocation<'_, R, S, TextScores<B, N>, B::Error>,
+        output: Result<TextScores<B, N>, B::Error>,
+        publish: bool,
+        request: TextOutputRequest,
+        projected: bool,
+        backend: &B,
+    ) -> Result<Self, B::Error> {
+        let mut selection = None;
+        let output = output.and_then(|scores| {
+            if let (true, TextOutputRequest::Greedy { admitted }) = (publish, request) {
+                let _phase = performance::phase(Phase::Sampling);
+                selection = if projected {
+                    Some(
+                        N::read_greedy_projection(&scores, N::context(backend))
+                            .map_err(N::preparation_error)?,
+                    )
+                } else {
+                    N::prepare_greedy(&scores, admitted.get(), N::context(backend))?
+                };
+                if selection.is_none() {
+                    performance::implementation("greedy.score_fallback");
+                }
+            }
+            Ok(scores)
+        });
+        // Even a failed selection goes through the native scope's failure
+        // path, retaining state roots and authority through safe retirement.
+        Ok(Self {
+            submission: invocation.finish(output)?,
+            publish,
+            selection,
+        })
+    }
+}
+
 impl<R: 'static, N, G> TextSessionDriver<R, N, G> {
     fn target_capabilities<'a, B>(&'a self) -> &'a oi_kit_inference_core::ModelCapabilities
     where
@@ -916,17 +974,15 @@ impl<R: 'static, N, G> TextSessionDriver<R, N, G> {
         &mut self,
         backend: &B,
         input: Result<N::Prefill, B::Error>,
+        request: TextOutputRequest,
     ) -> Result<Submission<N::Output, N::Completion>, B::Error>
     where
         B: BackendProvider,
         N: TextSessionMechanisms<B, Resources = R>,
         R: DerefMut<Target = TextSessionResourcesFor<B, N>>,
     {
-        let (submission, publish) = self.run_prefill(backend, input, None, None)?;
-        Ok(Submission {
-            output: N::publish_scores(submission.output, publish),
-            completion: submission.completion,
-        })
+        self.run_prefill(backend, input, None, None, request)
+            .map(Forward::publish)
     }
 
     /// Submits cached decode under the same authority as input preparation.
@@ -934,17 +990,15 @@ impl<R: 'static, N, G> TextSessionDriver<R, N, G> {
         &mut self,
         backend: &B,
         input: TextDecodeInput<TextDecodeValue<B, N>, N::SampledDecode, B::Error>,
+        request: TextOutputRequest,
     ) -> Result<Submission<N::Output, N::Completion>, B::Error>
     where
         B: BackendProvider,
         N: TextSessionMechanisms<B, Resources = R>,
         R: DerefMut<Target = TextSessionResourcesFor<B, N>>,
     {
-        let (submission, publish) = self.run_decode(backend, input, None)?;
-        Ok(Submission {
-            output: N::publish_scores(submission.output, publish),
-            completion: submission.completion,
-        })
+        self.run_decode(backend, input, None, request)
+            .map(Forward::publish)
     }
 
     /// Submits a prompt and a bounded observation on the same transaction.
@@ -960,8 +1014,14 @@ impl<R: 'static, N, G> TextSessionDriver<R, N, G> {
         N: TextSessionMechanisms<B, Resources = R>,
         R: DerefMut<Target = TextSessionResourcesFor<B, N>>,
     {
-        self.run_prefill(backend, input, capture, Some(observer))
-            .map(|(submission, _)| submission)
+        self.run_prefill(
+            backend,
+            input,
+            capture,
+            Some(observer),
+            TextOutputRequest::Scores,
+        )
+        .map(|forward| forward.submission)
     }
 
     /// Prepares the next non-final retained step. The final decoder span runs
@@ -1090,8 +1150,8 @@ impl<R: 'static, N, G> TextSessionDriver<R, N, G> {
         N: TextSessionMechanisms<B, Resources = R>,
         R: DerefMut<Target = TextSessionResourcesFor<B, N>>,
     {
-        self.run_decode(backend, input, Some(observer))
-            .map(|(submission, _)| submission)
+        self.run_decode(backend, input, Some(observer), TextOutputRequest::Scores)
+            .map(|forward| forward.submission)
     }
 
     /// Submits one attention evaluation of the tentative refinement canvas.
@@ -1152,12 +1212,15 @@ impl<R: 'static, N, G> TextSessionDriver<R, N, G> {
         input: Result<N::Prefill, B::Error>,
         capture: Option<CaptureRequestShape>,
         observer: Option<&mut TextObserver<'_, B, N>>,
-    ) -> Result<(RawTextSubmission<B, N>, bool), B::Error>
+        request: TextOutputRequest,
+    ) -> Result<Forward<B, N>, B::Error>
     where
         B: BackendProvider,
         N: TextSessionMechanisms<B, Resources = R>,
         R: DerefMut<Target = TextSessionResourcesFor<B, N>>,
     {
+        let _phase = performance::phase(Phase::Prefill);
+        performance::record(|c| c.forwards = c.forwards.saturating_add(1));
         let invocation = self.begin::<B>(backend, true)?;
         let executable = Rc::get_mut(invocation.root)
             .expect("exclusive resource root")
@@ -1201,7 +1264,10 @@ impl<R: 'static, N, G> TextSessionDriver<R, N, G> {
                 Err(error) => Err(error),
             };
             match (borrowed, capture, observed) {
-                (Ok(prompt), None, false) if executable.accepts_final_position_prefill() => {
+                (Ok(prompt), None, false)
+                    if request != TextOutputRequest::Scores
+                        && executable.accepts_final_position_prefill() =>
+                {
                     executable.prefill_final_position(prompt.borrowed(), context)
                 }
                 (input, capture, _) => executable.prefill_result_with_observer(
@@ -1218,7 +1284,14 @@ impl<R: 'static, N, G> TextSessionDriver<R, N, G> {
             Ok(output)
         });
         let publish = executable.partition_public_output();
-        Ok((invocation.finish(output)?, publish))
+        // Selection failure under a partition must enter the token exchange.
+        // Leave selection within its agreement scope on every rank.
+        let request = if executable.partition_sampling_context().is_some() {
+            TextOutputRequest::LastRow
+        } else {
+            request
+        };
+        Forward::finish(invocation, output, publish, request, false, backend)
     }
 
     fn run_decode<B>(
@@ -1226,12 +1299,15 @@ impl<R: 'static, N, G> TextSessionDriver<R, N, G> {
         backend: &B,
         input: TextDecodeInput<TextDecodeValue<B, N>, N::SampledDecode, B::Error>,
         observer: Option<&mut TextObserver<'_, B, N>>,
-    ) -> Result<(RawTextSubmission<B, N>, bool), B::Error>
+        request: TextOutputRequest,
+    ) -> Result<Forward<B, N>, B::Error>
     where
         B: BackendProvider,
         N: TextSessionMechanisms<B, Resources = R>,
         R: DerefMut<Target = TextSessionResourcesFor<B, N>>,
     {
+        let _phase = performance::phase(Phase::Decode);
+        performance::record(|c| c.forwards = c.forwards.saturating_add(1));
         let invocation = self.begin::<B>(backend, true)?;
         let input = match input {
             TextDecodeInput::Prepared(input) => input,
@@ -1244,8 +1320,29 @@ impl<R: 'static, N, G> TextSessionDriver<R, N, G> {
             .expect("exclusive resource root")
             .model
             .as_mut();
+        let publish = executable.partition_public_output();
+        // Selection failure under a partition must enter the token exchange.
+        // Leave selection within its agreement scope on every rank.
+        let request = if executable.partition_sampling_context().is_some() {
+            TextOutputRequest::LastRow
+        } else {
+            request
+        };
+        let mut projection = match (request, publish, observer.is_none()) {
+            (TextOutputRequest::Greedy { admitted }, true, true) => {
+                Some(crate::inspection::GreedyProjection {
+                    admitted,
+                    selected: false,
+                })
+            }
+            _ => None,
+        };
         let mut noop = crate::NoopObserver;
-        let observer = observer.unwrap_or(&mut noop);
+        let observer: &mut TextObserver<'_, B, N> = match (observer, &mut projection) {
+            (Some(observer), _) => observer,
+            (_, Some(projection)) => projection,
+            _ => &mut noop,
+        };
         let output = executable
             .decode_result_with_observer(
                 match input {
@@ -1259,8 +1356,14 @@ impl<R: 'static, N, G> TextSessionDriver<R, N, G> {
                 observer.finish()?;
                 Ok(output)
             });
-        let publish = executable.partition_public_output();
-        Ok((invocation.finish(output)?, publish))
+        Forward::finish(
+            invocation,
+            output,
+            publish,
+            request,
+            projection.is_some_and(|p| p.selected),
+            backend,
+        )
     }
 
     fn begin<B>(
@@ -1463,7 +1566,7 @@ where
         backend: &B,
         input: Self::PrefillInput,
     ) -> Result<Submission<Self::Output, Self::Completion>, B::Error> {
-        self.advance_prefill(backend, Ok(input))
+        self.advance_prefill(backend, Ok(input), TextOutputRequest::LastRow)
     }
 
     fn decode(
@@ -1471,7 +1574,11 @@ where
         backend: &B,
         input: Self::DecodeInput,
     ) -> Result<Submission<Self::Output, Self::Completion>, B::Error> {
-        self.advance_decode(backend, TextDecodeInput::Prepared(Ok(input)))
+        self.advance_decode(
+            backend,
+            TextDecodeInput::Prepared(Ok(input)),
+            TextOutputRequest::LastRow,
+        )
     }
 
     fn observe_output(

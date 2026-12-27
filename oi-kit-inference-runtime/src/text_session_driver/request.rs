@@ -19,6 +19,9 @@ pub type TextRequestFor<B> = TextRequestState<
 
 /// The portable driver owns the request cursor, numerical state, and observation.
 pub struct TextRequestState<R: RefinementBackend, M: SharedBackboneMechanisms, S> {
+    /// Only the selecting rank appends a standard sample to accepted history.
+    /// No snapshot boundary exists between submission and commitment.
+    pub(super) commit_history: bool,
     pub(super) sampling: TextSamplingState<R, M, S>,
     pub(super) readout_selection:
         Option<Vec<oi_kit_inference_core::refinement::RefinementScoreSelection>>,
@@ -34,6 +37,7 @@ impl<R: RefinementBackend, M: SharedBackboneMechanisms, S> TextRequestState<R, M
         prng: Option<R::RandomState>,
     ) -> Self {
         Self {
+            commit_history: false,
             sampling: TextSamplingState {
                 temperature: config.sampling().temperature,
                 prng,

@@ -112,7 +112,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         };
         let scores = submission
             .wait()?
-            .into_logits()
+            .into_scores()
             .ok_or("missing causal logits")?;
         let actual = last_scores(scores.as_array(), &stream)?
             .as_dtype(Dtype::Float32, &stream)?

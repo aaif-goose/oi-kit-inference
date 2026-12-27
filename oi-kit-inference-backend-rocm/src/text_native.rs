@@ -4,8 +4,8 @@
 //! context: it owns the invocation's index faults, and its lease and
 //! resource root are released after the invocation's work completed.
 //! Nothing here waits on the token path: a decode token is uploaded
-//! without waiting and the scores are submitted without waiting; the score
-//! row read of host sampling (`sampling`) is the token's only wait.
+//! without waiting. A requested greedy reduction and its word transfer are
+//! enqueued before the scope submits its validation and records completion.
 //!
 //! Host waits, each where the contract returns host values or establishes
 //! completion: `read_token_ids`, `decoder_token_ids`, `settle_input`,
@@ -17,7 +17,7 @@ use std::{any::Any, convert::Infallible, rc::Rc};
 use oi_kit_inference_core::{
     backend::{
         local_text::NoTextTransport, CausalTextGeneration, NativeTextValues, SharedTextNative,
-        TextSessionNative,
+        TextReadout, TextSessionNative,
     },
     communication::{CommunicationAuthority, CommunicationSessionIdentity},
     input::{InputTensorIdentity, PlainTextTokens, PreparedInputError, PreparedInputInspector},
@@ -284,7 +284,7 @@ impl TextSessionNative<RocmContext> for RocmContext {
     type Retained = RocmContext;
     type ParameterValue = RocmTensor;
     type Retired<R: 'static> = Box<R>;
-    type Output = Option<RocmTensor>;
+    type Output = TextReadout<RocmTensor, saferocm::array::StatusObservation>;
     type Completion = RocmSessionCompletion;
     type Scope<'a> = RocmTextScope;
     type SampledDecode = u32;
@@ -375,8 +375,35 @@ impl TextSessionNative<RocmContext> for RocmContext {
         crate::capture::estimate_local_capture(source, selection, slice)
     }
 
-    fn publish_scores(scores: RocmTensor, publish: bool) -> Option<RocmTensor> {
-        publish.then_some(scores)
+    fn publish_scores(scores: RocmTensor, publish: bool) -> Self::Output {
+        if publish {
+            TextReadout::Scores(scores)
+        } else {
+            TextReadout::Absent
+        }
+    }
+
+    fn prepare_greedy(
+        scores: &RocmTensor,
+        admitted: usize,
+        context: &Self,
+    ) -> Result<Option<Self::Output>, BackendFailure> {
+        crate::sampling::enqueue_greedy(scores, admitted, context)
+            .map(|pending| pending.map(TextReadout::Greedy))
+    }
+
+    fn read_greedy_projection(
+        word: &RocmTensor,
+        context: &Self,
+    ) -> Result<Self::Output, BackendFailure> {
+        let _profile = crate::performance::Profile::in_phase(
+            oi_kit_inference_core::performance::Phase::Sampling,
+        );
+        context
+            .words()
+            .observe(context.stream(), word.array())
+            .map(TextReadout::Greedy)
+            .map_err(|error| context.failure(error, "enqueue ROCm projected greedy word"))
     }
 
     fn validate_native_target(
@@ -420,8 +447,8 @@ impl TextSessionNative<RocmContext> for RocmContext {
         match *transport {}
     }
 
-    fn output_scores(output: &Option<RocmTensor>) -> Option<&RocmTensor> {
-        output.as_ref()
+    fn output_scores(output: &Self::Output) -> Option<&RocmTensor> {
+        output.scores()
     }
 
     /// Reads each tensor (waits: host values are returned), then keeps the

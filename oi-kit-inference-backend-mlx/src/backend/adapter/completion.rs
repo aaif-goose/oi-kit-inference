@@ -73,6 +73,9 @@ impl MlxCompletion {
             event: None,
             arrays: retained,
         })?;
+        oi_kit_inference_core::performance::record(|c| {
+            oi_kit_inference_core::performance::add(&mut c.evaluations, 1);
+        });
         let event = async_eval_with_event(retained.retention().arrays.iter());
         retained.seal();
         retained.retention_mut().event = Some(event?);

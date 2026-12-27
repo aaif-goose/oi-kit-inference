@@ -197,7 +197,7 @@ fn released_public_loader_reference(gguf: bool) {
             .unwrap()
             .wait()
             .unwrap()
-            .into_logits()
+            .into_scores()
             .unwrap();
         compare(
             &format!("encode.{step}"),

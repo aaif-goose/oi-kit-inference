@@ -142,7 +142,13 @@ where
     ) -> Result<Option<(TextPromptFor<B>, u64)>, B::Error> {
         use oi_kit_inference_core::backend::NativeTextValues;
         let (backend, session) = runtime.parts_mut();
-        let output = session.advance_prefill(backend, Ok(input))?.wait()?;
+        let output = session
+            .advance_prefill(
+                backend,
+                Ok(input),
+                oi_kit_inference_core::backend::TextOutputRequest::LastRow,
+            )?
+            .wait()?;
         Ok(N::output_scores(&output).map(|tensor| {
             let bytes = N::TextValues::tensor_bytes(tensor);
             (

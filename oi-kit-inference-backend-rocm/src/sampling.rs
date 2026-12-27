@@ -1,24 +1,30 @@
-//! Score read-back and completion hand-off for host sampling.
+//! Readout preparation and completion hand-off for sampling.
 //!
-//! host path: tokens are sampled on the host from one vocabulary row read
-//! back per token. The row is selected and widened to F32 on the device,
-//! so exactly one row crosses to the host, and the read is the only wait of
-//! a generated token: it waits for the forward that produced the scores.
+//! The submission owns the greedy result. The stream orders the reduction,
+//! pinned copy and validation before the scope's completion point. An
+//! abandoned word stays pinned until its copy is releasable. Host samplers
+//! select and widen one row to F32 on device before reading it.
 
 use std::convert::Infallible;
 
 use oi_kit_inference_core::{
-    backend::TextSamplingNative, BackendFailure, CompletionCancellationMode, Submission,
+    backend::{SampleInput, TextReadout, TextSamplingNative},
+    sampling::host::GreedyOutcome,
+    BackendFailure, CompletionCancellationMode, Submission,
 };
 use oi_kit_inference_nn::{Index, Tensor};
 
-use crate::{RocmContext, RocmSessionCompletion, RocmTensor, RocmToken};
+use saferocm::array::{
+    GreedyKernel, StatusObservation, GREEDY_DTYPES, GREEDY_EMPTY, GREEDY_MAX_ROW, GREEDY_NON_FINITE,
+};
+
+use crate::{performance::Profile, RocmContext, RocmSessionCompletion, RocmTensor, RocmToken};
 
 impl TextSamplingNative<RocmContext> for RocmContext {
     type SamplingCompletion = RocmSessionCompletion;
     type ScoreRow = Vec<f32>;
     type Sample = u32;
-    type SamplingScope = ();
+    type SamplingScope = Profile;
     type Token = RocmToken;
 
     /// Enqueued device work cannot be cancelled; an abandoned submission
@@ -27,19 +33,27 @@ impl TextSamplingNative<RocmContext> for RocmContext {
         Some(CompletionCancellationMode::QuarantineUntilComplete)
     }
 
-    fn begin_sampling(_: &RocmSessionCompletion) -> Result<(), BackendFailure> {
-        Ok(())
+    fn begin_sampling(_: &RocmSessionCompletion) -> Result<Profile, BackendFailure> {
+        Ok(Profile::in_phase(
+            oi_kit_inference_core::performance::Phase::Sampling,
+        ))
     }
 
-    /// Reads the final score row (waits for the scores).
-    fn last_score_row(
-        output: &Option<RocmTensor>,
-        context: &RocmContext,
-    ) -> Result<Option<Vec<f32>>, BackendFailure> {
-        output
-            .as_ref()
-            .map(|scores| score_row(scores, -1, context))
-            .transpose()
+    fn sample_input(
+        output: Self::Output,
+        context: &Self,
+    ) -> Result<Option<SampleInput<Vec<f32>, u32>>, BackendFailure> {
+        match output {
+            TextReadout::Absent => Ok(None),
+            TextReadout::Scores(scores) => {
+                oi_kit_inference_core::performance::implementation("rocm.score_row");
+                score_row(&scores, -1, context).map(|row| Some(SampleInput::Row(row)))
+            }
+            TextReadout::Greedy(word) => {
+                let outcome = read_word(word, context)?;
+                Ok(Some(SampleInput::Greedy(outcome.token()?)))
+            }
+        }
     }
 
     fn sampling_group_coordinates(group: &Infallible) -> (usize, usize) {
@@ -57,7 +71,7 @@ impl TextSamplingNative<RocmContext> for RocmContext {
     }
 
     fn finish_sampling(
-        _: (),
+        _profile: Profile,
         completion: RocmSessionCompletion,
         token: Result<u32, BackendFailure>,
         _: &RocmContext,
@@ -157,4 +171,73 @@ pub(crate) fn score_row(
         .index(axes, context)
         .and_then(|row| row.to_f32_vec(context))
         .map_err(crate::into_failure)
+}
+
+/// Select over the admitted prefix of the last row of [1, vocabulary] or
+/// [1, positions, vocabulary]. Only the output word crosses to the host.
+/// Decline layouts outside the native kernel's class before enqueueing.
+pub(crate) fn enqueue_greedy(
+    scores: &RocmTensor,
+    admitted: usize,
+    context: &RocmContext,
+) -> Result<Option<StatusObservation>, BackendFailure> {
+    let array = scores.array();
+    if scores.is_packed()
+        || !GREEDY_DTYPES.contains(&array.dtype())
+        || !GreedyKernel::supported(context.device())
+    {
+        return Ok(None);
+    }
+    let (positions, width) = match *array.shape() {
+        [1, width] => (1, width),
+        [1, positions, width] => (positions, width),
+        _ => return Ok(None),
+    };
+    let vocabulary = width.min(admitted);
+    if positions == 0 || vocabulary == 0 || width > GREEDY_MAX_ROW {
+        return Ok(None);
+    }
+    let _profile = Profile::in_phase(oi_kit_inference_core::performance::Phase::Sampling);
+    let stream = context.stream();
+    let rows = if array.rank() == 3 {
+        array.squeeze(0)
+    } else {
+        Ok(array.clone())
+    };
+    let pending = rows
+        .and_then(|rows| rows.narrow(0, positions - 1, 1))
+        .and_then(|row| row.narrow(1, 0, vocabulary))
+        .and_then(|row| row.greedy_rows(stream))
+        .and_then(|word| context.words().observe(stream, &word))
+        .map_err(|error| context.failure(error, "enqueue ROCm greedy selection"))?;
+    oi_kit_inference_core::performance::implementation("rocm.greedy_word");
+    Ok(Some(pending))
+}
+
+/// Report unscoped faults at the same host observation point as a tensor
+/// read. The invocation's own index faults belong to its completion.
+fn read_word(
+    word: StatusObservation,
+    context: &RocmContext,
+) -> Result<GreedyOutcome, BackendFailure> {
+    context.check_healthy()?;
+    let fail = |error| context.failure(error, "read ROCm greedy selection");
+    let probe = context
+        .validation()
+        .read_probe(context.stream())
+        .map_err(fail)?;
+    let value = word.flags().map_err(fail)?;
+    let flags = probe.flags().map_err(fail)?;
+    if flags != 0 {
+        return Err(crate::into_failure(crate::completion::index_failure(flags)));
+    }
+    oi_kit_inference_core::performance::record(|c| {
+        oi_kit_inference_core::performance::add(&mut c.readbacks, 1);
+        oi_kit_inference_core::performance::add(&mut c.readback_bytes, 4);
+    });
+    Ok(match value {
+        GREEDY_NON_FINITE => GreedyOutcome::NonFinite,
+        GREEDY_EMPTY => GreedyOutcome::Empty,
+        token => GreedyOutcome::Token(token),
+    })
 }

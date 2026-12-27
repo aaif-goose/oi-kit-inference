@@ -6,7 +6,7 @@ use candle_core::DType;
 use oi_kit_inference_core::{
     backend::{
         local_text::NoTextTransport, CausalTextGeneration, NativeTextValues, SharedTextNative,
-        TextSessionNative, TextTransactionMechanisms,
+        TextReadout, TextSessionNative, TextTransactionMechanisms,
     },
     checkpoint::TensorDtype,
     communication::{CommunicationAuthority, CommunicationSessionIdentity},
@@ -263,7 +263,7 @@ impl TextSessionNative<CandleContext> for CandleContext {
     type Retained = CandleContext;
     type ParameterValue = CandleTensor;
     type Retired<R: 'static> = Box<R>;
-    type Output = Option<CandleTensor>;
+    type Output = TextReadout<CandleTensor, oi_kit_inference_core::sampling::host::GreedyOutcome>;
     type Completion = EagerCompletion<BackendFailure, SubmissionLease>;
     type Scope<'a> = CandleTextScope;
     type SampledDecode = u32;
@@ -400,7 +400,20 @@ impl TextSessionNative<CandleContext> for CandleContext {
     }
 
     fn publish_scores(scores: CandleTensor, publish: bool) -> Self::Output {
-        publish.then_some(scores)
+        if publish {
+            TextReadout::Scores(scores)
+        } else {
+            TextReadout::Absent
+        }
+    }
+
+    fn prepare_greedy(
+        scores: &CandleTensor,
+        admitted: usize,
+        context: &Self,
+    ) -> Result<Option<Self::Output>, BackendFailure> {
+        crate::sampling::greedy(scores, admitted, context)
+            .map(|result| result.map(TextReadout::Greedy))
     }
     fn validate_native_target(
         &self,
@@ -435,7 +448,7 @@ impl TextSessionNative<CandleContext> for CandleContext {
         match *transport {}
     }
     fn output_scores(output: &Self::Output) -> Option<&CandleTensor> {
-        output.as_ref()
+        output.scores()
     }
     fn read_observation_tensors(
         &self,

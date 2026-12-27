@@ -683,6 +683,10 @@ where
         &mut self,
         completion: B::TextCompletion,
     ) -> Result<(), B::Error> {
+        if self.completions.is_empty() {
+            self.completions.push(completion);
+            return Ok(());
+        }
         let existing = std::mem::take(&mut self.completions);
         let mut retained = Vec::with_capacity(existing.len() + 1);
         for pending in existing {
@@ -705,8 +709,8 @@ where
     }
 
     pub(super) fn resolve_completions_before_decode(&mut self) -> Result<(), B::Error> {
-        let existing = std::mem::take(&mut self.completions);
-        let mut remaining = existing.into_iter();
+        let _phase = crate::performance::phase(crate::performance::Phase::Completion);
+        let mut remaining = self.completions.drain(..);
         while let Some(completion) = remaining.next() {
             let result = match completion.is_complete() {
                 Ok(true) => Ok(()),
@@ -846,6 +850,7 @@ where
                 self.resolve_completions_before_decode()
                     .map_err(ControlledTextGenerationError::Backend)?;
                 self.record_prefill_chunk(prefill_tokens);
+                let _phase = crate::performance::phase(crate::performance::Phase::Completion);
                 let token_id = token
                     .token_id()
                     .map_err(ControlledTextGenerationError::Backend)?;

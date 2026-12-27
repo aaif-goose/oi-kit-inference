@@ -3,30 +3,7 @@ use super::*;
 use oi_kit_inference_core::{eager_completion::EagerCompletion, SubmissionLease};
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
-/// Backend-owned output of one MLX model-session submission.
-///
-/// Pipeline ranks that do not own the output projection complete with no local
-/// logits. The final rank and every non-pipeline session complete with logits.
-#[derive(Debug, Clone)]
-pub struct MlxModelOutput {
-    logits: Option<MlxTensor>,
-}
-
-impl MlxModelOutput {
-    pub(super) const fn new(logits: Option<MlxTensor>) -> Self {
-        Self { logits }
-    }
-
-    /// Borrows local logits when this rank owns them.
-    pub const fn logits(&self) -> Option<&MlxTensor> {
-        self.logits.as_ref()
-    }
-
-    /// Consumes the output and returns local logits when present.
-    pub fn into_logits(self) -> Option<MlxTensor> {
-        self.logits
-    }
-}
+use oi_kit_inference_core::performance::{self, add};
 
 /// Opaque exact completion for any MLX model-session submission.
 pub struct MlxSessionCompletion {
@@ -37,6 +14,7 @@ pub struct MlxSessionCompletion {
 #[derive(Clone)]
 pub struct MlxTextToken {
     pub(super) value: Array,
+    pub(super) observed: std::cell::Cell<Option<u32>>,
     pub(super) stream: Stream,
     pub(super) owner: Rc<SubmissionResources>,
 }
@@ -46,13 +24,20 @@ impl TokenOutput for MlxTextToken {
 
     fn token_id(&self) -> Result<u32, Self::Error> {
         self.owner.ensure_healthy()?;
+        if let Some(id) = self.observed.get() {
+            return Ok(id);
+        }
         let mut recovery = self.owner.observation_recovery(vec![self.value.clone()])?;
         let _unwind = self.owner.poison_on_unwind();
+        performance::record(|c| {
+            add(&mut c.readbacks, 1);
+            add(&mut c.readback_bytes, 4);
+        });
         let result = self
             .value
             .clone()
             .try_item::<u32>(&self.stream)
-            .map_err(Into::into);
+            .map_err(Error::from);
         recovery.seal();
         // A successful scalar read can precede safe retirement of its observation
         // scope. In particular, another thread holding the runtime lock makes
@@ -72,7 +57,17 @@ impl TokenOutput for MlxTextToken {
         if result.is_err() {
             self.owner.reject_unresolved();
         }
-        result
+        // MLX vocabulary axes are signed i32. The two high words are
+        // unreachable token IDs and carry greedy reduction failures.
+        use oi_kit_inference_core::sampling::host::GreedyOutcome;
+        let token = match result? {
+            u32::MAX => GreedyOutcome::Empty,
+            0xffff_fffe => GreedyOutcome::NonFinite,
+            id => GreedyOutcome::Token(id),
+        }
+        .token()?;
+        self.observed.set(Some(token));
+        Ok(token)
     }
 }
 
@@ -166,6 +161,8 @@ impl Completion for SubmittedTextCompletion {
     }
 
     fn wait(&self) -> Result<(), Self::Error> {
+        performance::record(|c| add(&mut c.completion_waits, 1));
+        let _timer = performance::time_wait();
         self.observe(true, || {
             token_then_model_wait(&self.token, &self.model).map(|()| true)
         })
@@ -281,6 +278,15 @@ pub(super) enum ModelObservation {
 }
 
 impl MlxSessionCompletion {
+    /// Lazy checks may be independent of the selected token. Submit them
+    /// with the token so observing the model cannot launch a second graph.
+    pub(super) fn validation_roots(&self) -> impl Iterator<Item = &Array> {
+        let MlxSessionCompletionKind::Model {
+            token_validations, ..
+        } = &self.inner;
+        token_validations.arrays()
+    }
+
     pub(super) fn owner(&self) -> &Rc<SubmissionResources> {
         match &self.inner {
             MlxSessionCompletionKind::Model { owner, .. } => owner,

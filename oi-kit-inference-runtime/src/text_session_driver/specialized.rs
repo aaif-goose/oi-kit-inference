@@ -217,7 +217,7 @@ where
         filter: &oi_kit_inference_core::TokenFilter,
         state: &mut super::TextRequestFor<B>,
     ) -> Result<Submission<B::Token, B::TextCompletion>, TextOperationError<B::Error>> {
-        let sampled = super::causal::sample_causal_scores::<B, N>(
+        let (sampled, commit_history) = super::causal::sample_causal_scores::<B, N>(
             &self.resources().model,
             backend,
             submission,
@@ -227,6 +227,7 @@ where
             state.sampling.temperature,
         )
         .map_err(TextOperationError::Backend)?;
+        state.commit_history = commit_history;
         let state = super::causal::causal_state::<B>(state);
         super::causal::advance_sample(state.prediction, state.capture).map_err(|error| {
             TextOperationError::Backend(BackendFailure::from_error(error).into())
@@ -516,7 +517,13 @@ where
         _: oi_kit_inference_core::refinement::GenerationPosition,
         state: &mut State<B>,
     ) -> Result<(), B::Error> {
-        Self::commit(runtime, token, state)
+        Self::commit(runtime, token, state)?;
+        if std::mem::take(&mut state.commit_history) {
+            if let crate::generation::TextSampler::Standard(sampler) = &mut state.sampling.sampler {
+                sampler.accept_token(token);
+            }
+        }
+        Ok(())
     }
 }
 
