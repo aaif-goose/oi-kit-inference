@@ -77,6 +77,7 @@ pub use oi_kit_inference_core::decoding::{
     DecodingCapabilities, DecodingMode, DecodingModeError, DecodingState,
     ModeChangeAcknowledgement, SpeculationOptions, SpeculationOptionsRequest,
 };
+pub use oi_kit_inference_core::performance;
 pub use oi_kit_inference_core::{DraftAdapterSource, MediaCompanionSources};
 pub use oi_kit_inference_core::{GenerationTiming, PrefillChunkPolicy, TextSamplingStrategy};
 pub use oi_kit_inference_runtime::execution_control::{SamplingOverride, SamplingStateFacts};

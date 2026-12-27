@@ -2,6 +2,8 @@
 //! Measurement covers the issuing thread, independently of pager registration and
 //! the lifetime of the resulting allocation.
 
+use crate::performance::{add, phase, record, Phase};
+
 #[cfg(feature = "cache-copy-profiling")]
 use std::cell::RefCell;
 
@@ -26,11 +28,14 @@ pub struct CachePayloadTraffic {
 
 /// Records a K/V conversion where its native dtype actually changes.
 #[inline]
-pub fn record_conversion(_bytes: impl FnOnce() -> u64) {
+pub fn record_conversion(bytes: impl FnOnce() -> u64) {
+    let bytes = std::cell::LazyCell::new(bytes);
+    let _phase = phase(Phase::Cache);
+    record(|c| add(&mut c.cache_conversion_bytes, *bytes));
     #[cfg(feature = "cache-copy-profiling")]
     COPIES.with_borrow_mut(|traffic| {
         if let Some(traffic) = traffic {
-            traffic.conversions.push(_bytes());
+            traffic.conversions.push(*bytes);
         }
     });
 }
@@ -38,6 +43,8 @@ pub fn record_conversion(_bytes: impl FnOnce() -> u64) {
 /// Counts a queue-specific native read completion.
 #[inline]
 pub fn record_read_completion() {
+    let _phase = phase(Phase::Cache);
+    record(|c| add(&mut c.cache_read_completions, 1));
     #[cfg(feature = "cache-copy-profiling")]
     COPIES.with_borrow_mut(|traffic| {
         if let Some(traffic) = traffic {
@@ -48,22 +55,28 @@ pub fn record_read_completion() {
 
 /// Records an explicit sequence concatenation at its native boundary.
 #[inline]
-pub fn record_pack(_bytes: impl FnOnce() -> u64) {
+pub fn record_pack(bytes: impl FnOnce() -> u64) {
+    let bytes = std::cell::LazyCell::new(bytes);
+    let _phase = phase(Phase::Cache);
+    record(|c| add(&mut c.cache_pack_bytes, *bytes));
     #[cfg(feature = "cache-copy-profiling")]
     COPIES.with_borrow_mut(|traffic| {
         if let Some(traffic) = traffic {
-            traffic.packed.push(_bytes());
+            traffic.packed.push(*bytes);
         }
     });
 }
 
 /// Records the logical size of one native copy at submission, including temporary copies.
 #[inline]
-pub fn record_copy(_bytes: impl FnOnce() -> u64) {
+pub fn record_copy(bytes: impl FnOnce() -> u64) {
+    let bytes = std::cell::LazyCell::new(bytes);
+    let _phase = phase(Phase::Cache);
+    record(|c| add(&mut c.cache_copy_bytes, *bytes));
     #[cfg(feature = "cache-copy-profiling")]
     COPIES.with_borrow_mut(|copies| {
         if let Some(copies) = copies {
-            copies.copies.push(_bytes());
+            copies.copies.push(*bytes);
         }
     });
 }

@@ -231,6 +231,7 @@ fn resident_weights_use_an_independent_cache_only_when_needed_and_permitted() {
 
 fn measured(report: ExecutionPlanReport, tokens: usize) -> ExecutionTelemetry {
     ExecutionTelemetry {
+        performance: None,
         schema_version: AUTOMATIC_SCHEMA_VERSION,
         effective_model_type: "routed".into(),
         plan: Some(report.plan),

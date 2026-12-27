@@ -793,6 +793,9 @@ pub fn speculative_decoding_telemetry(
 /// Stable JSON telemetry for one completed model execution.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExecutionTelemetry {
+    /// Optional instrumented call-site measurements during generation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub performance: Option<crate::performance::PerformanceReport>,
     /// Version of this serialized telemetry schema.
     pub schema_version: u32,
     /// Parsed implementation or nested text-model type used by the runtime.
@@ -4001,6 +4004,7 @@ mod tests {
             },
         );
         let telemetry = ExecutionTelemetry {
+            performance: None,
             schema_version: AUTOMATIC_SCHEMA_VERSION,
             effective_model_type: "fixture".into(),
             plan: Some(external),
@@ -4044,6 +4048,7 @@ mod tests {
         };
         let request = AutomaticPlanRequest::new("model", DevicePlan::new("mock", "gpu:0").unwrap());
         let measured = |width| ExecutionTelemetry {
+            performance: None,
             schema_version: AUTOMATIC_SCHEMA_VERSION,
             effective_model_type: "fixture".into(),
             plan: Some(

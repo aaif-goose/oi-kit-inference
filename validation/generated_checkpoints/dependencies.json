@@ -1,6 +1,26 @@
 {
   "rules": [
     {
+      "prefix": "saferocm/src/",
+      "all": true
+    },
+    {
+      "prefix": "oi-kit-inference-backend-rocm/src/",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-core/src/performance.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-core/src/cache/copy_profiling.rs",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-core/src/sampling/host.rs",
+      "all": true
+    },
+    {
       "prefix": "oi-kit-inference-architectures/src/latent_moe/",
       "all": true
     },

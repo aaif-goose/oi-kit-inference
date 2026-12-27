@@ -2977,6 +2977,10 @@ where
     };
     let eos_token_ids = model.eos_token_ids().to_vec();
     let mut output_ids = Vec::with_capacity(max_tokens);
+    let recorder = args
+        .telemetry_json
+        .as_ref()
+        .and_then(|_| oi_kit_inference_core::performance::Recorder::start());
     let generation_started = Instant::now();
     let mut time_to_first_token = None;
     let mut speculative_stats: Option<SpeculativeStats> = None;
@@ -3098,6 +3102,7 @@ where
     drop(stderr);
 
     let generation_elapsed = generation_started.elapsed();
+    let performance = recorder.map(oi_kit_inference_core::performance::Recorder::finish);
     let stop_reason = prepared_finish_reason
         .map(StopReason::from)
         .unwrap_or_else(|| stop_reason(&output_ids, &eos_token_ids, max_tokens));
@@ -3284,6 +3289,7 @@ where
             |report| report.explanation.clone(),
         );
         let telemetry = ExecutionTelemetry {
+            performance,
             schema_version: oi_kit_inference_core::AUTOMATIC_SCHEMA_VERSION,
             effective_model_type: model.effective_model_type().into(),
             plan: Some(plan),
