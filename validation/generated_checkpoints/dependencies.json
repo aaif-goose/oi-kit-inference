@@ -687,6 +687,10 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-backend-mlx/src/backend/nn/matrix/row_dot32.metal",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-backend-mlx/src/backend/nn/matrix.rs",
       "all": true
     },

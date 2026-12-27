@@ -581,13 +581,16 @@ fn bf16_projection(
         let width = input.dim(-1);
         if input.dtype() != Dtype::Bfloat16
             || weight.dtype() != Dtype::Bfloat16
-            || (!columns && width % 32 != 0)
+            || (!columns && groups.is_some() && width % 32 != 0)
             || width == 0
             || stream.get_device()?.get_type()? != DeviceType::Gpu
         {
             return Ok(None);
         }
         let rows = input.size() / width as usize;
+        // Partial groups need the ordered eight-element and scalar tails.
+        // Keep them on device in the single-row kernel.
+        let tile_dense = tile_dense && width % 32 == 0;
         let tile_rows = tile_dense && rows > 1;
         let outputs = weight.dim(-2);
         if rows == 0 {
@@ -719,14 +722,23 @@ fn bf16_projection(
                         " float s1=simd_shuffle(sum,1), s2=simd_shuffle(sum,2), s3=simd_shuffle(sum,3);",
                         " if(lane==0) { float result=((sum+s1)+s2)+s3; output[size_t(row)*OUTPUTS+col]=bfloat16_t(BIAS ? result+float(bias[col]) : result); }",
                         " return; }",
-                        "sum = row_dot32_chain<WIDTH, LOAD_STEPS>(input + size_t(row) * WIDTH, weight + base, lane);",
+                        "sum = row_dot32_chain<(WIDTH / 32) * 32, LOAD_STEPS>(input + size_t(row) * WIDTH, weight + base, lane);",
                         "sum += simd_shuffle_down(sum, 16);",
                         "sum += simd_shuffle_down(sum, 8);",
                         "sum += simd_shuffle_down(sum, 4);",
                         "float s1 = simd_shuffle(sum, 1);",
                         "float s2 = simd_shuffle(sum, 2);",
                         "float s3 = simd_shuffle(sum, 3);",
-                        "if (lane == 0) { float result=(sum+s1)+(s2+s3); output[size_t(row)*OUTPUTS+col]=bfloat16_t(BIAS ? result+float(bias[col]) : result); }"
+                        "if (lane == 0) { float result=(sum+s1)+(s2+s3);",
+                        " if constexpr (WIDTH % 32 != 0) {",
+                        "   float tail[4]={0.f,0.f,0.f,0.f};",
+                        "   for (uint k=(WIDTH/32)*32; k<(WIDTH/8)*8; ++k)",
+                        "     tail[k%4] += float(input[size_t(row)*WIDTH+k])*float(weight[base+k]);",
+                        "   result += (tail[0]+tail[1])+(tail[2]+tail[3]);",
+                        "   for (uint k=(WIDTH/8)*8; k<WIDTH; ++k)",
+                        "     result += float(input[size_t(row)*WIDTH+k])*float(weight[base+k]);",
+                        " }",
+                        " output[size_t(row)*OUTPUTS+col]=bfloat16_t(BIAS ? result+float(bias[col]) : result); }"
                     ), include_str!("matrix/row_dot32.metal"), true, false,
                 )?);
             }
