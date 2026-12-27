@@ -20,8 +20,8 @@
 //! ([`RocmTextScope`]) own the index faults of their work and release their
 //! resources after it completed; token ids are uploaded without waiting
 //! ([`upload_token_ids`]). A [`RocmContext`] is also the text session's
-//! native backend: tokens are sampled on the host from the one score row
-//! read back per token, which is the only wait of a generated token.
+//! native backend. Greedy readouts reduce the admitted scores to one word on
+//! the device. Host samplers read only the requested score row.
 //! [`RocmBackendFactory`] supplies the device, mechanism facts and native
 //! resources to the facade's planned loading; external drafting, media
 //! inputs and distributed placement are rejected as unsupported there.
@@ -44,6 +44,7 @@ mod input_transfer;
 mod intervention;
 mod memory;
 mod operators;
+mod performance;
 mod prediction;
 mod prediction_binding;
 mod quantized;

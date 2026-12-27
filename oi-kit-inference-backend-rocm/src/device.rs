@@ -111,6 +111,8 @@ struct ContextInner {
     gemm: saferocm::Gemm,
     row_order_gemm: saferocm::Gemm,
     validation: Mutex<Validation>,
+    /// Storage only. Each pending readback belongs to a single submission.
+    words: saferocm::array::WordMailbox,
     fenced: AtomicBool,
     /// Device tables shared by this timeline's operators, by key.
     tables: Mutex<HashMap<TableKey, saferocm::Array>>,
@@ -218,6 +220,7 @@ impl RocmContext {
                 gemm,
                 row_order_gemm,
                 validation: Mutex::new(Validation::new(status)),
+                words: Default::default(),
                 fenced: AtomicBool::new(false),
                 tables: Mutex::new(HashMap::new()),
                 promotions: AtomicU64::new(0),
@@ -310,6 +313,10 @@ impl RocmContext {
             saferocm::DType::F16 | saferocm::DType::BF16 => &self.inner.row_order_gemm,
             _ => &self.inner.gemm,
         }
+    }
+
+    pub(crate) fn words(&self) -> &saferocm::array::WordMailbox {
+        &self.inner.words
     }
 
     pub(crate) fn validation(&self) -> MutexGuard<'_, Validation> {

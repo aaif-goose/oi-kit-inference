@@ -278,6 +278,7 @@ impl Device {
     pub fn synchronize(&self) -> Result<()> {
         let hip = self.activate()?;
         self.count_host_wait();
+        crate::profiling::record(|s| s.synchronizations += 1);
         // SAFETY: plain call.
         hip_check(
             unsafe { hip.hipDeviceSynchronize() },

@@ -13,8 +13,9 @@
 //!
 //! The launch stage is a runtime argument: 0 reduces whole rows into the
 //! outputs, 1 reduces contiguous segments of rows into partial states, 2
-//! merges a row's partial states into the outputs, and 3 (softmax only)
-//! writes the normalized elements from a row's final state.
+//! merges a row's partial states into the outputs, 4 runs stages 1 and 2
+//! for a row in one group with the same order, and 3 (softmax only) writes
+//! the normalized elements from a row's final state.
 
 use std::sync::OnceLock;
 
@@ -345,16 +346,46 @@ __device__ inline long long saferocm_reduced_offset(
 #endif
 }
 
+/* Pairwise merge of a group's lanes `0 <= lane < 2 * off` (lane `i` takes
+   lane `i + s` for `s = off, ..., 1`), in shared memory with block
+   barriers while partners are in another wavefront, then by shuffles.
+   Every thread of the block takes part; lane 0 returns the result. */
+__device__ inline St saferocm_group_merge(St s, St* lanes, int tid, int lane, int group, int off)
+{
+    if (off >= warpSize) {
+        lanes[tid] = s;
+        __syncthreads();
+        for (; off >= warpSize; off >>= 1) {
+            if (lane < off) {
+                lanes[tid] = saferocm_merge(lanes[tid], lanes[tid + off]);
+            }
+            __syncthreads();
+        }
+        s = lanes[tid];
+    }
+    const int width = group < warpSize ? group : warpSize;
+    for (; off > 0; off >>= 1) {
+        St other;
+        other.a = __shfl_down(s.a, off, width);
+        other.b = __shfl_down(s.b, off, width);
+        other.i = __shfl_down(s.i, off, width);
+        if (lane < off) {
+            s = saferocm_merge(s, other);
+        }
+    }
+    return s;
+}
+
 extern "C" __global__ void ENTRY(
     const A* in, void* out0, void* out1, St* part, St* fin,
     long long rows, long long n, long long segs, long long seg_len, int stage, int group,
-    saferocm_reduce_geometry g)
+    int merge_group, saferocm_reduce_geometry g)
 {
     extern __shared__ St saferocm_lanes[];
     const int tid = threadIdx.x;
     const int lane = tid % group;
     const long long groups = blockDim.x / group;
-    const long long virt = stage == 2 ? rows : rows * segs;
+    const long long virt = stage == 2 || stage == 4 ? rows : rows * segs;
     for (long long first = (long long)blockIdx.x * groups; first < virt;
          first += (long long)gridDim.x * groups) {
         const long long v = first + tid / group;
@@ -362,7 +393,7 @@ extern "C" __global__ void ENTRY(
         long long row = 0;
         long long seg = 0;
         if (active) {
-            if (stage == 2) {
+            if (stage == 2 || stage == 4) {
                 row = v;
             } else {
                 row = saferocm_divmod(v, segs, &seg);
@@ -405,6 +436,40 @@ extern "C" __global__ void ENTRY(
 #endif
             continue;
         }
+        if (stage == 4) {
+            /* Stages 1 and 2 in one pass, in their order: the group folds
+               and merges each segment, merge lane `seg % merge_group` takes
+               the segment's state in segment order, then the merge lanes
+               merge. */
+            St merged = saferocm_identity();
+            for (long long seg_i = 0; seg_i < segs; ++seg_i) {
+                const long long first_j = seg_i * seg_len;
+                const long long end_j = first_j + seg_len < n ? first_j + seg_len : n;
+                St part_s = saferocm_identity();
+                if (active) {
+                    for (long long j = first_j + lane; j < end_j; j += group) {
+                        part_s = saferocm_element(
+                            part_s, LOAD(in[io + saferocm_reduced_offset(g, g.rin, j)]), j);
+                    }
+                }
+                part_s = saferocm_group_merge(part_s, saferocm_lanes, tid, lane, group, group >> 1);
+                __syncthreads();
+                if (lane == 0) {
+                    saferocm_lanes[tid] = part_s;
+                }
+                __syncthreads();
+                if (lane == (int)(seg_i % merge_group)) {
+                    merged = saferocm_merge(merged, saferocm_lanes[tid - lane]);
+                }
+                __syncthreads();
+            }
+            merged = saferocm_group_merge(merged, saferocm_lanes, tid, lane, group, merge_group >> 1);
+            if (active && lane == 0) {
+                saferocm_finish(merged, out0, out1, fin, row, o0, o1, n);
+            }
+            __syncthreads();
+            continue;
+        }
         St s = saferocm_identity();
         if (active) {
             if (stage == 2) {
@@ -420,29 +485,7 @@ extern "C" __global__ void ENTRY(
         /* Rounds whose partner lies in another wavefront merge through
            shared memory, the rest through shuffles; either way lane `i`
            takes lane `i + off`. */
-        int off = group >> 1;
-        if (off >= warpSize) {
-            saferocm_lanes[tid] = s;
-            __syncthreads();
-            for (; off >= warpSize; off >>= 1) {
-                if (lane < off) {
-                    saferocm_lanes[tid] =
-                        saferocm_merge(saferocm_lanes[tid], saferocm_lanes[tid + off]);
-                }
-                __syncthreads();
-            }
-            s = saferocm_lanes[tid];
-        }
-        const int width = group < warpSize ? group : warpSize;
-        for (; off > 0; off >>= 1) {
-            St other;
-            other.a = __shfl_down(s.a, off, width);
-            other.b = __shfl_down(s.b, off, width);
-            other.i = __shfl_down(s.i, off, width);
-            if (lane < off) {
-                s = saferocm_merge(s, other);
-            }
-        }
+        s = saferocm_group_merge(s, saferocm_lanes, tid, lane, group, group >> 1);
         if (active && lane == 0) {
             if (stage == 1) {
                 part[v] = s;

@@ -23,6 +23,7 @@ use crate::{into_failure, RocmContext, RocmTensor};
 /// Uploads `ids` as an I32 tensor of shape `[1, ids.len()]` on `context`.
 /// Never waits beyond the staging pool's flow control.
 pub fn upload_token_ids(ids: &[u32], context: &RocmContext) -> Result<RocmTensor, BackendFailure> {
+    let _profile = crate::performance::Profile::begin();
     context.check_healthy()?;
     let values = ids
         .iter()

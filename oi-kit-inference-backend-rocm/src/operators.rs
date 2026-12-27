@@ -17,6 +17,7 @@
 //! `quantized`); block formats without device kernels are refused while
 //! loading.
 
+use oi_kit_inference_core::performance::implementation;
 use oi_kit_inference_nn::{
     operation_geometry::NormalizationGeometry, EmbeddingOperator, EmbeddingSpec, Error,
     LinearArithmetic, LinearOperator, LinearSpec, NormalizationConstructionSpec,
@@ -24,14 +25,17 @@ use oi_kit_inference_nn::{
     ProjectionInputObserver, Tensor, TensorElementType,
 };
 use saferocm::{
-    array::{ReduceOrder, RmsNormParams, RmsNormScale},
+    array::{
+        BlockFormat, PackedRowProjection, ReduceOrder, RmsNormParams, RmsNormScale, RowEpilogue,
+        RowProjection, MAX_ROW_PROJECTIONS,
+    },
     DType,
 };
 
 use crate::{
     error::{invalid, unsupported},
-    quantized::{dequantized, packed_projection, packed_rows, weight_blocks},
-    tensor::{compute_dtype, element, promotion, require_float, wrap},
+    quantized::{dequantized, packed_format, packed_projection, packed_rows, weight_blocks},
+    tensor::{compute_dtype, element, native, promotion, require_float, wrap},
     RocmContext, RocmTensor,
 };
 
@@ -152,6 +156,38 @@ impl RocmLinear {
         })
     }
 
+    /// Only fuse exact, non-broadcast additions. A promoted result or a
+    /// broadcast residual takes the ordinary elementwise operation.
+    pub(crate) fn try_project_residual(
+        &self,
+        input: &RocmTensor,
+        residual: &RocmTensor,
+        context: &RocmContext,
+    ) -> Result<Option<RocmTensor>, Error> {
+        let Some((width, outer)) = residual.shape().split_last() else {
+            return Ok(None);
+        };
+        if residual.dtype() != input.dtype()
+            || self.weight.as_ref().shape().first() != Some(width)
+            || input
+                .shape()
+                .split_last()
+                .is_none_or(|(_, shape)| outer != shape)
+        {
+            return Ok(None);
+        }
+        let outputs = projected_rows(
+            &[self],
+            input,
+            RowEpilogue::Residual(residual.array()),
+            context,
+        )?;
+        if outputs.is_some() {
+            implementation("rocm.residual_epilogue");
+        }
+        Ok(outputs.and_then(|mut values| values.pop()))
+    }
+
     /// The F32 or explicit element the input is converted to, or `None` for
     /// native arithmetic.
     fn compute_element(&self) -> Option<TensorElementType> {
@@ -198,6 +234,23 @@ impl LinearOperator<RocmTensor> for RocmLinear {
 
     fn forward(&mut self, input: &RocmTensor, context: &RocmContext) -> Result<RocmTensor, Error> {
         self.forward_with_input_observer(input, context, None)
+    }
+
+    fn forward_shared<const N: usize>(
+        projections: [&mut Self; N],
+        input: &RocmTensor,
+        context: &RocmContext,
+    ) -> Result<[RocmTensor; N], Error> {
+        if (2..=MAX_ROW_PROJECTIONS).contains(&N) {
+            let shared: [&Self; N] = projections.each_ref().map(|p| &**p);
+            if let Some(outputs) = projected_rows(&shared, input, RowEpilogue::Plain, context)? {
+                return outputs
+                    .try_into()
+                    .map_err(|_| invalid("missing shared projection"));
+            }
+        }
+        implementation("rocm.independent_projections");
+        oi_kit_inference_nn::project_independently(projections, input, context)
     }
 
     fn forward_with_input_observer(
@@ -262,6 +315,139 @@ impl LinearOperator<RocmTensor> for RocmLinear {
             Ok(output)
         }
     }
+}
+
+/// `projections` of one input row in one launch through
+/// [`saferocm::Gemm::linear_rows`], followed by `epilogue`, or `None` when
+/// a projection is outside that kernel's class. Inside it (one input row,
+/// dense weights and biases of the input's float dtype, native
+/// arithmetic) the native projection is exactly `Gemm::linear` on the
+/// stored operands, whose values `linear_rows` reproduces bit for bit, so
+/// each result equals the separate projection (and its epilogue) for
+/// finite values; NaN results stay NaN. Packed weights take
+/// [`packed_rows_projected`] instead.
+pub(crate) fn projected_rows(
+    projections: &[&RocmLinear],
+    input: &RocmTensor,
+    epilogue: RowEpilogue<'_>,
+    context: &RocmContext,
+) -> Result<Option<Vec<RocmTensor>>, Error> {
+    let dtype = input.dtype();
+    let gemm = context.projection_gemm(dtype);
+    if !gemm.takes_row(input.array()) {
+        return Ok(None);
+    }
+    // A gate and its companion share indexing inside the fused fold.
+    // Different views or bias presence are valid independent projections.
+    if let ([gate, up], RowEpilogue::Gated(_)) = (projections, epilogue) {
+        let (g, u) = (gate.weight.as_ref().array(), up.weight.as_ref().array());
+        if g.shape() != u.shape()
+            || g.strides() != u.strides()
+            || gate.bias.is_some() != up.bias.is_some()
+        {
+            return Ok(None);
+        }
+    }
+    for projection in projections {
+        if !matches!(
+            projection.arithmetic,
+            LinearArithmetic::Native | LinearArithmetic::GgmlBlockDot
+        ) || !matches!(projection.weight.as_ref().shape(), [rows, cols] if *rows > 0 && Some(cols) == input.shape().last())
+        {
+            return Ok(None);
+        }
+    }
+    let in_class = |projection: &&RocmLinear| {
+        let weight = projection.weight.as_ref();
+        !weight.is_packed()
+            && weight.dtype() == dtype
+            && projection
+                .bias
+                .as_ref()
+                .is_none_or(|bias| bias.as_ref().dtype() == dtype)
+    };
+    if !projections.iter().all(in_class) {
+        return packed_rows_projected(projections, input, epilogue, context);
+    }
+    let rows: Vec<RowProjection<'_>> = projections
+        .iter()
+        .map(|projection| RowProjection {
+            weight: projection.weight.as_ref().array(),
+            bias: projection.bias.as_ref().map(|bias| bias.as_ref().array()),
+        })
+        .collect();
+    let outputs = gemm
+        .linear_rows(context.stream(), input.array(), &rows, epilogue)
+        .map_err(native(context, "linear_rows"))?;
+    implementation("rocm.dense_rows");
+    outputs
+        .into_iter()
+        .map(|output| wrap(Ok(output), context, "linear_rows"))
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+}
+
+/// [`projected_rows`] for packed weights through
+/// [`saferocm::Gemm::packed_linear_rows`]: an F32 input row, packed
+/// weights under native arithmetic and F32 biases, the product's values
+/// being exactly those of [`packed_projection`]. Plain projections of
+/// several formats run one launch per format; an epilogue needs one
+/// format. `None` outside that class.
+fn packed_rows_projected(
+    projections: &[&RocmLinear],
+    input: &RocmTensor,
+    epilogue: RowEpilogue<'_>,
+    context: &RocmContext,
+) -> Result<Option<Vec<RocmTensor>>, Error> {
+    let in_class = |projection: &&RocmLinear| {
+        let weight = projection.weight.as_ref();
+        weight.is_packed()
+            && weight.array().layout().offset().is_multiple_of(2)
+            && weight.array().strides()[0] % 2 == 0
+            && projection
+                .bias
+                .as_ref()
+                .is_none_or(|bias| bias.as_ref().dtype() == DType::F32)
+    };
+    if input.dtype() != DType::F32 || !projections.iter().all(in_class) {
+        return Ok(None);
+    }
+    let formats = projections
+        .iter()
+        .map(|projection| packed_format(projection.weight.as_ref()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut groups: Vec<(BlockFormat, Vec<usize>)> = Vec::new();
+    for (index, &format) in formats.iter().enumerate() {
+        match groups.iter_mut().find(|(group, _)| *group == format) {
+            Some((_, members)) => members.push(index),
+            None => groups.push((format, vec![index])),
+        }
+    }
+    if groups.len() > 1 && !matches!(epilogue, RowEpilogue::Plain) {
+        return Ok(None);
+    }
+    let mut outputs: Vec<Option<RocmTensor>> = vec![None; projections.len()];
+    for (format, members) in groups {
+        let matrices: Vec<PackedRowProjection<'_>> = members
+            .iter()
+            .map(|&index| PackedRowProjection {
+                blocks: projections[index].weight.as_ref().array(),
+                bias: projections[index]
+                    .bias
+                    .as_ref()
+                    .map(|bias| bias.as_ref().array()),
+            })
+            .collect();
+        let results = context
+            .gemm()
+            .packed_linear_rows(context.stream(), input.array(), format, &matrices, epilogue)
+            .map_err(native(context, "packed_linear_rows"))?;
+        implementation("rocm.packed_rows");
+        for (&index, result) in members.iter().zip(results) {
+            outputs[index] = Some(wrap(Ok(result), context, "packed_linear_rows")?);
+        }
+    }
+    Ok(Some(outputs.into_iter().flatten().collect()))
 }
 
 /// Vocabulary embedding and tied readout with a dense weight or a weight
@@ -360,16 +546,15 @@ pub(crate) enum Gain<'a> {
 }
 
 /// RMS normalization over the last axis, optionally in `groups` independent
-/// groups of features, with the F32 mean of squares accumulated in `order`,
-/// in one launch.
+/// groups of features, with optional residual addition in the same launch.
 pub(crate) fn rms(
     input: &RocmTensor,
+    branch: Option<&RocmTensor>,
     gain: Gain<'_>,
     groups: Option<i32>,
     epsilon: f32,
-    order: ReduceOrder,
     context: &RocmContext,
-) -> Result<RocmTensor, Error> {
+) -> Result<(RocmTensor, Option<RocmTensor>), Error> {
     let width = NormalizationGeometry::new(input.shape(), epsilon)?.width();
     require_float(input, "RMS normalization")?;
     if let Gain::Rounded(weight) | Gain::Float(weight, _) = gain {
@@ -404,19 +589,23 @@ pub(crate) fn rms(
         },
         _ => RmsNormScale::Unit,
     };
-    wrap(
-        input.array().rms_norm(
+    let (normalized, sum) = input
+        .array()
+        .rms_norm(
             context.stream(),
+            branch.map(RocmTensor::array),
             scale,
             &RmsNormParams {
                 epsilon,
                 groups: groups as usize,
-                order,
+                order: ReduceOrder::Auto,
             },
-        ),
-        context,
-        "rms_norm",
-    )
+        )
+        .map_err(native(context, "rms_norm"))?;
+    Ok((
+        RocmTensor::from_array(normalized)?,
+        sum.map(RocmTensor::from_array).transpose()?,
+    ))
 }
 
 /// RMS normalization of `EightLaneInputPrecision`: the neutral eight-lane
@@ -514,6 +703,16 @@ impl RocmNormalization {
             reduction: spec.reduction,
         })
     }
+
+    fn gain(&self) -> Gain<'_> {
+        match &self.weight {
+            None => Gain::Unit,
+            Some(weight) if self.offset.is_none() && self.groups.is_none() => {
+                Gain::Rounded(weight.as_ref())
+            }
+            Some(weight) => Gain::Float(weight.as_ref(), self.offset.unwrap_or(0.0)),
+        }
+    }
 }
 
 impl NormalizationOperator<RocmTensor> for RocmNormalization {
@@ -530,21 +729,36 @@ impl NormalizationOperator<RocmTensor> for RocmNormalization {
                 context,
             );
         }
-        // `new` refuses the channel-major and cascaded reductions.
-        let gain = match &self.weight {
-            None => Gain::Unit,
-            Some(weight) if self.offset.is_none() && self.groups.is_none() => {
-                Gain::Rounded(weight.as_ref())
-            }
-            Some(weight) => Gain::Float(weight.as_ref(), self.offset.unwrap_or(0.0)),
-        };
-        rms(
-            input,
-            gain,
-            self.groups,
-            self.epsilon,
-            ReduceOrder::Auto,
-            context,
-        )
+        Ok(rms(input, None, self.gain(), self.groups, self.epsilon, context)?.0)
+    }
+
+    fn forward_residual(
+        &mut self,
+        residual: &RocmTensor,
+        branch: &RocmTensor,
+        context: &RocmContext,
+    ) -> Result<(RocmTensor, RocmTensor), Error> {
+        if self.reduction != NormalizationReduction::EightLaneInputPrecision
+            && residual.dtype().is_float()
+            && residual.dtype() == branch.dtype()
+            && residual.shape() == branch.shape()
+            && residual.shape().last() == Some(&self.width)
+            && branch.array().is_contiguous()
+        {
+            implementation("rocm.residual_rms");
+            let (normalized, sum) = rms(
+                residual,
+                Some(branch),
+                self.gain(),
+                self.groups,
+                self.epsilon,
+                context,
+            )?;
+            return Ok((sum.expect("RMS with a branch produces the sum"), normalized));
+        }
+        implementation("rocm.separate_residual_rms");
+        let sum = residual.add(branch, context)?;
+        let normalized = self.forward(&sum, context)?;
+        Ok((sum, normalized))
     }
 }

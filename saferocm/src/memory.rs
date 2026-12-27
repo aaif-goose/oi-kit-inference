@@ -937,10 +937,15 @@ impl Device {
                 uses.record(stream, *seq, Access::Write);
             }
         }
+        let ptr = allocated?;
+        crate::profiling::record(|s| {
+            s.allocations += 1;
+            s.allocated_bytes = s.allocated_bytes.saturating_add(len as u64);
+        });
         Ok(DeviceBuffer {
             inner: Arc::new(BufferInner {
                 device: self.clone(),
-                ptr: allocated?,
+                ptr,
                 len,
                 class,
                 uses,
@@ -1355,7 +1360,18 @@ impl Stream {
                     "hipMemcpyAsync",
                 )
             })
-            .map(|(completion, ())| completion)
+            .map(|(completion, ())| {
+                crate::profiling::record(|s| {
+                    if kind == sys::hipMemcpyHostToDevice {
+                        s.uploads += 1;
+                        s.uploaded_bytes = s.uploaded_bytes.saturating_add(bytes as u64);
+                    } else if kind == sys::hipMemcpyDeviceToHost {
+                        s.downloads += 1;
+                        s.downloaded_bytes = s.downloaded_bytes.saturating_add(bytes as u64);
+                    }
+                });
+                completion
+            })
     }
 
     /// Copies `bytes` from pinned host memory into a device buffer.

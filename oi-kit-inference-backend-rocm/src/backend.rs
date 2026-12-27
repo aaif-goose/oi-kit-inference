@@ -2,22 +2,22 @@
 
 use std::convert::Infallible;
 
-use oi_kit_inference_core::SubmissionBackend;
+use oi_kit_inference_core::{performance::implementation, SubmissionBackend};
 use oi_kit_inference_nn::{
     AttentionMask, AttentionRequest, EmbeddingSpec, Error, GatedProductActivation,
-    GatedProductPolicy, LinearSpec, NeuralBackend, NeuralOperatorCapabilities,
-    NormalizationConstructionSpec, PreparedRotarySpec, ProjectionInputObserver,
-    RowParallelProjection, Tensor,
+    GatedProductPolicy, LinearOperator, LinearSpec, NeuralBackend, NeuralOperatorCapabilities,
+    NormalizationConstructionSpec, NormalizationOperator, PreparedRotarySpec,
+    ProjectionInputObserver, RowParallelProjection, Tensor,
 };
 use saferocm::{
-    array::{GateActivation, GatedParams, ReduceOp, ReduceOrder},
+    array::{GateActivation, GatedParams, ReduceOp, RowEpilogue},
     BinaryOp, DType, Scalar, UnaryOp,
 };
 
 use crate::{
     attention::{self, ScoreAdjustments},
     error::invalid,
-    operators::{native_projection, rms, Gain},
+    operators::{native_projection, projected_rows, rms, Gain},
     tensor::{compute_dtype, native, require_float, wrap},
     RocmCompletion, RocmContext, RocmEmbedding, RocmLinear, RocmNormalization, RocmRotary,
     RocmTensor,
@@ -161,6 +161,16 @@ fn gated_product(
     if gate.dtype() != up.dtype() {
         return promoted_gated_product(gate, up, policy, context);
     }
+    wrap(
+        gate.array()
+            .gated_product(context.stream(), up.array(), &gated_params(policy)?),
+        context,
+        "gated_product",
+    )
+}
+
+/// The kernel parameters of a validated policy without softcaps.
+fn gated_params(policy: GatedProductPolicy) -> Result<GatedParams, Error> {
     let activation = match policy.activation() {
         GatedProductActivation::Silu
             if policy.sigmoid_multiplier() == 1. && !policy.multiply_before_sigmoid() =>
@@ -179,20 +189,12 @@ fn gated_product(
             ))
         }
     };
-    wrap(
-        gate.array().gated_product(
-            context.stream(),
-            up.array(),
-            &GatedParams {
-                activation,
-                gate_upper_bound: policy.gate_upper_bound(),
-                up_absolute_bound: policy.up_absolute_bound(),
-                up_offset: policy.up_offset(),
-            },
-        ),
-        context,
-        "gated_product",
-    )
+    Ok(GatedParams {
+        activation,
+        gate_upper_bound: policy.gate_upper_bound(),
+        up_absolute_bound: policy.up_absolute_bound(),
+        up_offset: policy.up_offset(),
+    })
 }
 
 /// The gated product of a gate and `up` of different float dtypes: each
@@ -354,14 +356,7 @@ impl NeuralBackend for RocmNeuralBackend {
         let gated = input
             .cast_dtype(DType::F32, context)?
             .multiply(&gate, context)?;
-        let normalized = rms(
-            &gated,
-            Gain::Unit,
-            Some(groups),
-            epsilon,
-            ReduceOrder::Auto,
-            context,
-        )?;
+        let (normalized, _) = rms(&gated, None, Gain::Unit, Some(groups), epsilon, context)?;
         let weight = weight.cast_dtype(dtype, context)?;
         normalized
             .cast_dtype(dtype, context)?
@@ -383,14 +378,7 @@ impl NeuralBackend for RocmNeuralBackend {
         require_float(input, "output-gated grouped RMS normalization")?;
         let dtype = input.dtype();
         let wide = input.cast_dtype(DType::F32, context)?;
-        let normalized = rms(
-            &wide,
-            Gain::Unit,
-            Some(groups),
-            epsilon,
-            ReduceOrder::Auto,
-            context,
-        )?;
+        let (normalized, _) = rms(&wide, None, Gain::Unit, Some(groups), epsilon, context)?;
         let gain = weight.cast_dtype(DType::F32, context)?;
         let scaled = match arithmetic {
             oi_kit_inference_nn::OutputGatedNormArithmetic::Float32 => {
@@ -426,7 +414,7 @@ impl NeuralBackend for RocmNeuralBackend {
         epsilon: f32,
         context: &RocmContext,
     ) -> Result<RocmTensor, Error> {
-        rms(input, Gain::Unit, None, epsilon, ReduceOrder::Auto, context)
+        Ok(rms(input, None, Gain::Unit, None, epsilon, context)?.0)
     }
 
     fn rms_norm_with_weight(
@@ -436,14 +424,7 @@ impl NeuralBackend for RocmNeuralBackend {
         context: &RocmContext,
     ) -> Result<RocmTensor, Error> {
         let (input, weight) = (&*input.logical(context)?, &*weight.logical(context)?);
-        rms(
-            input,
-            Gain::Rounded(weight),
-            None,
-            epsilon,
-            ReduceOrder::Auto,
-            context,
-        )
+        Ok(rms(input, None, Gain::Rounded(weight), None, epsilon, context)?.0)
     }
 
     fn gated_product(
@@ -452,6 +433,97 @@ impl NeuralBackend for RocmNeuralBackend {
         policy: GatedProductPolicy,
         context: &RocmContext,
     ) -> Result<RocmTensor, Error> {
+        gated_product(&gate, &up, policy, context)
+    }
+
+    /// Keep the full projection width for choosing the fold. Each block
+    /// emits one key for the admitted prefix after output rounding. Only
+    /// the device index or error word survives the final reduction.
+    fn project_greedy(
+        projection: &mut RocmLinear,
+        input: &RocmTensor,
+        admitted: std::num::NonZeroUsize,
+        context: &RocmContext,
+    ) -> Result<Option<RocmTensor>, Error> {
+        let [width, _] = projection.weight.as_ref().shape() else {
+            return Ok(None);
+        };
+        if !matches!(input.shape(), [1, 1, _])
+            || *width <= 0
+            || !saferocm::array::GreedyKernel::supported(context.device())
+        {
+            return Ok(None);
+        }
+        let admitted = admitted.get().min(*width as usize);
+        let outputs = projected_rows(
+            &[projection],
+            input,
+            RowEpilogue::Greedy { admitted },
+            context,
+        )?;
+        let Some(word) = outputs.and_then(|mut values| values.pop()) else {
+            implementation("rocm.separate_greedy");
+            return Ok(None);
+        };
+        implementation("rocm.greedy_epilogue");
+        word.reshape(&[1, 1, 1], context).map(Some)
+    }
+
+    /// The addition runs in the projection's store when the projection is
+    /// in the native single-row class and the residual has its dtype and
+    /// shape: the rounded projection plus the residual, rounded once, as
+    /// the separate addition computes it.
+    fn project_residual(
+        projection: &mut RocmLinear,
+        input: &RocmTensor,
+        residual: &RocmTensor,
+        context: &RocmContext,
+    ) -> Result<RocmTensor, Error> {
+        if let Some(sum) = projection.try_project_residual(input, residual, context)? {
+            return Ok(sum);
+        }
+        implementation("rocm.separate_residual");
+        residual.add(&projection.forward(input, context)?, context)
+    }
+
+    fn project_residual_normalized(
+        projection: &mut RocmLinear,
+        input: &RocmTensor,
+        residual: &RocmTensor,
+        normalization: &mut RocmNormalization,
+        context: &RocmContext,
+    ) -> Result<(RocmTensor, RocmTensor), Error> {
+        if let Some(sum) = projection.try_project_residual(input, residual, context)? {
+            let normalized = normalization.forward(&sum, context)?;
+            return Ok((sum, normalized));
+        }
+        normalization.forward_residual(residual, &projection.forward(input, context)?, context)
+    }
+
+    /// The gate and up projections and the gated product in one launch
+    /// when both projections are in the native single-row class and the
+    /// policy has no softcaps; each projection is rounded before the
+    /// gated product, as in the separate operations.
+    fn project_gated_product(
+        gate: &mut RocmLinear,
+        up: &mut RocmLinear,
+        input: &RocmTensor,
+        policy: GatedProductPolicy,
+        context: &RocmContext,
+    ) -> Result<RocmTensor, Error> {
+        policy.validate()?;
+        if policy.softcaps().is_none() {
+            if let Ok(params) = gated_params(policy) {
+                if let Some(mut outputs) =
+                    projected_rows(&[gate, up], input, RowEpilogue::Gated(params), context)?
+                {
+                    implementation("rocm.gated_epilogue");
+                    return Ok(outputs.remove(0));
+                }
+            }
+        }
+        implementation("rocm.separate_gated_product");
+        let [gate, up] = RocmLinear::forward_shared([gate, up], input, context)?;
         gated_product(&gate, &up, policy, context)
     }
 

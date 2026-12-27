@@ -17,6 +17,7 @@ mod gemv;
 mod kernel;
 pub mod kernels;
 mod memory;
+pub mod profiling;
 mod staging;
 mod stream;
 mod sync;

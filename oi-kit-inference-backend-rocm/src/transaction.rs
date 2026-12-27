@@ -70,6 +70,7 @@ pub struct RocmTextScope {
     context: RocmContext,
     lease: Option<SubmissionLease>,
     validation: Option<RocmValidationScope>,
+    _profile: crate::performance::Profile,
 }
 
 impl std::fmt::Debug for RocmTextScope {
@@ -85,8 +86,10 @@ impl RocmTextScope {
     /// Opens the scope of one invocation holding `lease`, after releasing
     /// what earlier invocations retired.
     pub fn begin(context: &RocmContext, lease: SubmissionLease) -> Result<Self, BackendFailure> {
+        let profile = crate::performance::Profile::begin();
         context.refresh_native_session()?;
         Ok(Self {
+            _profile: profile,
             validation: Some(context.begin_validation()?),
             context: context.clone(),
             lease: Some(lease),

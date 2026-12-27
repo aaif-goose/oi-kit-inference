@@ -1064,6 +1064,9 @@ impl Function {
                     "hipModuleLaunchKernel",
                 )
             })
-            .map(|(completion, ())| completion)
+            .map(|(completion, ())| {
+                crate::profiling::record(|s| s.launches += 1);
+                completion
+            })
     }
 }

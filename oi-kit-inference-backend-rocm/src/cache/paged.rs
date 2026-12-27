@@ -767,7 +767,7 @@ impl RocmPagedAttention {
             .scan
             .window
             .map_or(0, |window| (end - i64::from(window)).max(0) as usize);
-        let output = gathered
+        let (output, form) = gathered
             .queries
             .array()
             .decode_attention(
@@ -784,6 +784,7 @@ impl RocmPagedAttention {
                 },
             )
             .map_err(&fail)?;
+        crate::attention::record_decode_form(form);
         tensor(output)
     }
 }

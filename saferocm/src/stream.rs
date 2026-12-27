@@ -253,6 +253,7 @@ impl StreamInner {
             self.record_progress();
         }
         drop(tail);
+        crate::profiling::record(|s| s.submissions += 1);
         result.map(|value| (Completion::point(Arc::clone(self), seq), value))
     }
 
@@ -456,16 +457,18 @@ impl StreamInner {
     /// [`PROGRESS_INTERVAL`] submissions, the bound is on the device time of
     /// at most that many consecutive submissions, not on the whole queue.
     pub(crate) fn wait(&self, seq: u64) -> Result<()> {
-        if seq > self.completed.load(Ordering::Acquire) {
-            self.device.count_host_wait();
+        let mut timer = crate::profiling::Wait::start();
+        if seq <= self.completed.load(Ordering::Acquire) {
+            return Ok(());
         }
+        self.device.count_host_wait();
         let bound = wait_bound();
         let mut progress = (self.completed.load(Ordering::Acquire), Instant::now());
         loop {
             match self.status(seq) {
                 Status::Complete => return Ok(()),
                 Status::Failed(reason) => return Err(Error::ExecutionFailed(reason)),
-                Status::Pending => {}
+                Status::Pending => crate::profiling::Wait::pending(&mut timer),
             }
             if crate::teardown::open().is_none() {
                 return Err(Error::ExecutionFailed("the process is exiting".into()));
@@ -497,12 +500,13 @@ impl StreamInner {
     /// Returns whether it completed; a wait that had to sleep counts as one
     /// host wait.
     pub(crate) fn wait_until(&self, seq: u64, deadline: Instant) -> Result<bool> {
+        let mut timer = crate::profiling::Wait::start();
         let mut counted = false;
         loop {
             match self.status(seq) {
                 Status::Complete => return Ok(true),
                 Status::Failed(reason) => return Err(Error::ExecutionFailed(reason)),
-                Status::Pending => {}
+                Status::Pending => crate::profiling::Wait::pending(&mut timer),
             }
             if crate::teardown::open().is_none() {
                 return Err(Error::ExecutionFailed("the process is exiting".into()));
@@ -678,6 +682,7 @@ impl Stream {
 
     /// Blocks until all work submitted so far completes.
     pub fn synchronize(&self) -> Result<()> {
+        crate::profiling::record(|s| s.synchronizations += 1);
         self.completion().wait()
     }
 

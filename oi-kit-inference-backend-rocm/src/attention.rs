@@ -10,7 +10,7 @@
 //! attention, whose row sees every key.
 //!
 //! One query position per sequence (decode) of F32, F16 or BF16 runs as
-//! one launch of `saferocm`'s decode attention instead, reading the keys
+//! one or three launches of `saferocm`'s decode attention, reading the keys
 //! and values through their strides, with the same rounding points as the
 //! composed path in the work dtype (see `Array::decode_attention`): the
 //! scores, softcap, mask and probabilities are rounded where the composed
@@ -63,9 +63,11 @@ pub(crate) const INPUT_SCORE_WORKSPACE:
     oi_kit_inference_core::attention::InputScoreAttentionMechanism {
         // Prompt tiles pad at most one axis: when heads are tiled each
         // tile has one position, otherwise all heads fit. Two F32 slots
-        // per score cover that padding. Decode also keeps two statistics
-        // and a partial value vector per key range. Longer contexts can
-        // only increase the range width, so the minimum bounds their count.
+        // per score cover that padding. Decode has one score per key plus
+        // one partial vector per chunk. Split (more than one chunk) also
+        // uses a maximum per >=32-key tile, a sum per chunk, two statistics
+        // per row and one counter per KV head. The second score slot and
+        // two partition slots together bound those scalars.
         fused: Some(oi_kit_inference_core::attention::FusedAttentionWorkspace {
             score_bytes: 8,
             keys_per_partition: std::num::NonZeroU32::new(saferocm::array::KEY_CHUNK as u32)
@@ -283,7 +285,7 @@ pub(crate) fn attention_with_window(
     let fail = native(context, "attention");
     if let Some((mask, sinks)) = decode_class(query_len, heads, dtype, &adjustments) {
         let first_visible = window.map_or(0, |window| (key_len - window).max(0) as usize);
-        let output = queries
+        let (output, form) = queries
             .array()
             .decode_attention(
                 stream,
@@ -299,6 +301,7 @@ pub(crate) fn attention_with_window(
                 },
             )
             .map_err(&fail)?;
+        record_decode_form(form);
         return RocmTensor::from_array(output);
     }
     if let Some((window, sinks)) =
@@ -319,8 +322,10 @@ pub(crate) fn attention_with_window(
                 },
             )
             .map_err(&fail)?;
+        oi_kit_inference_core::performance::implementation("rocm.prompt_attention");
         return RocmTensor::from_array(output);
     }
+    oi_kit_inference_core::performance::implementation("rocm.composed_attention");
     let visibility = window
         .map(|window| {
             causal_visibility(
@@ -531,4 +536,12 @@ pub(crate) fn segmented(
         offset += length;
     }
     RocmTensor::concatenate(&outputs, 0, context)
+}
+
+pub(crate) fn record_decode_form(form: saferocm::array::AttentionForm) {
+    use saferocm::array::AttentionForm;
+    oi_kit_inference_core::performance::implementation(match form {
+        AttentionForm::Rows => "rocm.decode_rows",
+        AttentionForm::Split => "rocm.decode_split",
+    });
 }

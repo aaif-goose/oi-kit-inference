@@ -172,6 +172,14 @@ pub enum LinalgKernel {
     /// The row-tiled kernel that folds each row as the matrix-vector
     /// kernel folds it alone, with 16-byte or element loads.
     MatrixVectorRows { dtype: DType, vector: bool },
+    /// The grouped matrix-vector kernel behind [`Gemm::linear_rows`].
+    ///
+    /// [`Gemm::linear_rows`]: crate::gemm::Gemm::linear_rows
+    MatrixVectorGrouped {
+        dtype: DType,
+        vector: bool,
+        select: bool,
+    },
     /// im2col over NHWC input for convolutions and transposed
     /// convolutions.
     Im2col { dtype: DType },
@@ -209,6 +217,11 @@ impl LinalgKernel {
             Self::MatrixVectorRows { dtype, vector } => {
                 crate::gemv::gemv_rows_source(dtype, vector)
             }
+            Self::MatrixVectorGrouped {
+                dtype,
+                vector,
+                select,
+            } => crate::gemv::grouped_source(dtype, vector, select),
             Self::Im2col { dtype } => {
                 static TABLE: OnceLock<SourceTable> = OnceLock::new();
                 instantiated(&TABLE, &text[0], "saferocm_im2col", &params(dtype))
@@ -242,6 +255,26 @@ impl LinalgKernel {
                     Self::MatrixVectorRows {
                         dtype,
                         vector: true,
+                    },
+                    Self::MatrixVectorGrouped {
+                        dtype,
+                        vector: false,
+                        select: false,
+                    },
+                    Self::MatrixVectorGrouped {
+                        dtype,
+                        vector: false,
+                        select: true,
+                    },
+                    Self::MatrixVectorGrouped {
+                        dtype,
+                        vector: true,
+                        select: false,
+                    },
+                    Self::MatrixVectorGrouped {
+                        dtype,
+                        vector: true,
+                        select: true,
                     },
                     Self::Im2col { dtype },
                     Self::Direct { dtype },

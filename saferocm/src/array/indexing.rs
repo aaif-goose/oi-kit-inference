@@ -647,34 +647,7 @@ impl IndexStatus {
     /// not from the staging pool, so live observations hold four bytes
     /// each.
     pub fn observe(&self, stream: &Stream) -> Result<StatusObservation> {
-        self.word.check_device(stream)?;
-        let offset = mul(
-            self.word.layout.offset(),
-            DType::U32.size(),
-            "status offset",
-        )?;
-        let mut mailbox = lock(&self.mailbox);
-        let (slab, slot) = mailbox.acquire(stream)?;
-        let copied = stream.copy_device_to_host(
-            &self.word.buffer,
-            offset,
-            &mut mailbox.slabs[slab],
-            slot * 4,
-            4,
-        );
-        let completion = match copied {
-            Ok(completion) => completion,
-            Err(error) => {
-                mailbox.free.push((slab, slot));
-                return Err(error);
-            }
-        };
-        Ok(StatusObservation {
-            mailbox: Arc::clone(&self.mailbox),
-            slot: Mutex::new(Some((slab, slot))),
-            completion,
-            flags: OnceLock::new(),
-        })
+        observe_word(&self.mailbox, stream, &self.word)
     }
 
     /// [`Self::observe`], then clears the flags after the copy on
@@ -687,6 +660,57 @@ impl IndexStatus {
     }
 }
 
+/// Enqueues a copy of the U32 element of `word` into a slot of `mailbox`.
+fn observe_word(
+    mailbox: &Arc<Mutex<Mailbox>>,
+    stream: &Stream,
+    word: &Array,
+) -> Result<StatusObservation> {
+    word.check_device(stream)?;
+    let offset = mul(word.layout.offset(), DType::U32.size(), "word offset")?;
+    let mut slots = lock(mailbox);
+    let (slab, slot) = slots.acquire(stream)?;
+    let copied =
+        stream.copy_device_to_host(&word.buffer, offset, &mut slots.slabs[slab], slot * 4, 4);
+    let completion = match copied {
+        Ok(completion) => completion,
+        Err(error) => {
+            slots.free.push((slab, slot));
+            return Err(error);
+        }
+    };
+    Ok(StatusObservation {
+        mailbox: Arc::clone(mailbox),
+        slot: Mutex::new(Some((slab, slot))),
+        completion,
+        flags: OnceLock::new(),
+    })
+}
+
+/// Four-byte pinned slots that single U32 words are copied into without
+/// waiting, as [`IndexStatus::observe`] copies its flags. Clones share the
+/// slots.
+#[derive(Clone, Debug, Default)]
+pub struct WordMailbox {
+    mailbox: Arc<Mutex<Mailbox>>,
+}
+
+impl WordMailbox {
+    /// Enqueues a copy of `word`, a U32 array of one element, as written by
+    /// the work enqueued before on `stream`, and returns without waiting;
+    /// the observation's [`StatusObservation::flags`] is the copied word.
+    pub fn observe(&self, stream: &Stream, word: &Array) -> Result<StatusObservation> {
+        word.expect_dtype("observe word", DType::U32)?;
+        if word.element_count() != 1 {
+            return Err(Error::InvalidArgument(format!(
+                "a word observation copies one element, got shape {:?}",
+                word.shape()
+            )));
+        }
+        observe_word(&self.mailbox, stream, word)
+    }
+}
+
 fn flags_result(flags: u32) -> Result<()> {
     match flags {
         0 => Ok(()),
@@ -695,9 +719,10 @@ fn flags_result(flags: u32) -> Result<()> {
 }
 
 /// A pending host copy of an [`IndexStatus`] word, from
-/// [`IndexStatus::observe`]. Its pinned slot is released when the flags
-/// are first read; dropping it unread releases the slot once the copy is
-/// releasable.
+/// [`IndexStatus::observe`], or of another word, from
+/// [`WordMailbox::observe`] (its "flags" are then that word). Its pinned
+/// slot is released when the flags are first read; dropping it unread
+/// releases the slot once the copy is releasable.
 pub struct StatusObservation {
     mailbox: Arc<Mutex<Mailbox>>,
     slot: Mutex<Option<(usize, usize)>>,

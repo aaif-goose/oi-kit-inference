@@ -120,6 +120,8 @@ pub struct RmsNormKernel {
     pub dtype: DType,
     pub weight: DType,
     pub scale: RmsScaleMode,
+    /// Add a contiguous branch and retain the rounded sum.
+    pub residual: bool,
 }
 
 /// The layer normalization kernel for one input dtype, weight and bias
@@ -322,8 +324,24 @@ __device__ inline T saferocm_norm_output(
    weight and bias elements, in registers from one round of loads until
    the lane writes their outputs. */
 #define SAFEROCM_HELD 16
+#if RESIDUAL
+/* Store exactly the sum that a separate addition would produce. Both the
+   reduction and the output pass consume that rounded value. */
+__device__ inline C saferocm_residual(T x, const T* branch, T* sum, long long i) {
+    const T rounded = STORE(LOAD(x) + LOAD(branch[i]));
+    sum[i] = rounded;
+    return LOAD(rounded);
+}
+#define NORM_INPUT(j) saferocm_residual(row[(j) * g.feature_stride], branch, sum, v * g.n + (j))
+#else
+#define NORM_INPUT(j) LOAD(row[(j) * g.feature_stride])
+#endif
 extern "C" __global__ void ENTRY(
-    T* out, const T* in, const W* weight, const W* bias, saferocm_norm g)
+    T* out, const T* in, const W* weight, const W* bias, saferocm_norm g
+#if RESIDUAL
+    , const T* branch, T* sum
+#endif
+)
 {
     extern __shared__ St saferocm_lanes[];
     saferocm_row* rows = (saferocm_row*)(saferocm_lanes + blockDim.x);
@@ -365,7 +383,7 @@ extern "C" __global__ void ENTRY(
                 bs[k] = (C)0;
                 if (active && j < g.n) {
                     const long long f = f0 + j;
-                    xs[k] = LOAD(row[j * g.feature_stride]);
+                    xs[k] = NORM_INPUT(j);
 #if LAYER || SCALE != 0
                     if (has_w) {
                         ws[k] = LOADW(weight[f * g.weight_stride]);
@@ -384,19 +402,18 @@ extern "C" __global__ void ENTRY(
                 }
             }
         } else if (active) {
-            const long long step = (long long)lanes * g.feature_stride;
             long long j = lane;
             for (; j + (SAFEROCM_BATCH - 1) * lanes < g.n; j += SAFEROCM_BATCH * lanes) {
                 C x[SAFEROCM_BATCH];
                 _Pragma("unroll") for (int k = 0; k < SAFEROCM_BATCH; ++k) {
-                    x[k] = LOAD(row[j * g.feature_stride + k * step]);
+                    x[k] = NORM_INPUT(j + (long long)k * lanes);
                 }
                 _Pragma("unroll") for (int k = 0; k < SAFEROCM_BATCH; ++k) {
                     s = saferocm_element(s, x[k]);
                 }
             }
             for (; j < g.n; j += lanes) {
-                s = saferocm_element(s, LOAD(row[j * g.feature_stride]));
+                s = saferocm_element(s, NORM_INPUT(j));
             }
         }
         /* Merge rounds whose partner lies in another wavefront go through
@@ -458,7 +475,12 @@ extern "C" __global__ void ENTRY(
                 const long long i = saferocm_div(k, g.n, &j);
                 const saferocm_row r = rows[i];
                 const long long f = r.f0 + j;
+#if RESIDUAL
+                // The block barrier above covers every sum in these rows.
+                const C x = LOAD(sum[(first + i) * g.n + j]);
+#else
                 const C x = LOAD(in[r.base + f * g.feature_stride]);
+#endif
                 C w = (C)0;
                 C b = (C)0;
 #if LAYER || SCALE != 0
@@ -488,7 +510,7 @@ fn source(
     base: &str,
     dtype: DType,
     affine: DType,
-    params: [(&'static str, i64); 4],
+    params: [(&'static str, i64); 5],
 ) -> Result<&'static KernelSource> {
     instantiated(
         table,
@@ -503,6 +525,7 @@ fn source(
             (params[1].0, TemplateArg::Int(params[1].1)),
             (params[2].0, TemplateArg::Int(params[2].1)),
             (params[3].0, TemplateArg::Int(params[3].1)),
+            (params[4].0, TemplateArg::Int(params[4].1)),
         ],
     )
 }
@@ -519,6 +542,7 @@ impl RmsNormKernel {
             self.weight,
             [
                 ("LAYER", 0),
+                ("RESIDUAL", i64::from(self.residual)),
                 ("SCALE", self.scale.code()),
                 ("FORM", 0),
                 ("ROUNDING", 0),
@@ -530,18 +554,22 @@ impl RmsNormKernel {
     pub fn catalogue() -> Vec<RmsNormKernel> {
         let mut kernels = Vec::new();
         for dtype in NORM_DTYPES {
-            kernels.push(Self {
-                dtype,
-                weight: dtype,
-                scale: RmsScaleMode::Unit,
-            });
-            for &weight in norm_affine_dtypes(dtype) {
-                for scale in [RmsScaleMode::Rounded, RmsScaleMode::Float] {
-                    kernels.push(Self {
-                        dtype,
-                        weight,
-                        scale,
-                    });
+            for residual in [false, true] {
+                kernels.push(Self {
+                    dtype,
+                    weight: dtype,
+                    scale: RmsScaleMode::Unit,
+                    residual,
+                });
+                for &weight in norm_affine_dtypes(dtype) {
+                    for scale in [RmsScaleMode::Rounded, RmsScaleMode::Float] {
+                        kernels.push(Self {
+                            dtype,
+                            weight,
+                            scale,
+                            residual,
+                        });
+                    }
                 }
             }
         }
@@ -561,6 +589,7 @@ impl LayerNormKernel {
             self.affine,
             [
                 ("LAYER", 1),
+                ("RESIDUAL", 0),
                 ("SCALE", 0),
                 ("FORM", i64::from(self.form == LayerNormForm::Scaled)),
                 (
@@ -636,7 +665,12 @@ struct Launch<'a> {
 }
 
 impl Launch<'_> {
-    fn run(&self, stream: &Stream, source: &'static KernelSource) -> Result<Array> {
+    fn run(
+        &self,
+        stream: &Stream,
+        source: &'static KernelSource,
+        addition: Option<(&Array, &Array)>,
+    ) -> Result<Array> {
         let input = self.input;
         let rank = input.rank();
         let width = input.shape()[rank - 1];
@@ -689,6 +723,17 @@ impl Launch<'_> {
             };
         }
         args.value(geometry);
+        if let Some((branch, sum)) = addition {
+            args.input_at(
+                &branch.buffer,
+                mul(
+                    branch.layout.offset(),
+                    branch.dtype.size(),
+                    "RMS branch offset",
+                )?,
+            )?
+            .buffer_at(&sum.buffer, 0)?;
+        }
         let per_block = u64::from(block / lanes);
         let blocks = (geometry.rows as u64)
             .div_ceil(per_block)
@@ -705,7 +750,11 @@ impl Launch<'_> {
             block: [block, 1, 1],
             shared_memory_bytes: (block as usize * state + per_block as usize * row) as u32,
         };
-        // SAFETY: the kernel takes (out, in, weight, bias, geometry). It
+        // SAFETY: the kernel takes (out, in, weight, bias, geometry).
+        // RESIDUAL appends (branch, sum), both contiguous arrays of the
+        // output's shape and dtype checked or allocated in rms_norm. Each
+        // sum has one writer, using the output's flat index, followed by
+        // a block barrier before the output pass may read it. The kernel
         // writes elements `0..rows * n` of `out`, a fresh contiguous array of
         // that many elements; it reads the input at the positions of its
         // shape through its own strides (an `Array` invariant keeps them in
@@ -765,12 +814,17 @@ impl Array {
     /// `v = x * (1 / sqrt(mean + epsilon))` and `scale` gives the output.
     /// The weight (shape `[features]`, any stride) is F32, F16 or BF16, or
     /// also F64 for an F64 input.
+    ///
+    /// The result is (normalized, optional sum). A contiguous `branch` of
+    /// the input shape and dtype is added before normalization. The sum
+    /// rounds to the input dtype and is returned in a separate array.
     pub fn rms_norm(
         &self,
         stream: &Stream,
+        branch: Option<&Array>,
         scale: RmsNormScale<'_>,
         params: &RmsNormParams,
-    ) -> Result<Array> {
+    ) -> Result<(Array, Option<Array>)> {
         let (weight, mode, offset) = match scale {
             RmsNormScale::Unit => (None, RmsScaleMode::Unit, 0.0),
             RmsNormScale::Rounded(weight) => (Some(weight), RmsScaleMode::Rounded, 0.0),
@@ -780,6 +834,7 @@ impl Array {
             dtype: self.dtype,
             weight: weight.map_or(self.dtype, |w| w.dtype),
             scale: mode,
+            residual: branch.is_some(),
         };
         check_dtypes("rms_norm", kernel.dtype, Some(kernel.weight))?;
         let launch = Launch {
@@ -793,7 +848,21 @@ impl Array {
             order: params.order,
         };
         launch.check(stream)?;
-        launch.run(stream, kernel.source()?)
+        let sum = if let Some(branch) = branch {
+            branch.check_device(stream)?;
+            branch.expect_dtype("rms_norm branch", self.dtype)?;
+            if self.shape() != branch.shape() || !branch.is_contiguous() {
+                return Err(invalid(
+                    "rms_norm",
+                    "branch must be contiguous and match the input shape".into(),
+                ));
+            }
+            Some(Self::empty_on(stream, self.dtype, self.shape())?)
+        } else {
+            None
+        };
+        let normalized = launch.run(stream, kernel.source()?, branch.zip(sum.as_ref()))?;
+        Ok((normalized, sum))
     }
 
     /// Layer normalization over the last axis as a new contiguous array of
@@ -844,6 +913,6 @@ impl Array {
             order: params.order,
         };
         launch.check(stream)?;
-        launch.run(stream, kernel.source()?)
+        launch.run(stream, kernel.source()?, None)
     }
 }

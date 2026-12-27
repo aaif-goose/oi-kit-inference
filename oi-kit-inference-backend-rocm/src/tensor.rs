@@ -442,6 +442,7 @@ impl RocmTensor {
         array: &Array,
         context: &RocmContext,
     ) -> Result<Vec<T>, Error> {
+        let _profile = crate::performance::Profile::begin();
         context.check_device(array)?;
         context.check_healthy().map_err(Error::from)?;
         let operation = "read ROCm tensor";
@@ -452,6 +453,13 @@ impl RocmTensor {
         let values = array
             .to_vec::<T>(context.stream())
             .map_err(native(context, operation))?;
+        oi_kit_inference_core::performance::record(|c| {
+            oi_kit_inference_core::performance::add(&mut c.readbacks, 1);
+            oi_kit_inference_core::performance::add(
+                &mut c.readback_bytes,
+                std::mem::size_of_val(values.as_slice()) as u64,
+            );
+        });
         match probe.flags().map_err(native(context, operation))? {
             0 => Ok(values),
             flags => Err(index_failure(flags)),

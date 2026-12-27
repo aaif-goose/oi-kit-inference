@@ -16,7 +16,7 @@
 
 use oi_kit_inference_nn::{
     Error, Index, Parameterized, PreparedRotaryAlgorithm, PreparedRotarySpec, RotaryArithmetic,
-    RotaryOperator, RotaryPosition, Tensor,
+    RotaryOperator, RotaryPosition, RotarySubspace, Tensor,
 };
 use saferocm::{
     array::{RotaryAngles, RotaryParams, RotaryRounding},
@@ -46,12 +46,6 @@ fn generated_table(base: f32, dims: usize, context: &RocmContext) -> Result<Arra
     })
 }
 
-/// How [`apply`] forms angles.
-enum Angles<'a> {
-    Table(&'a Array),
-    Recurrent { base: f32 },
-}
-
 struct Application {
     dims: i32,
     adjacent: bool,
@@ -60,13 +54,11 @@ struct Application {
     rounding: RotaryRounding,
 }
 
-fn apply(
+fn params(
     input: &RocmTensor,
-    angles: Angles<'_>,
     application: &Application,
     offset: i32,
-    context: &RocmContext,
-) -> Result<RocmTensor, Error> {
+) -> Result<RotaryParams, Error> {
     require_float(input, "rotary position encoding")?;
     let dims = size(application.dims)?;
     let rank = input.rank();
@@ -76,25 +68,14 @@ fn apply(
     if !application.scale.is_finite() {
         return Err(invalid("invalid rotary base or position scale"));
     }
-    let angles = match angles {
-        Angles::Table(table) => RotaryAngles::Table(table),
-        Angles::Recurrent { base } => RotaryAngles::Recurrent {
-            step: base.powf(-2. / dims as f32),
-        },
-    };
-    let params = RotaryParams {
+    Ok(RotaryParams {
         dims,
         adjacent: application.adjacent,
         offset: i64::from(offset),
         scale: application.scale,
         amplitude: application.amplitude,
         rounding: application.rounding,
-    };
-    wrap(
-        input.array().rotary(context.stream(), angles, &params),
-        context,
-        "rotary position encoding",
-    )
+    })
 }
 
 /// The `Tensor::rope` contract: generated frequencies, native arithmetic.
@@ -118,7 +99,14 @@ pub(crate) fn rope(
         rounding: RotaryRounding::Float,
     };
     let table = generated_table(base, size(dimensions)?, context)?;
-    apply(input, Angles::Table(&table), &application, offset, context)
+    let params = params(input, &application, offset)?;
+    wrap(
+        input
+            .array()
+            .rotary(context.stream(), RotaryAngles::Table(&table), &params),
+        context,
+        "rotary position encoding",
+    )
 }
 
 /// The model's rotary-position operator.
@@ -177,12 +165,15 @@ impl RocmRotary {
         })
     }
 
-    fn offset(
+    /// Materialize a generated inverse-frequency table at most once for
+    /// both operands. Paired and single launches use identical parameters.
+    fn with_offset<R>(
         &self,
         input: &RocmTensor,
         offset: i32,
         context: &RocmContext,
-    ) -> Result<RocmTensor, Error> {
+        apply: impl FnOnce(RotaryAngles<'_>, &RotaryParams) -> Result<R, Error>,
+    ) -> Result<R, Error> {
         let spec = &self.spec;
         let recurrent = spec.arithmetic.is_recurrent();
         let rounding = match spec.arithmetic {
@@ -202,24 +193,22 @@ impl RocmRotary {
             amplitude: self.amplitude,
             rounding,
         };
-        if recurrent {
-            return apply(
-                input,
-                Angles::Recurrent { base: spec.base },
-                &application,
-                offset,
-                context,
-            );
-        }
+        let params = params(input, &application, offset)?;
         let generated;
-        let table = match &self.table {
-            Some(table) => table,
-            None => {
-                generated = generated_table(spec.base, size(spec.dimensions)?, context)?;
-                &generated
+        let angles = if recurrent {
+            RotaryAngles::Recurrent {
+                step: spec.base.powf(-2. / params.dims as f32),
             }
+        } else {
+            RotaryAngles::Table(match &self.table {
+                Some(table) => table,
+                None => {
+                    generated = generated_table(spec.base, size(spec.dimensions)?, context)?;
+                    &generated
+                }
+            })
         };
-        apply(input, Angles::Table(table), &application, offset, context)
+        apply(angles, &params)
     }
 
     /// Explicit cosine and sine tables `[tokens, dims]` or
@@ -356,12 +345,62 @@ impl RotaryOperator<RocmTensor> for RocmRotary {
         context: &RocmContext,
     ) -> Result<RocmTensor, Error> {
         match position {
-            RotaryPosition::Offset(offset) => self.offset(input, offset, context),
+            RotaryPosition::Offset(offset) => {
+                self.with_offset(input, offset, context, |angles, params| {
+                    wrap(
+                        input.array().rotary(context.stream(), angles, params),
+                        context,
+                        "rotary position encoding",
+                    )
+                })
+            }
             RotaryPosition::Embeddings { .. } if self.spec.arithmetic.is_recurrent() => {
                 Err(invalid("recurrent rotary requires an absolute offset"))
             }
             RotaryPosition::Embeddings { cosine, sine } => {
                 self.embeddings(input, cosine, sine, context)
+            }
+        }
+    }
+
+    /// The kernel rotates the leading dimensions and copies all other
+    /// features verbatim. Offset subspaces starting elsewhere and explicit
+    /// cosine/sine inputs use the ordinary composition.
+    fn forward_pair(
+        &mut self,
+        queries: &RocmTensor,
+        keys: &RocmTensor,
+        subspace: RotarySubspace,
+        position: RotaryPosition<'_, RocmTensor>,
+        context: &RocmContext,
+    ) -> Result<(RocmTensor, RocmTensor), Error> {
+        let eligible = |tensor: &RocmTensor| {
+            tensor.shape().last().is_some_and(|&width| {
+                matches!(subspace.resolve(width), Ok((0, dims)) if dims >= self.spec.dimensions)
+            })
+        };
+        match position {
+            RotaryPosition::Offset(offset)
+                if queries.dtype() == keys.dtype()
+                    && queries.dtype().is_float()
+                    && eligible(queries)
+                    && eligible(keys) =>
+            {
+                oi_kit_inference_core::performance::implementation("rocm.rotary_pair");
+                self.with_offset(queries, offset, context, |angles, params| {
+                    let (q, k) = queries
+                        .array()
+                        .rotary_pair(context.stream(), keys.array(), angles, params)
+                        .map_err(native(context, "paired rotary position encoding"))?;
+                    Ok((RocmTensor::from_array(q)?, RocmTensor::from_array(k)?))
+                })
+            }
+            _ => {
+                oi_kit_inference_core::performance::implementation("rocm.separate_rotary");
+                Ok((
+                    self.forward_subspace(queries, subspace, position, context)?,
+                    self.forward_subspace(keys, subspace, position, context)?,
+                ))
             }
         }
     }

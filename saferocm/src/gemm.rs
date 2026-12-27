@@ -110,6 +110,9 @@ pub(crate) struct Operand<'a> {
 /// [`stored`] form and `C` has unit column stride and a row stride of at
 /// least `n`; the fallback and matrix-vector kernels accept any strides.
 /// `bias` holds `n` contiguous elements added to every row.
+/// A grouped matrix-vector epilogue may replace the ordinary output.
+/// For greedy selection `C` names a fresh candidate buffer whose size
+/// is checked by the epilogue. Its matrix layout is unused.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Problem<'a> {
     pub dtype: DType,
@@ -818,6 +821,10 @@ impl Gemm {
             )));
         }
         blas_check(status, "hipblasLtMatmul")?;
+        crate::profiling::record(|s| {
+            s.products += 1;
+            s.scratch(workspace_size);
+        });
         Ok(BlasOutcome::Ran(completion))
     }
 }

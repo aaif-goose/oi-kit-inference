@@ -76,6 +76,8 @@ pub struct RotaryKernel {
     pub dtype: DType,
     pub recurrent: bool,
     pub rounding: RotaryRounding,
+    /// Two inputs in one launch ([`Array::rotary_pair`]).
+    pub pair: bool,
 }
 
 /// The dtypes of [`Array::rotary`].
@@ -126,72 +128,97 @@ struct saferocm_rotary {
     float step;
     float padding;
 };
-extern "C" __global__ void ENTRY(T* out, const T* in, const float* table, saferocm_rotary g) {
-    const unsigned long long n = (unsigned long long)g.dims[0] * g.dims[1] * g.dims[2] * g.dims[3];
-    for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x; i < n;
+__device__ inline void saferocm_rotary_element(
+    T* out, const T* in, const float* table, const saferocm_rotary& g, unsigned long long i)
+{
+    const long long f = (long long)(i % (unsigned long long)g.dims[3]);
+    unsigned long long rest = i / (unsigned long long)g.dims[3];
+    const long long s = (long long)(rest % (unsigned long long)g.dims[2]);
+    rest /= (unsigned long long)g.dims[2];
+    const long long b = (long long)(rest % (unsigned long long)g.dims[1]);
+    const long long a = (long long)(rest / (unsigned long long)g.dims[1]);
+    const long long row = a * g.strides[0] + b * g.strides[1] + s * g.strides[2];
+    if (f >= g.rotated) {
+        out[i] = in[row + f * g.strides[3]];
+        return;
+    }
+    const long long half = g.rotated / 2;
+    long long k, partner;
+    bool first;
+    if (g.adjacent) {
+        k = f / 2;
+        first = (f % 2) == 0;
+        partner = first ? f + 1 : f - 1;
+    } else {
+        first = f < half;
+        k = first ? f : f - half;
+        partner = first ? f + half : f - half;
+    }
+    const C x = LOAD(in[row + (first ? f : partner) * g.strides[3]]);
+    const C y = LOAD(in[row + (first ? partner : f) * g.strides[3]]);
+    const float position = (float)(g.offset + s);
+#if RECURRENT
+    float angle = position;
+    for (long long j = 0; j < k; ++j) {
+        angle *= g.step;
+    }
+    angle *= g.scale;
+#else
+    const float angle = (position * g.scale) * table[k * g.table_stride];
+#endif
+    C c = (C)(cosf(angle) * g.amplitude);
+    C t = (C)(sinf(angle) * g.amplitude);
+#if ROUNDING >= 1
+    c = ROUND(c);
+    t = ROUND(t);
+#endif
+    C value;
+#if ROUNDING == 2
+    if (first) {
+        value = ROUND(x * c) - ROUND(y * t);
+    } else {
+        value = ROUND(x * t) + ROUND(y * c);
+    }
+#elif RECURRENT
+    if (first) {
+        value = FMA(x, c, -(y * t));
+    } else {
+        value = FMA(x, t, y * c);
+    }
+#else
+    if (first) {
+        value = x * c - y * t;
+    } else {
+        value = x * t + y * c;
+    }
+#endif
+    out[i] = STORE(value);
+}
+__device__ inline unsigned long long saferocm_rotary_count(const saferocm_rotary& g) {
+    return (unsigned long long)g.dims[0] * g.dims[1] * g.dims[2] * g.dims[3];
+}
+/* With PAIR, a second input of the same dtype, angles and rounding (its
+   own geometry) follows the first in one index space. */
+extern "C" __global__ void ENTRY(T* out, const T* in, const float* table, saferocm_rotary g
+#if PAIR
+    , T* out2, const T* in2, saferocm_rotary g2
+#endif
+) {
+    const unsigned long long n = saferocm_rotary_count(g);
+#if PAIR
+    const unsigned long long total = n + saferocm_rotary_count(g2);
+#else
+    const unsigned long long total = n;
+#endif
+    for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x; i < total;
          i += (unsigned long long)gridDim.x * blockDim.x) {
-        const long long f = (long long)(i % (unsigned long long)g.dims[3]);
-        unsigned long long rest = i / (unsigned long long)g.dims[3];
-        const long long s = (long long)(rest % (unsigned long long)g.dims[2]);
-        rest /= (unsigned long long)g.dims[2];
-        const long long b = (long long)(rest % (unsigned long long)g.dims[1]);
-        const long long a = (long long)(rest / (unsigned long long)g.dims[1]);
-        const long long row = a * g.strides[0] + b * g.strides[1] + s * g.strides[2];
-        if (f >= g.rotated) {
-            out[i] = in[row + f * g.strides[3]];
+#if PAIR
+        if (i >= n) {
+            saferocm_rotary_element(out2, in2, table, g2, i - n);
             continue;
         }
-        const long long half = g.rotated / 2;
-        long long k, partner;
-        bool first;
-        if (g.adjacent) {
-            k = f / 2;
-            first = (f % 2) == 0;
-            partner = first ? f + 1 : f - 1;
-        } else {
-            first = f < half;
-            k = first ? f : f - half;
-            partner = first ? f + half : f - half;
-        }
-        const C x = LOAD(in[row + (first ? f : partner) * g.strides[3]]);
-        const C y = LOAD(in[row + (first ? partner : f) * g.strides[3]]);
-        const float position = (float)(g.offset + s);
-#if RECURRENT
-        float angle = position;
-        for (long long j = 0; j < k; ++j) {
-            angle *= g.step;
-        }
-        angle *= g.scale;
-#else
-        const float angle = (position * g.scale) * table[k * g.table_stride];
 #endif
-        C c = (C)(cosf(angle) * g.amplitude);
-        C t = (C)(sinf(angle) * g.amplitude);
-#if ROUNDING >= 1
-        c = ROUND(c);
-        t = ROUND(t);
-#endif
-        C value;
-#if ROUNDING == 2
-        if (first) {
-            value = ROUND(x * c) - ROUND(y * t);
-        } else {
-            value = ROUND(x * t) + ROUND(y * c);
-        }
-#elif RECURRENT
-        if (first) {
-            value = FMA(x, c, -(y * t));
-        } else {
-            value = FMA(x, t, y * c);
-        }
-#else
-        if (first) {
-            value = x * c - y * t;
-        } else {
-            value = x * t + y * c;
-        }
-#endif
-        out[i] = STORE(value);
+        saferocm_rotary_element(out, in, table, g, i);
     }
 }
 "#;
@@ -213,6 +240,7 @@ impl RotaryKernel {
                 ),
                 ("RECURRENT", TemplateArg::Int(i64::from(self.recurrent))),
                 ("ROUNDING", TemplateArg::Int(self.rounding.code())),
+                ("PAIR", TemplateArg::Int(i64::from(self.pair))),
             ],
         )
     }
@@ -227,11 +255,14 @@ impl RotaryKernel {
                     RotaryRounding::InputTable,
                     RotaryRounding::InputProducts,
                 ] {
-                    kernels.push(Self {
-                        dtype,
-                        recurrent,
-                        rounding,
-                    });
+                    for pair in [false, true] {
+                        kernels.push(Self {
+                            dtype,
+                            recurrent,
+                            rounding,
+                            pair,
+                        });
+                    }
                 }
             }
         }
@@ -280,24 +311,36 @@ fn outer_dims(array: &Array) -> Option<[(i64, i64); 2]> {
     }
 }
 
+/// The validated angle source: whether angles are recurrent, and the table.
+fn angle_source<'a>(
+    stream: &Stream,
+    angles: RotaryAngles<'a>,
+    pairs: usize,
+) -> Result<(bool, Option<&'a Array>)> {
+    match angles {
+        RotaryAngles::Table(table) => {
+            table.check_device(stream)?;
+            if table.dtype != DType::F32 || table.shape() != [pairs] {
+                return Err(invalid(format!(
+                    "the frequency table must be F32 [{pairs}], got {} {:?}",
+                    table.dtype,
+                    table.shape()
+                )));
+            }
+            Ok((false, Some(table)))
+        }
+        RotaryAngles::Recurrent { step } => {
+            if !step.is_finite() {
+                return Err(invalid("the angle step must be finite".into()));
+            }
+            Ok((true, None))
+        }
+    }
+}
+
 impl Array {
-    /// Rotary position encoding of a float array of rank two or more whose
-    /// second-to-last axis is the sequence and whose last axis holds the
-    /// features, as a new contiguous array of the same shape and dtype.
-    ///
-    /// For pair `k` of features `(i, j)` (see [`RotaryParams::adjacent`])
-    /// at position `p`, with `c = cos(angle) * amplitude` and
-    /// `s = sin(angle) * amplitude` computed in `float`, the outputs are
-    /// `x_i * c - x_j * s` and `x_i * s + x_j * c`, rounded as
-    /// `params.rounding` says. Recurrent angles combine the products with
-    /// one fused multiply-add per output. Features from `params.dims` on
-    /// are copied unchanged.
-    pub fn rotary(
-        &self,
-        stream: &Stream,
-        angles: RotaryAngles<'_>,
-        params: &RotaryParams,
-    ) -> Result<Array> {
+    /// Checks a rotary input: dtype, device, rank and rotated features.
+    fn check_rotary(&self, stream: &Stream, params: &RotaryParams) -> Result<()> {
         check_dtype(self.dtype)?;
         self.check_device(stream)?;
         let rank = self.rank();
@@ -305,7 +348,6 @@ impl Array {
             return Err(invalid(format!("rank {rank} has no sequence axis")));
         }
         let features = self.shape()[rank - 1];
-        let pairs = params.dims / 2;
         if params.dims == 0 || !params.dims.is_multiple_of(2) || params.dims > features {
             return Err(invalid(format!(
                 "{} rotated features of {features}",
@@ -315,41 +357,31 @@ impl Array {
         if !params.scale.is_finite() || !params.amplitude.is_finite() {
             return Err(invalid("scale and amplitude must be finite".into()));
         }
-        let (recurrent, table) = match angles {
-            RotaryAngles::Table(table) => {
-                table.check_device(stream)?;
-                if table.dtype != DType::F32 || table.shape() != [pairs] {
-                    return Err(invalid(format!(
-                        "the frequency table must be F32 [{pairs}], got {} {:?}",
-                        table.dtype,
-                        table.shape()
-                    )));
-                }
-                (false, Some(table))
-            }
-            RotaryAngles::Recurrent { step } => {
-                if !step.is_finite() {
-                    return Err(invalid("the angle step must be finite".into()));
-                }
-                (true, None)
-            }
-        };
+        Ok(())
+    }
+
+    /// The input as the kernel reads it (copied when its leading
+    /// dimensions do not merge), its geometry, and a fresh output.
+    fn rotary_operand(
+        &self,
+        stream: &Stream,
+        angles: RotaryAngles<'_>,
+        table: Option<&Array>,
+        params: &RotaryParams,
+    ) -> Result<(Array, RotaryGeometry, Array)> {
+        let rank = self.rank();
         let source = match outer_dims(self) {
             Some(_) => self.clone(),
             None => self.contiguous(stream)?,
         };
         let outer = outer_dims(&source).expect("contiguous leading dimensions merge");
         let out = Self::empty_on(stream, self.dtype, self.shape())?;
-        let n = out.element_count();
-        if n == 0 {
-            return Ok(out);
-        }
         let geometry = RotaryGeometry {
             dims: [
                 outer[0].0,
                 outer[1].0,
                 source.shape()[rank - 2] as i64,
-                features as i64,
+                self.shape()[rank - 1] as i64,
             ],
             strides: [
                 outer[0].1,
@@ -369,10 +401,38 @@ impl Array {
             },
             padding: 0.0,
         };
+        Ok((source, geometry, out))
+    }
+
+    /// Rotary position encoding of a float array of rank two or more whose
+    /// second-to-last axis is the sequence and whose last axis holds the
+    /// features, as a new contiguous array of the same shape and dtype.
+    ///
+    /// For pair `k` of features `(i, j)` (see [`RotaryParams::adjacent`])
+    /// at position `p`, with `c = cos(angle) * amplitude` and
+    /// `s = sin(angle) * amplitude` computed in `float`, the outputs are
+    /// `x_i * c - x_j * s` and `x_i * s + x_j * c`, rounded as
+    /// `params.rounding` says. Recurrent angles combine the products with
+    /// one fused multiply-add per output. Features from `params.dims` on
+    /// are copied unchanged.
+    pub fn rotary(
+        &self,
+        stream: &Stream,
+        angles: RotaryAngles<'_>,
+        params: &RotaryParams,
+    ) -> Result<Array> {
+        self.check_rotary(stream, params)?;
+        let (recurrent, table) = angle_source(stream, angles, params.dims / 2)?;
+        let (source, geometry, out) = self.rotary_operand(stream, angles, table, params)?;
+        let n = out.element_count();
+        if n == 0 {
+            return Ok(out);
+        }
         let kernel = RotaryKernel {
             dtype: self.dtype,
             recurrent,
             rounding: params.rounding,
+            pair: false,
         };
         let device = stream.device();
         let (function, _) = device.load_kernel(kernel.source()?, &KernelCompiler::global())?;
@@ -399,5 +459,67 @@ impl Array {
         // length. A recurrent launch never reads the table.
         unsafe { function.launch(stream, launch_config(device, n)?, &args)? };
         Ok(out)
+    }
+
+    /// [`Array::rotary`] of this array and `other` (same dtype; each its
+    /// own shape and strides) with the same angles and parameters, in one
+    /// launch. Each output is bit-identical to its own [`Array::rotary`].
+    pub fn rotary_pair(
+        &self,
+        stream: &Stream,
+        other: &Array,
+        angles: RotaryAngles<'_>,
+        params: &RotaryParams,
+    ) -> Result<(Array, Array)> {
+        self.check_rotary(stream, params)?;
+        other.check_rotary(stream, params)?;
+        if other.dtype != self.dtype {
+            return Err(Error::DTypeMismatch {
+                op: "rotary_pair",
+                expected: self.dtype,
+                found: other.dtype,
+            });
+        }
+        let (recurrent, table) = angle_source(stream, angles, params.dims / 2)?;
+        let (source, geometry, out) = self.rotary_operand(stream, angles, table, params)?;
+        let (source2, geometry2, out2) = other.rotary_operand(stream, angles, table, params)?;
+        let n = out.element_count() + out2.element_count();
+        if n == 0 {
+            return Ok((out, out2));
+        }
+        let kernel = RotaryKernel {
+            dtype: self.dtype,
+            recurrent,
+            rounding: params.rounding,
+            pair: true,
+        };
+        let device = stream.device();
+        let (function, _) = device.load_kernel(kernel.source()?, &KernelCompiler::global())?;
+        let size = self.dtype.size();
+        let mut args = KernelArgs::new();
+        args.buffer_at(&out.buffer, 0)?.input_at(
+            &source.buffer,
+            mul(source.layout.offset(), size, "rotary input offset")?,
+        )?;
+        match table {
+            Some(table) => args.input_at(
+                &table.buffer,
+                mul(table.layout.offset(), 4, "rotary table offset")?,
+            )?,
+            None => args.value(0u64),
+        };
+        args.value(geometry);
+        args.buffer_at(&out2.buffer, 0)?.input_at(
+            &source2.buffer,
+            mul(source2.layout.offset(), size, "rotary input offset")?,
+        )?;
+        args.value(geometry2);
+        // SAFETY: the kernel takes (out, in, table, geometry, out2, in2,
+        // geometry2) and handles each input exactly as `rotary` does (see
+        // its safety comment), indices below the first output's element
+        // count for the first and the rest for the second. The outputs are
+        // distinct fresh arrays.
+        unsafe { function.launch(stream, launch_config(device, n)?, &args)? };
+        Ok((out, out2))
     }
 }

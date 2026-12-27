@@ -335,6 +335,8 @@ impl LiveCacheBackend for RocmCacheStorage {
     }
 
     fn copy_tensor(tensor: &RocmTensor, queue: &RocmContext) -> Result<RocmTensor, BackendFailure> {
+        let _profile =
+            crate::performance::Profile::in_phase(oi_kit_inference_core::performance::Phase::Cache);
         independent_copy(tensor, queue)
     }
 
@@ -401,6 +403,8 @@ impl LiveCacheBackend for RocmCacheStorage {
         tensors: [&RocmTensor; N],
         queue: &RocmContext,
     ) -> Result<[Self::Host; N], BackendFailure> {
+        let _profile =
+            crate::performance::Profile::in_phase(oi_kit_inference_core::performance::Phase::Cache);
         queue.check_healthy()?;
         let mut outputs = Vec::with_capacity(N);
         for tensor in tensors {
@@ -431,6 +435,8 @@ impl LiveCacheBackend for RocmCacheStorage {
         buffers: [&Self::Host; N],
         queue: &RocmContext,
     ) -> Result<[(RocmTensor, RocmCacheEvent); N], BackendFailure> {
+        let _profile =
+            crate::performance::Profile::in_phase(oi_kit_inference_core::performance::Phase::Cache);
         queue.check_healthy()?;
         let mut outputs = Vec::with_capacity(N);
         for buffer in buffers {
@@ -458,6 +464,8 @@ impl LiveCacheBackend for RocmCacheStorage {
     }
 
     fn synchronize(event: RocmCacheEvent) -> Result<(), BackendFailure> {
+        let _profile =
+            crate::performance::Profile::in_phase(oi_kit_inference_core::performance::Phase::Cache);
         event
             .0
             .wait()
@@ -540,6 +548,8 @@ impl CacheTensorStorage for RocmCacheStorage {
         capacity: i32,
         queue: &RocmContext,
     ) -> Result<RocmTensor, BackendFailure> {
+        let _profile =
+            crate::performance::Profile::in_phase(oi_kit_inference_core::performance::Phase::Cache);
         let mut shape = like.shape().to_vec();
         *shape
             .get_mut(axis)
@@ -558,6 +568,8 @@ impl CacheTensorStorage for RocmCacheStorage {
         source: &RocmTensor,
         queue: &RocmContext,
     ) -> Result<(), BackendFailure> {
+        let _profile =
+            crate::performance::Profile::in_phase(oi_kit_inference_core::performance::Phase::Cache);
         queue.check_healthy()?;
         let selection = token_selection(target, axis, &positions)?;
         let mut expected = target.shape().to_vec();
@@ -782,6 +794,8 @@ impl ResidentKeyValueStorage for RocmCacheStorage {
         capacity: i32,
         queue: &RocmContext,
     ) -> Result<[RocmCachePrefix; N], BackendFailure> {
+        let _profile =
+            crate::performance::Profile::in_phase(oi_kit_inference_core::performance::Phase::Cache);
         queue.check_healthy()?;
         for (prefix, update) in appends {
             Self::validate_prefix_update(prefix, update)?;

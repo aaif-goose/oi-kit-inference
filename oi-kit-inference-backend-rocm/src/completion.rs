@@ -180,6 +180,9 @@ impl Completion for RocmCompletion {
     }
 
     fn wait(&self) -> Result<(), Error> {
+        let _profile = crate::performance::Profile::in_phase(
+            oi_kit_inference_core::performance::Phase::Completion,
+        );
         if let Some(error) = self.failed.get() {
             return Err(error.clone());
         }
