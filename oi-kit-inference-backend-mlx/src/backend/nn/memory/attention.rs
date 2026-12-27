@@ -297,6 +297,8 @@ pub(super) fn record(
             probabilities.backing = MechanismBacking::Unknown;
             probabilities.detail = "F32 probability result is a view of softmax output, including sink removal; no second independent allocation".into();
         }
+        #[cfg(all(feature = "metal", not(feature = "cuda")))]
+        let probability_tile = result.storage.len();
         result.storage.push(probabilities);
         for (name, width, scalar) in [
             ("prepared_keys", key_width, score_bytes),
@@ -329,9 +331,13 @@ pub(super) fn record(
             && element == TensorElementType::Bf16
             && attention::unmasked_bf16::eligible(queries, keys, key_width, value_width)
         {
-            // Mask presence is a bound input. The unmasked kernel reads the
-            // original strides and keeps its score and probability rows local.
-            for storage in &mut result.storage[tile_storage..] {
+            // Mask presence is a bound input. The unmasked kernel reads
+            // original strides. Only split decode publishes probabilities.
+            let split = attention::unmasked_bf16::split_values(queries, keys);
+            for (index, storage) in result.storage.iter_mut().enumerate().skip(tile_storage) {
+                if split && index == probability_tile {
+                    continue;
+                }
                 storage.payload.lower = 0;
                 storage.capacity.lower = 0;
                 storage.backing = MechanismBacking::Unknown;

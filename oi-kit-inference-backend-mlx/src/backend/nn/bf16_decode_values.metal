@@ -16,7 +16,8 @@ auto probability = probs + size_t(batch) * probs_strides[0] + (bank % heads) * p
 size_t step = probs_strides[3];
 uint end = positions & ~3u;
 float sum = 0.0f;
-#pragma clang loop unroll_count(8)
+// Issue independent strided loads ahead of the ordered accumulator.
+#pragma clang loop unroll_count(16)
 for (uint t = chain; t < end; t += 4)
     sum += float(probability[t * step]) * float(v[base + t * v_strides[2]]);
 if (chain == 0) {

@@ -72,6 +72,21 @@ so the gain consumes a rounded normalized value. The backend implements
 the reduction, including partial tiles. An input observer sees the same
 FP32 projection operand as in the unfused arithmetic.
 
+MLX Metal combines BF16 frequency lookup, trigonometry, product rounding
+and rotation in one kernel for eligible frequency-based inputs. Single-row
+dense projections can distribute one output to each SIMD group. Independent
+loads overlap while each lane consumes its features in the same order as
+the tiled product.
+
+For unmasked BF16 input-score decode with matching head widths of 32, 64,
+96 or 128, MLX Metal can read shared key and value heads in place. The
+short-history kernel keeps scores and probabilities in threadgroup memory.
+From 128 through 4,096 positions, a group computes the scaled scores and
+normalizes them with four ordered FP32 sums. It publishes only the BF16
+probabilities for a separate value pass over independent channel groups.
+The memory report includes that probability buffer. Small sequential dots,
+other geometries, masks, sinks and softcaps retain their own execution paths.
+
 ## Ordered arithmetic on Metal
 
 The [ordered FP32 contracts](../oi-kit-inference-nn/src/arithmetic/ordered_f32.rs)

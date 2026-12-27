@@ -72,6 +72,52 @@ for (uint i = tid / 8; i < span; i += THREADS / 8) {
     }
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
+// A single long decode row has enough work for all SIMD groups in
+// the threadgroup. Only the four ordered denominator chains are serial.
+if constexpr (PUBLISH_PROBABILITIES) {
+    threadgroup float partial[THREADS / 32];
+    uint simd = tid / 32;
+    uint lane = tid % 32;
+#ifdef UNMASKED
+    float peak = -INFINITY;
+#else
+    float sink = float(sinks[sb]);
+    float peak = sink;
+#endif
+    bool has_nan = isnan(peak);
+    for (uint t = tid; t < positions; t += THREADS) {
+        float score = scores[0][t];
+        peak = max(peak, score);
+        has_nan |= isnan(score);
+    }
+    peak = simd_any(has_nan) ? NAN : simd_max(peak);
+    if (lane == 0) partial[simd] = peak;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    peak = lane < THREADS / 32 ? partial[lane] : -INFINITY;
+    peak = simd_any(isnan(peak)) ? NAN : simd_max(peak);
+    for (uint t = tid; t < positions; t += THREADS)
+        scores[0][t] = stable_exp_f32(scores[0][t] - peak);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float normalization;
+    if (simd == 0) {
+        float mass = 0.0f;
+        if (lane < 4) {
+            #pragma clang loop unroll_count(16)
+            for (uint t = lane; t < positions; t += 4) mass += scores[0][t];
+#ifndef UNMASKED
+            if (lane == positions % 4) mass += stable_exp_f32(sink - peak);
+#endif
+        }
+        float inverse = bf16_softmax_inverse(simd_shuffle(mass,0), simd_shuffle(mass,1),
+                                             simd_shuffle(mass,2), simd_shuffle(mass,3));
+        if (lane == 0) normalization = inverse;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint t = tid; t < positions; t += THREADS)
+        output[size_t(bank) * positions + t] = bfloat16_t(scores[0][t] * normalization);
+    return;
+}
+
 // Each SIMD group normalizes a row in place. The sink is appended to its
 // original chain after the last key, even when the visible span is cropped.
 uint lane = tid % 32;
@@ -102,14 +148,6 @@ for (uint r = tid/32; r < QUERY_TILE; r += THREADS/32) {
     for (uint i = lane; i < span; i += 32) scores[r][i] = float(bfloat16_t(scores[r][i]*inverse));
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
-
-// A single long query can publish the rounded probabilities for parallel
-// value workgroups. The same dot and softmax supply both launch layouts.
-if constexpr (PUBLISH_PROBABILITIES) {
-    for (uint t = tid; t < positions; t += THREADS)
-        output[size_t(bank) * positions + t] = bfloat16_t(scores[0][t]);
-    return;
-}
 
 // Four lanes own the four position chains for a group of four channels.
 uint chain = tid % 4;
