@@ -706,14 +706,56 @@ the branch; a duplicate attachment rejects before invoking native submission.
 The VoiceChat facade composes this publication boundary with session advancement,
 variable-length transcription events and conversational snapshots.
 
+## Requested text results and completion
+
+The portable driver resolves the current token decision before submitting a
+causal forward. `TextOutputRequest` distinguishes all scores, the final
+prediction row and a greedy ID over an admitted vocabulary prefix. The
+request belongs to that invocation. A final-row request lets an architecture
+narrow hidden positions before vocabulary projection. Verification, observed
+logits, refinement and consumers of saved score rows retain their declared
+score geometry. A restored prompt can supply scores directly.
+
+Greedy selection requires a standard zero-temperature decision, no active
+history adjustment and a contiguous allowed prefix. Top-k, nucleus and
+minimum-probability truncation preserve the first maximum. Scores outside
+the prefix cannot affect the result. Negative infinity excludes a token.
+NaN, positive infinity and a row without a finite candidate fail selection.
+Signed zeros tie and the lowest maximizing ID wins. Other filters, adaptive
+sampling and stochastic sampling keep the score path and its random stream.
+A partition samples inside the rank agreement so every rank participates
+even when local selection fails.
+
+A terminal projection consumer can accompany an unobserved local decode
+through transparent invocation mappings. Only an unmodified vocabulary
+readout may return a native selection word. Tied weights, transformed
+outputs and unsupported geometries can produce ordinary scores for a
+separate reduction. Capture and intervention retain every requested
+intermediate. Performance recording does not install an activation observer.
+
+The native scope retains output, state, validation and submission authority
+while it queues dependent work. ROCm orders the reduction and pinned word
+copy before sealing completion. Candle checks the queue for earlier failures
+after reading the selected word. MLX evaluates the selected array and
+independent validation roots together. The token and model retain their
+own completion obligations. A failed poll alone never releases either.
+Cancellation and abandoned results follow the ordinary retirement path.
+
+Ordinary and controlled advancement share the same commitment boundary.
+The standard sampler records the observed ID at commitment, so maintaining
+history requires no additional scalar read. Adaptive sampling retains its
+probability calculation. A tentative proposal cannot advance committed
+history or become a visible token.
+
 ## ROCm local execution
 
 ROCm (`gpu:N`) supports ordinary and controlled text generation for dense
 text models with resident or paged KV and resident, host-layerwise, or
 disk-streamed weights when admitted by the selected plan. It runs through
 the same shared drivers as Candle, so pausing, stepping, resuming,
-snapshots, restore and cancellation follow the rules above. A step waits
-on the host only to read the one score row its token is sampled from.
+snapshots, restore and cancellation follow the rules above. An eligible greedy step reads one index or error word.
+Host sampling reads the selected score row. Both paths retain independent
+validation and completion obligations.
 Cancellation quarantines enqueued work: work already on the device is not
 cancelled, and the session keeps that work's resources and its submission
 until the device completed it.

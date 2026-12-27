@@ -58,7 +58,7 @@ host-layerwise or disk-streamed, with prompt caching, chunked prefill and
 controlled sessions. GGUF blocks of Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 and Q2_K to
 Q6_K stay packed on the device (the stored copy holds the encoded bytes;
 see Limitations for transient decodes) and run through packed products whose values equal the decoded-F32 product up
-to summation order. Tokens are sampled on the host from one score row read per token.
+to summation order.
 A projection that requests GGML block dots (`LinearArithmetic::GgmlBlockDot`,
 which Llama Q4_K_M files set) runs the same packed product on unquantized
 F32 activations; one that requests `Q8Blocks` reductions is refused with a
@@ -81,6 +81,42 @@ model is refused by the factory), image, video and audio inputs (including
 the CLI's audio commands), host block refinement (diffusion decoding),
 grouped expert operators, load-time quantization of SafeTensors weights, and
 tensor, pipeline or expert parallel placement.
+
+## Execution and measurement
+
+The stream orders dependent launches, validation and host copies. When the
+runtime requests a greedy result, the device selects the lowest maximizing
+index in the admitted part of the last row, comparing F32 values. NaN and
+positive infinity fail the sample. Negative infinity excludes a token and
+an entirely excluded row fails the sample. A pooled pinned slot holds one
+index or error word and remains leased until the copy completes, including
+if the consumer drops it early. A request for host sampling reads one score
+row as F32. Validation and the submission lease follow the same completion
+rules for either result.
+
+For an eligible single-row vocabulary projection the grouped dense or
+packed kernel reduces its own rounded outputs, storing only one candidate
+per workgroup. A second kernel reduces the candidates to one word. If a
+projection needs other arithmetic or the model transforms its scores, the
+device can instead reduce the final score row directly.
+
+Single-row projections can share a launch across up to three matrices.
+Packed matrices share a launch within each encoding. Matching gate and
+up projections can include the gated activation, and a single projection
+can include a residual sum. RMS normalization can instead produce both
+the residual sum and normalized output, with the sum rounded to its storage
+dtype before reduction. Paired rotary encoding accepts independent input
+geometries. The ordinary compositions handle incompatible arithmetic,
+layouts and shapes. For cached attention, the native implementation chooses
+between a single launch per batch of query rows and split work that reuses
+key and value loads across query heads.
+
+When performance reporting is enabled, scoped `saferocm` counters cover
+text submissions, sampling, token uploads, cache storage, tensor reads and
+completion. Implementation names distinguish native paths and fallbacks.
+Physical counts reflect host API calls on the submitting thread. See the
+[native counter definitions](../saferocm/README.md#profiling) for coverage
+and timing limits.
 
 ## Reproducibility
 

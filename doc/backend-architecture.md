@@ -3,9 +3,11 @@
 oi-kit-inference has one portable model driver. A model family supplies the equations and parameter layout. A backend implements the operations on native tensors. This lets the same model use resident or streamed weights, run on one or several ranks, and advance through an ordinary or controlled session.
 
 The Candle backend denies unsafe Rust except for submitting its binary32 routing
-kernels to CUDA. The launcher checks the input extent and strides, allocates a
+and greedy row kernels to CUDA. The launcher checks the input extent and strides, allocates a
 distinct output of the declared row stride, and passes tracked views on the
-owning stream. Each device thread accesses a single bounded row.
+owning stream. Routing uses one thread per bounded row. Greedy selection
+uses one block of 256 threads for one row, with a single writer and a
+barrier between reduction stages.
 
 ## Dependency direction
 
@@ -115,6 +117,67 @@ Candle compiles general operators, ordered FP32 operators and paged KV
 operators independently on first use. Each library and its pipelines belong
 to the current thread and Metal device.
 
+## Composing native operations
+
+The neural contracts express arithmetic and data dependencies. A shared
+projection group gives the backend a single input and all its affine
+consumers. Each result keeps its own arithmetic, output dtype and bias.
+Paired rotary encoding retains the query and key head counts. A gated
+projection applies its activation and product after projection rounding.
+Residual projection and residual normalization preserve both rounding
+points and return the updated residual when a later unit needs it.
+
+Families select these compositions at boundaries where the intermediates
+are private. Hooks that can observe or replace an intermediate, adapter
+contributions, tensor-parallel reductions and additional consumers keep
+their corresponding boundaries. Native implementations test layouts,
+arithmetic and device support before dispatch. A declined specialization
+uses the ordinary operations. A failure after submission propagates through
+the same completion and rollback protocol as an ordinary operator failure.
+
+* Candle reuses activation quantization across compatible projections and
+  reads grouped K/V through their strides. Metal supplies paired rotary,
+  residual RMS and a grouped value reduction for eligible decode shapes.
+  Private Metal cache prefixes use same-queue ordering for allocation,
+  growth and disjoint suffix writes. Command buffers retain the bindings.
+  The enclosing submission settles queue errors. Copies for independent
+  storage retain their explicit completion boundary.
+* MLX builds lazy expressions. Compatible packed projections share one
+  activation encoding within the call. A native packed gated projection can
+  consume both weights without exposing the two intermediate arrays.
+* ROCm groups eligible row projections, combines supported epilogues and
+  selects a grouped or split decode attention kernel. The backend owns
+  eligibility and scratch storage. [The ROCm mechanisms](../oi-kit-inference-backend-rocm/README.md#execution-and-measurement)
+  describe the native operations and completion boundaries.
+
+## Execution measurements
+
+Use `oi_kit_inference::api::performance::Recorder::start()` on the calling
+thread and collect the report with `finish()`. Only one interval is active
+per thread. The CLI includes this report in `--telemetry-json` for generation.
+The recorder issues no evaluations, event probes, synchronization or device
+copies of its own. A phase describes where the host issues or observes work.
+Lazy execution, overlapping queues and work on other threads prevent those
+intervals from representing GPU execution time.
+
+A logical forward, a selected implementation, a library call, a lazy
+evaluation, a kernel launch and a queue submission have separate counters.
+Candle counts explicit shader launches, native calls and allocations at
+instrumented sites. MLX reports evaluation requests and logical mechanisms.
+The MLX library hides physical dispatches and command buffer commits.
+ROCm records direct launch, allocation, transfer and wait API calls through
+`saferocm`. The library may dispatch internal work that the caller cannot see.
+A null counter means no measurement is available at those sites. A missing
+phase has no observations. Cache copy, pack and conversion sizes are logical
+payloads. Shared-memory host reads count as readbacks. Explicit directional
+transfers require evidence of a copy in that direction.
+
+Wait duration includes driver overhead. Pending wait time is recorded only
+when an existing observation establishes outstanding work. Neither measure
+isolates time asleep in the operating system. Allocation bytes are cumulative
+requests. Scratch peaks cover only storage with known, tracked lifetimes.
+The allocator report provides independent device and process observations.
+
 ## Expert routing and completion on Candle Metal
 
 The [sigmoid selector](../oi-kit-inference-backend-candle/src/grouped/selection.metal)
@@ -123,7 +186,8 @@ scores, ranks and normalizes FP32 routes for banks of up to 256 groups and
 per-group coefficient scales, supplied indices and interventions use the
 general selector. Selected IDs, scores and coefficients remain on the device.
 A device status scalar accumulates invalid ranking or normalization results
-until the next context synchronization. Invalid rows receive bounded indices
+until queue settlement or a greedy read that validates the same status word.
+Invalid rows receive bounded indices
 and nonfinite weights. A failed completion fences the context.
 
 For resident, contiguous gated banks with FP32 or BF16 inputs, the
