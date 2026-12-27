@@ -1,0 +1,55 @@
+{
+  "mistralai/Mixtral-8x7B-v0.1": {
+    "revision": "fc7ac94680e38d7348cfa806e51218e6273104b0",
+    "gguf": {
+      "repository": "mradermacher/Mixtral-8x7B-v0.1-GGUF",
+      "revision": "a756f624bd71b4f14a9abbf2fb1c0bdf9c58b513",
+      "files": {
+        "Mixtral-8x7B-v0.1.Q4_K_M.gguf": "f0815ceefe128b67da8c10adbce0bc5e17a4d16caf2ce9f0088e4c4addfee45c"
+      }
+    }
+  },
+  "mistralai/Mixtral-8x7B-Instruct-v0.1": {
+    "revision": "602298b38fe326f77cfaa480a57cd0494aaf3bfb",
+    "gguf": {
+      "repository": "mradermacher/Mixtral-8x7B-Instruct-v0.1-GGUF",
+      "revision": "e0e446c375c0e75c760879e8504e6e3515eb1c31",
+      "files": {
+        "Mixtral-8x7B-Instruct-v0.1.Q4_K_M.gguf": "9f8d778c2eb8fd7f8426d03496aec30c46cf4076e98758818cc73d020ed01d44"
+      }
+    },
+    "individual_gguf": {
+      "repository": "TheBloke/Mixtral-8x7B-Instruct-v0.1-GGUF",
+      "revision": "fa1d3835c5d45a3a74c0b68805fcdc133dba2b6a",
+      "files": {
+        "mixtral-8x7b-instruct-v0.1.Q2_K.gguf": "d54b4f4ec06dbae558d25b2d1542417cdf9547907342db85eecd05b6e96e88f8"
+      }
+    }
+  },
+  "mistralai/Mixtral-8x22B-v0.1": {
+    "revision": "e1cd34ff1747406fb2277635ed25242803009bc2",
+    "gguf": {
+      "repository": "MaziyarPanahi/Mixtral-8x22B-v0.1-GGUF",
+      "revision": "053abe826eb9c5b1794e97bba22f0c50910e54e5",
+      "files": {
+        "Mixtral-8x22B-v0.1.Q2_K-00001-of-00005.gguf": "8df57105771bcdb84e12ead7bb878f1bf1bb6b4bc7559ee28dc94b59849480c0",
+        "Mixtral-8x22B-v0.1.Q2_K-00002-of-00005.gguf": "d6789b187d6a46603dc003ea64a0fbe1f9e8a5c98235e0f7e7b57dea3583496c",
+        "Mixtral-8x22B-v0.1.Q2_K-00003-of-00005.gguf": "3d82bd120f482f850e3637f9c5dae991c6f8944cbce46b899ee7c2886bf9d0e1",
+        "Mixtral-8x22B-v0.1.Q2_K-00004-of-00005.gguf": "a46084f740321c8aa44faee95a93373098921f41ef47bf6679b83458dd16dad4",
+        "Mixtral-8x22B-v0.1.Q2_K-00005-of-00005.gguf": "ee8b387d29377f9ce22d41b2cd9075eeb573a484bbbec403d28d0edaf248f87f"
+      }
+    }
+  },
+  "mistralai/Mixtral-8x22B-Instruct-v0.1": {
+    "revision": "cc88a6cc19fbd17d9f1c0ee0b0d70a748dce698d",
+    "gguf": {
+      "repository": "MaziyarPanahi/Mixtral-8x22B-Instruct-v0.1-GGUF",
+      "revision": "9f2f6c5ec37f9bce5f5f3a7ff07b11d573443e62",
+      "files": {
+        "Mixtral-8x22B-Instruct-v0.1.Q2_K-00001-of-00003.gguf": "c9622b10e100cb0438242b9c0cc39b38a1985be593527ea473a0c21601dd1a37",
+        "Mixtral-8x22B-Instruct-v0.1.Q2_K-00002-of-00003.gguf": "f77ac9926b4acec800e1e28fc45e2dd4e3166de5a8198b99f34d8290d2b4b1c8",
+        "Mixtral-8x22B-Instruct-v0.1.Q2_K-00003-of-00003.gguf": "164764fb1bef8e0d4b8a280279ce8b0843bf7d9bc151db9db3b776acd1b8b622"
+      }
+    }
+  }
+}

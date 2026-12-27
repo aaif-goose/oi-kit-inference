@@ -10,7 +10,8 @@ from safetensors.torch import load_file, save_file
 from tokenizers import Tokenizer, models
 from transformers.models.mistral.modeling_mistral import apply_rotary_pos_emb
 
-from mistral3_reference import compare_rows, native_name
+from mistral3_reference import native_name
+from reference_runner import compare_rows
 
 LIMITS = {"mistral": 131072, "ministral3": 262144, "devstral-small2": 393216, "devstral2": 262144, "medium35": 262144}
 CONTINUATION = [21, 33, 45]

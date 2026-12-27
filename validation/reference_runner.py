@@ -29,6 +29,31 @@ class ReferenceRun:
     decode_timings: List[PhaseTiming]
 
 
+def compare_rows(name, actual, ref, vocab_size):
+    """Check full-vocabulary prefill and three cached decode rows at default tolerances."""
+    import torch
+
+    def rows(trace):
+        return torch.cat([trace["prefill.logits"], trace["decode.logits"]]).double()
+    a, b = rows(actual), rows(ref)
+    if a.shape != b.shape or a.shape != (4, vocab_size) or not torch.isfinite(torch.stack([a, b])).all():
+        raise ValueError("invalid logit rows")
+    diff = a - b
+    rel = diff.norm(dim=-1) / b.norm(dim=-1)
+    cosine = torch.nn.functional.cosine_similarity(a, b)
+    overlap = [len(set(i) & set(j)) for i, j in zip(a.topk(5).indices.tolist(), b.topk(5).indices.tolist())]
+    greedy = actual["output.greedy_token_ids"].long()
+    expected = ref["output.greedy_token_ids"]
+    if not torch.equal(greedy, a.argmax(-1)) or not torch.equal(expected, b.argmax(-1)):
+        raise ValueError("inconsistent greedy token IDs")
+    ok = (rel.max() <= 0.02 and cosine.min() >= 0.999 and min(overlap) >= 4
+          and torch.equal(greedy, expected))
+    print(name, "PASS" if ok else "FAIL", "max absolute", diff.abs().max().item(),
+          "max relative L2", rel.max().item(), "min cosine", cosine.min().item(),
+          "overlap", overlap, "IDs", greedy.tolist(), "reference", expected.tolist())
+    return bool(ok)
+
+
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--probe", type=pathlib.Path, required=True)

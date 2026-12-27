@@ -8,7 +8,7 @@ import torch
 import transformers
 from safetensors.torch import save_file
 
-from reference_runner import run_sequence
+from reference_runner import compare_rows, run_sequence
 
 
 def inputs(directory, images, *, patch=14, merge=2, line=12):
@@ -255,38 +255,6 @@ def routed_gguf_text(reader, tensors, root):
     return {key.replace("model.", root, 1): value for key, value in weights.items()}
 
 
-def streamed_gguf_experts(tensors, root):
-    """Map fused or separate GGUF expert banks without expanding inactive experts."""
-    from generated_checkpoints.mistral3_weights import ExpertBank
-    from gguf_fp32_reference import decode_fp32
-
-    def decode(parts, index):
-        rows = []
-        for tensor in parts:
-            view = tensor._replace(shape=tensor.shape[:-1], data=tensor.data[index])
-            rows.append(torch.from_numpy(decode_fp32(view)))
-        return torch.cat(rows) if len(rows) > 1 else rows[0]
-
-    banks = {}
-    for key in list(tensors):
-        if not key.endswith(".ffn_down_exps.weight"):
-            continue
-        prefix, layer, _ = key.split(".", 2)
-        if prefix != "blk" or not layer.isdecimal():
-            raise ValueError(f"invalid GGUF expert key {key}")
-        source = f"blk.{layer}.ffn_"
-        gate = ["gate_up"] if source + "gate_up_exps.weight" in tensors else ["gate", "up"]
-        for field, names in [("gate_up_proj", gate), ("down_proj", ["down"])]:
-            parts = [tensors.pop(source + name + "_exps.weight") for name in names]
-            (width, height, count), = {tuple(map(int, t.shape)) for t in parts}
-            dest = f"{root}layers.{layer}.mlp.experts.{field}"
-            banks[dest] = ExpertBank((count, height * len(parts), width),
-                                     lambda index, parts=parts: decode(parts, index))
-    if tensors:
-        raise ValueError(f"unbound GGUF expert tensors: {list(tensors)[:4]}")
-    return banks
-
-
 def gguf_files(directory):
     pins = json.loads(Path(__file__).with_name("mistral3_gguf.json").read_text())
     matches = [pin["files"] for pin in pins.values() if all((directory / f).is_file() for f in pin["files"])]
@@ -358,7 +326,7 @@ def converted_model(checkpoint, directory, files, *, stream=False):
     if not standalone and config.text_config.tie_word_embeddings and "lm_head.weight" not in weights:
         weights["lm_head.weight"] = weights[text_root + "embed_tokens.weight"]
     if experts:
-        from generated_checkpoints.mistral3_weights import load_streamed
+        from streamed_experts import load_streamed, streamed_gguf_experts
 
         load_streamed(model, weights, streamed_gguf_experts(experts, text_root))
     else:
@@ -462,28 +430,6 @@ def verify_native(checkpoint, directory):
     if native and ("quantization_config" not in config or native.keys() != calibration):
         raise ValueError("unexpected native calibration set")
     print("Matched", len(hf), "parameters and scales")
-
-
-def compare_rows(name, actual, ref, vocab_size):
-    def rows(trace):
-        return torch.cat([trace["prefill.logits"], trace["decode.logits"]]).double()
-    a, b = rows(actual), rows(ref)
-    if a.shape != b.shape or a.shape != (4, vocab_size) or not torch.isfinite(torch.stack([a, b])).all():
-        raise ValueError("invalid logit rows")
-    diff = a - b
-    rel = diff.norm(dim=-1) / b.norm(dim=-1)
-    cosine = torch.nn.functional.cosine_similarity(a, b)
-    overlap = [len(set(i) & set(j)) for i, j in zip(a.topk(5).indices.tolist(), b.topk(5).indices.tolist())]
-    greedy = actual["output.greedy_token_ids"].long()
-    expected = ref["output.greedy_token_ids"]
-    if not torch.equal(greedy, a.argmax(-1)) or not torch.equal(expected, b.argmax(-1)):
-        raise ValueError("inconsistent greedy token IDs")
-    ok = (rel.max() <= 0.02 and cosine.min() >= 0.999 and min(overlap) >= 4
-          and torch.equal(greedy, expected))
-    print(name, "PASS" if ok else "FAIL", "max absolute", diff.abs().max().item(),
-          "max relative L2", rel.max().item(), "min cosine", cosine.min().item(),
-          "overlap", overlap, "IDs", greedy.tolist(), "reference", expected.tolist())
-    return bool(ok)
 
 
 def compare(directory, probe, cases, vocab_size=131072):
