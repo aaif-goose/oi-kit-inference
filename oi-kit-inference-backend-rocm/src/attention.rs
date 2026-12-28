@@ -161,6 +161,24 @@ fn hide(scores: &Array, visible: &Array, context: &RocmContext) -> Result<Array,
         .map_err(&fail)
 }
 
+/// [`hide`] for causal `[b, h, s, t]` scores, whose row `i` sees key `j` when
+/// `j <= t - s + i`, written in place: only the last `s` columns can be
+/// hidden from a row, so `-inf` is written into that block where the `[s, s]`
+/// `diagonal` visibility is false and every other element keeps its bits.
+fn hide_causal(scores: &mut Array, diagonal: &Array, context: &RocmContext) -> Result<(), Error> {
+    let stream = context.stream();
+    let fail = native(context, "attention mask");
+    let (rows, keys) = (scores.shape()[2], scores.shape()[3]);
+    let hidden =
+        Array::full(stream, scores.dtype(), &[], Scalar::from(f64::NEG_INFINITY)).map_err(&fail)?;
+    let kept = scores.narrow(3, keys - rows, rows).map_err(&fail)?;
+    let mut block = kept.clone();
+    diagonal
+        .where_into(stream, &kept, &hidden, &mut block)
+        .map_err(&fail)?;
+    Ok(())
+}
+
 /// The decode attention kernel's mask and sinks for this call, if it is in
 /// the kernel's class: one query row, F32, F16 or BF16, a Bool, U8 or
 /// F32/F16/BF16 mask and F32/F16/BF16 sinks matching the heads.
@@ -370,8 +388,21 @@ pub(crate) fn attention_with_window(
             oi_kit_inference_nn::arithmetic::softcap_attention_scores(&wide, cap, context)?;
         scores = capped.cast_dtype(work, context)?.array().clone();
     }
+    let causal_tag = CausalTag {
+        sequence: query_len,
+        offset: key_len - query_len,
+        max_past: None,
+    };
     match adjustments.mask {
         AttentionMask::None => {}
+        AttentionMask::Tensor(mask) if query_len > 1 && mask.causal() == Some(causal_tag) => {
+            let array = mask.array();
+            let axis = array.shape().len() - 1;
+            let diagonal = array
+                .narrow(axis, causal_tag.offset as usize, query_len as usize)
+                .map_err(&fail)?;
+            hide_causal(&mut scores, &diagonal, context)?;
+        }
         AttentionMask::Tensor(mask) if matches!(mask.dtype(), DType::Bool | DType::U8) => {
             let visible = match mask.dtype() {
                 DType::Bool => mask.array().clone(),
@@ -395,9 +426,9 @@ pub(crate) fn attention_with_window(
                 return Err(invalid("causal attention has more queries than keys"));
             }
             if query_len > 1 {
-                let geometry = CausalMaskGeometry::new(query_len, key_len - query_len, None)?;
-                let visible = causal_visibility(geometry, None, context)?;
-                scores = hide(&scores, &visible, context)?;
+                let geometry = CausalMaskGeometry::new(query_len, 0, None)?;
+                let diagonal = causal_visibility(geometry, None, context)?;
+                hide_causal(&mut scores, &diagonal, context)?;
             }
         }
     }
