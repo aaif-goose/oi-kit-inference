@@ -38,7 +38,7 @@ use oi_kit_inference_nn::{
     Tensor,
 };
 use saferocm::{
-    array::{DecodeAttentionParams, PromptAttentionParams},
+    array::{DecodeAttentionParams, PromptAttentionParams, ReduceOrder},
     Array, BinaryOp, DType, Scalar,
 };
 
@@ -71,9 +71,10 @@ pub(crate) const INPUT_SCORE_WORKSPACE:
         // Forecasts charge this bound for `Fused` arithmetic without a
         // softcap also where F32 rows take the composed path. There, at
         // most two score-sized F32 arrays are live at once: the scores and
-        // the masked scores, then the masked scores and the probabilities;
-        // with sinks, the masked and the joined scores, then the joined
-        // scores and their probabilities.
+        // the masked scores (a causal mask is written in place), which the
+        // probabilities then replace in place; with sinks, the masked and
+        // the joined scores, the joined scores then replaced by their
+        // probabilities.
         fused: Some(oi_kit_inference_core::attention::FusedAttentionWorkspace {
             score_bytes: 8,
             keys_per_partition: std::num::NonZeroU32::new(saferocm::array::KEY_CHUNK as u32)
@@ -177,6 +178,15 @@ fn hide_causal(scores: &mut Array, diagonal: &Array, context: &RocmContext) -> R
         .where_into(stream, &kept, &hidden, &mut block)
         .map_err(&fail)?;
     Ok(())
+}
+
+/// The softmax of `scores` over the key axis, written over `scores`: the
+/// launches of [`Array::softmax`] with the output in place, where the element
+/// pass reads and writes each element in one thread.
+fn normalized(scores: Array, stream: &saferocm::Stream) -> saferocm::Result<Array> {
+    let mut probabilities = scores.clone();
+    scores.softmax_into(stream, 3, false, ReduceOrder::Auto, &mut probabilities)?;
+    Ok(probabilities)
 }
 
 /// The decode attention kernel's mask and sinks for this call, if it is in
@@ -451,12 +461,11 @@ pub(crate) fn attention_with_window(
             // otherwise stay live beside the joined scores and their
             // probabilities.
             drop(scores);
-            joined
-                .softmax(stream, 3)
+            normalized(joined, stream)
                 .and_then(|probabilities| probabilities.narrow(3, 0, key_len as usize))
                 .map_err(&fail)?
         }
-        None => scores.softmax(stream, 3).map_err(&fail)?,
+        None => normalized(scores, stream).map_err(&fail)?,
     };
     let probabilities = probabilities
         .reshape(&score_shape)
