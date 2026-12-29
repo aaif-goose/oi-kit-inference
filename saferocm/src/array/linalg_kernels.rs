@@ -167,11 +167,20 @@ pub enum LinalgKernel {
     /// The strided batched fallback GEMM.
     Gemm { dtype: DType },
     /// The matrix-vector kernel for products with `m == 1` or `n == 1`,
-    /// with 16-byte loads (`vector`) or element loads through any strides.
-    MatrixVector { dtype: DType, vector: bool },
+    /// with chunk loads (`vector`) or element loads through any strides,
+    /// for weights of `weight` (`dtype`, or F16 or BF16 with F32 `dtype`).
+    MatrixVector {
+        dtype: DType,
+        weight: DType,
+        vector: bool,
+    },
     /// The row-tiled kernel that folds each row as the matrix-vector
-    /// kernel folds it alone, with 16-byte or element loads.
-    MatrixVectorRows { dtype: DType, vector: bool },
+    /// kernel folds it alone, with chunk or element loads.
+    MatrixVectorRows {
+        dtype: DType,
+        weight: DType,
+        vector: bool,
+    },
     /// The grouped matrix-vector kernel behind [`Gemm::linear_rows`].
     ///
     /// [`Gemm::linear_rows`]: crate::gemm::Gemm::linear_rows
@@ -213,10 +222,16 @@ impl LinalgKernel {
                 )
             }
             Self::Gemm { dtype } => gemm_fallback_source(dtype),
-            Self::MatrixVector { dtype, vector } => crate::gemv::gemv_source(dtype, vector),
-            Self::MatrixVectorRows { dtype, vector } => {
-                crate::gemv::gemv_rows_source(dtype, vector)
-            }
+            Self::MatrixVector {
+                dtype,
+                weight,
+                vector,
+            } => crate::gemv::gemv_source(dtype, weight, vector),
+            Self::MatrixVectorRows {
+                dtype,
+                weight,
+                vector,
+            } => crate::gemv::gemv_rows_source(dtype, weight, vector),
             Self::MatrixVectorGrouped {
                 dtype,
                 vector,
@@ -233,29 +248,31 @@ impl LinalgKernel {
         }
     }
 
-    /// Every supported instantiation for ahead-of-time compilation.
+    /// Every supported instantiation for ahead-of-time compilation: each
+    /// family for each dtype in [`LINALG_DTYPES`], and the matrix-vector
+    /// kernels for F32 with F16 and BF16 weights.
     pub fn catalogue() -> Vec<LinalgKernel> {
+        let matrix_vector = |dtype: DType, weight: DType| {
+            [false, true].into_iter().flat_map(move |vector| {
+                [
+                    Self::MatrixVector {
+                        dtype,
+                        weight,
+                        vector,
+                    },
+                    Self::MatrixVectorRows {
+                        dtype,
+                        weight,
+                        vector,
+                    },
+                ]
+            })
+        };
         LINALG_DTYPES
             .into_iter()
             .flat_map(|dtype| {
                 [
                     Self::Gemm { dtype },
-                    Self::MatrixVector {
-                        dtype,
-                        vector: false,
-                    },
-                    Self::MatrixVector {
-                        dtype,
-                        vector: true,
-                    },
-                    Self::MatrixVectorRows {
-                        dtype,
-                        vector: false,
-                    },
-                    Self::MatrixVectorRows {
-                        dtype,
-                        vector: true,
-                    },
                     Self::MatrixVectorGrouped {
                         dtype,
                         vector: false,
@@ -279,7 +296,14 @@ impl LinalgKernel {
                     Self::Im2col { dtype },
                     Self::Direct { dtype },
                 ]
+                .into_iter()
+                .chain(matrix_vector(dtype, dtype))
             })
+            .chain(
+                [DType::F16, DType::BF16]
+                    .into_iter()
+                    .flat_map(|weight| matrix_vector(DType::F32, weight)),
+            )
             .chain([Self::Bf16RowAffine])
             .collect()
     }
