@@ -43,8 +43,9 @@ use crate::{
 };
 
 /// The scan's chunk schedule: one kernel for every admitted sequence. The
-/// kernel needs no workspace and no intermediate state; the only memory it
-/// allocates is the returned state and output.
+/// kernel needs no intermediate state. Besides the returned state and
+/// output, a projected scan of two or more positions holds its prepared
+/// rows until the call returns.
 pub(crate) const SCAN: ChunkedGatedDeltaScan = ChunkedGatedDeltaScan {
     single_kernel_limit: u32::MAX,
     medium_limit: u32::MAX,
@@ -158,8 +159,9 @@ fn expand_query_heads(
     )))
 }
 
-/// [`oi_kit_inference_nn::NeuralBackend::projected_gated_delta_scan`] in one
-/// launch of `saferocm`'s projected scan kernel, whose values are those of
+/// [`oi_kit_inference_nn::NeuralBackend::projected_gated_delta_scan`] through
+/// `saferocm`'s projected scan (one launch, two for longer sequences), whose
+/// values are those of
 /// the composition's launches for finite values, NaN results staying NaN
 /// (see [`Array::projected_gated_delta_scan`]);
 /// `None` outside its class: inputs other than F32, F16 or BF16, key widths

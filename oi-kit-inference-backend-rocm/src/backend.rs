@@ -535,8 +535,9 @@ impl NeuralBackend for RocmNeuralBackend {
         convolution.forward(input, history, context)
     }
 
-    /// One launch (see [`crate::recurrent::projected_gated_delta_scan`]);
-    /// outside that kernel's class, the composition.
+    /// One launch, or two for longer sequences (see
+    /// [`crate::recurrent::projected_gated_delta_scan`]); outside that
+    /// kernel's class, the composition.
     fn projected_gated_delta_scan(
         input: oi_kit_inference_nn::ProjectedGatedDeltaScanInput<'_, RocmTensor>,
         context: &RocmContext,
