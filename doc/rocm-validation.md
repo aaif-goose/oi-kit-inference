@@ -9,7 +9,9 @@ which pins the SmolLM2 and Qwen3 artifacts used here.
 
 Every result below was measured with the code of the commit that adds
 this document (the chunk-boundary results and every BF16 result with the
-commit that adds the chunk-boundary test), on two AMD Radeon AI PRO R9700 cards (gfx1201, wavefront
+commit that adds the chunk-boundary test, the chunk-boundary rows of BF16
+files with F32 state with the commit that classes files by state width,
+on one of the cards), on two AMD Radeon AI PRO R9700 cards (gfx1201, wavefront
 size 32) under Linux 7.3.4 (Debian's 7.3.4-1~bpo13+1 source and
 configuration, built with `CONFIG_HSA_AMD_P2P` enabled), once with each
 of the ROCm SDK releases 10.2.0 and 7.14.0. Both cards are the same
@@ -182,7 +184,11 @@ take the one-token path's order (see the backend README): projections of
 several rows fold every row as the matrix-vector kernel folds it alone,
 and causal attention gives every query row the decode attention kernel's
 result over its own keys, so their scores do not depend on the chunking
-by construction.
+by construction. A BF16 file that declares an F32 embedding lookup, such
+as the SmolLM2-135M and MiniCPM5-1B BF16 checkpoints above, runs an F32
+residual stream and F32 key/value state over its BF16 weights; its prompt
+rows are F32 rows, and its scores depend on the chunking as an F32
+file's do.
 
 The ignored test `oi-kit-inference/tests/rocm_chunk_boundaries.rs`
 measures it through the facade. It encodes a fixed English passage with
@@ -201,20 +207,23 @@ positions and the top-two margins wherever the winner differs are
 printed, not asserted.
 
 Limits per row, for any two schedules on one card with one SDK, fixed in
-the test before the first measurement:
+the test before the first measurement; the test takes a BF16 file's class
+from the floating-state width its loaded model declares, and a BF16 file
+with F32 state takes the F32 limit unchanged:
 
 | Class | Limit | Derivation |
 | --- | --- | --- |
 | F32 SafeTensors | maximum absolute difference `5e-4` | Only the order of F32 sums differs. Reordering a sum of `K` terms changes it by about `sqrt(K) * 2^-24` times the sum of the terms' magnitudes (`K` at most 4,608 here, about `4e-6` relative) and errors propagate through the layers, so no finite worst case applies; the repository's F32 tolerance for implementations that differ in summation order is used. |
-| BF16 SafeTensors | relative L2 `0.02`, cosine `0.999`, top-five overlap 4 (the repository's BF16 limits) | Every operation rounds to BF16 (one step is `2^-8` = 0.4% relative); a changed order moves a result by one step where it lies near a rounding boundary, and the residual stream carries such a step through the layers until two orders differ about as much as two independent BF16 computations, which is at these limits. They can therefore be met only by computing every row in one order, which the backend does for BF16 prompt rows (above). |
+| BF16 SafeTensors, F32 state | maximum absolute difference `5e-4` | The model declares an F32 embedding lookup, so its activations and key/value state are F32; every BF16 weight is widened exactly to F32 and multiplied with F32 activations, so the arithmetic is F32 and only the order differs, as for F32. |
+| BF16 SafeTensors, 16-bit state | relative L2 `0.02`, cosine `0.999`, top-five overlap 4 (the repository's BF16 limits) | Every operation rounds to BF16 (one step is `2^-8` = 0.4% relative); a changed order moves a result by one step where it lies near a rounding boundary, and the residual stream carries such a step through the layers until two orders differ about as much as two independent BF16 computations, which is at these limits. They can therefore be met only by computing every row in one order, which the backend does for BF16 prompt rows (above). |
 | Packed GGUF | maximum absolute difference `5e-4` | Every packed weight is decoded exactly to F32 and multiplied with F32 activations, so the arithmetic is F32 and only the order differs, as for F32. |
 
 The limits are for the backend's one arithmetic; the test takes the
 arithmetic as a parameter, so a second arithmetic gets its own declared
 limits. Results, the largest difference over the ten pairs of schedules
 and 43 positions; the two cards gave identical results for every
-checkpoint and SDK; the margin is the limit divided by the measured
-maximum:
+checkpoint and SDK (the rows of BF16 files with F32 state were measured
+on one card); the margin is the limit divided by the measured maximum:
 
 | Checkpoint | SDK | Max abs | Max rel L2 | Min cosine | Min top-5 | Row pairs beyond limit | Margin | Argmax equal | Greedy tokens equal |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -222,10 +231,14 @@ maximum:
 | SmolLM2-135M F32 | 7.14.0 | 9.82e-05 | 1.06e-05 | 1.000000 | 5 | 0/430 | 5.1 | 43/43 | 16/16 |
 | MiniCPM5-1B F32 | 10.2.0 | 7.15e-05 | 3.61e-06 | 1.000000 | 5 | 0/430 | 7.0 | 43/43 | 16/16 |
 | MiniCPM5-1B F32 | 7.14.0 | 1.20e-04 | 9.17e-06 | 1.000000 | 5 | 0/430 | 4.2 | 43/43 | 16/16 |
-| SmolLM2-135M BF16 | 10.2.0 | 0 | 0 | 1.000000 | 5 | 0/430 | bit-identical | 43/43 | 16/16 |
-| SmolLM2-135M BF16 | 7.14.0 | 0 | 0 | 1.000000 | 5 | 0/430 | bit-identical | 43/43 | 16/16 |
-| MiniCPM5-1B BF16 | 10.2.0 | 0 | 0 | 1.000000 | 5 | 0/430 | bit-identical | 43/43 | 16/16 |
-| MiniCPM5-1B BF16 | 7.14.0 | 0 | 0 | 1.000000 | 5 | 0/430 | bit-identical | 43/43 | 16/16 |
+| SmolLM2-135M BF16, 16-bit state | 10.2.0 | 0 | 0 | 1.000000 | 5 | 0/430 | bit-identical | 43/43 | 16/16 |
+| SmolLM2-135M BF16, 16-bit state | 7.14.0 | 0 | 0 | 1.000000 | 5 | 0/430 | bit-identical | 43/43 | 16/16 |
+| MiniCPM5-1B BF16, 16-bit state | 10.2.0 | 0 | 0 | 1.000000 | 5 | 0/430 | bit-identical | 43/43 | 16/16 |
+| MiniCPM5-1B BF16, 16-bit state | 7.14.0 | 0 | 0 | 1.000000 | 5 | 0/430 | bit-identical | 43/43 | 16/16 |
+| SmolLM2-135M BF16, F32 state | 10.2.0 | 1.94e-04 | 9.95e-06 | 1.000000 | 5 | 0/430 | 2.6 | 43/43 | 16/16 |
+| SmolLM2-135M BF16, F32 state | 7.14.0 | 1.04e-04 | 1.27e-05 | 1.000000 | 5 | 0/430 | 4.8 | 43/43 | 16/16 |
+| MiniCPM5-1B BF16, F32 state | 10.2.0 | 6.10e-05 | 3.82e-06 | 1.000000 | 5 | 0/430 | 8.2 | 43/43 | 16/16 |
+| MiniCPM5-1B BF16, F32 state | 7.14.0 | 9.16e-05 | 8.98e-06 | 1.000000 | 5 | 0/430 | 5.5 | 43/43 | 16/16 |
 | SmolLM2-135M Q8_0 | 10.2.0 | 1.07e-04 | 6.43e-06 | 1.000000 | 5 | 0/430 | 4.7 | 43/43 | 16/16 |
 | SmolLM2-135M Q8_0 | 7.14.0 | 8.58e-05 | 8.39e-06 | 1.000000 | 5 | 0/430 | 5.8 | 43/43 | 16/16 |
 | SmolLM2-135M Q4_K_M | 10.2.0 | 8.20e-05 | 4.04e-06 | 1.000000 | 5 | 0/430 | 6.1 | 43/43 | 16/16 |
@@ -235,9 +248,9 @@ maximum:
 
 Argmax and greedy columns give the smallest count over the pairs. Every
 file meets its limit with every argmax and every greedy token equal, and
-the BF16 rows of all five schedules are bit-identical; the F32 and packed
-GGUF rows are byte for byte those measured before BF16 prompt rows took
-the one-token order.
+the BF16 rows of all five schedules were bit-identical while these BF16
+files ran 16-bit state; the F32 and packed GGUF rows are byte for byte
+those measured before BF16 prompt rows took the one-token order.
 
 Before BF16 prompt rows took the one-token order, BF16 files did not
 meet these limits (same test, fixtures, cards and SDKs): up to relative
@@ -383,8 +396,9 @@ template
 - Chunk boundaries: one 40-token prefix per checkpoint and chunks of 1, 8,
   9 and the whole prompt; the schedules are compared with each other, and
   only the whole-prompt schedule with Candle (above).
-- BF16 schedule invariance of whole models is measured on the 40-token
-  prefixes above. Longer prompts rest on the construction of the two
+- BF16 schedule invariance of whole models was measured on the 40-token
+  prefixes above while the BF16 files ran 16-bit state. Longer prompts
+  rest on the construction of the two
   kernels (rows of up to 2,048 and keys of up to 8,300 were compared bit
   for bit with the one-row kernels outside the test). It holds only where
   the backend uses those kernels: F16 or BF16 projections and causal

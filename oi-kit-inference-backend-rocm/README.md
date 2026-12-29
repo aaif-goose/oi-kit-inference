@@ -225,8 +225,10 @@ share a launch. The limits:
   against those of more. A position's scores from a prompt chunk are
   therefore not bit-equal to the same position's scores from a decode
   step.
-- F16 and BF16 models are the exception: their prompt rows take the
-  one-token path's order. Projections of several rows run in `saferocm`'s
+- F16 and BF16 models with 16-bit state are the exception (a BF16 file
+  that declares an F32 embedding lookup has F32 state and runs as an F32
+  model does): their prompt rows take the one-token path's order.
+  Projections of several rows run in `saferocm`'s
   row-tiled kernel, which folds every row as the matrix-vector kernel
   folds it alone, and causal attention of several query rows runs
   `Array::prompt_attention`, which gives every row the decode attention
