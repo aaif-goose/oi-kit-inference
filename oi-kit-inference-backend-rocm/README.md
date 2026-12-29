@@ -234,6 +234,12 @@ share a launch. The limits:
   bit-equal under every prompt chunking and as a one-token step. Neither
   kernel uses matrix cores, so these prompts run several times slower
   than through hipBLASLt; decode steps are unchanged.
+- A projection of one F32 row with F16 or BF16 weights (a decode step of
+  a model with F32 activations and 16-bit weights) reads the stored
+  weights in the matrix-vector kernel, with the values of the same
+  weights widened to F32 and without a copy of them. Projections of
+  several such rows widen the weights per call and run the F32 product
+  (hipBLASLt for most shapes), as an F32 model's prompt rows do.
 - Block-FP8 projections fold every row in the F32 matrix-vector kernel's
   order at every row count, without hipBLASLt (`saferocm`'s
   `block_fp8_linear`). The order is independent of prompt chunking.

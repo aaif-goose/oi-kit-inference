@@ -4,11 +4,15 @@
 //! native arithmetic computes in the promoted dtype of the two, as the
 //! shared contract does. When the weight is the wider one the activation is
 //! converted up to it (the same values as widening both); when the weight
-//! is narrower, it is widened per call, which the context counts as an
-//! operand promotion: rounding the activation to the weight's dtype would
-//! round the activation and the product. An explicit F32 compute policy
-//! (`Compute`) requires F32 operands; with a narrower stored weight it
-//! widens it per call as well. Stored BF16 rows use the fixed FP32
+//! is narrower, the product has the values of the weight widened to the
+//! activation's dtype: rounding the activation to the weight's dtype would
+//! round the activation and the product. One F32 row (a decode step)
+//! reads an F16 or BF16 weight with unit `in` stride as stored, in the
+//! matrix-vector kernel with the values of the widened weight (see
+//! `saferocm`'s README); other products widen the weight per call, which
+//! the context counts as an operand promotion. An explicit F32 compute
+//! policy (`Compute`) requires F32 operands and projects a narrower
+//! stored weight in the same way. Stored BF16 rows use the fixed FP32
 //! reduction for unbiased dense projections and explicit row-major
 //! affine arithmetic. Channel-major affine arithmetic is unsupported.
 //!

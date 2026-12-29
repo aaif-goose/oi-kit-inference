@@ -339,9 +339,9 @@ impl RocmContext {
         Ok(table)
     }
 
-    /// Operand promotions of this timeline so far. Parameters of the
-    /// backend's operators are promoted only under explicit F32 projection
-    /// policies with narrower stored weights.
+    /// Operand promotions of this timeline so far (operands of mixed
+    /// floating dtypes widened per call). A projection of one F32 row
+    /// reads F16 and BF16 weights as stored, which is not a promotion.
     pub fn operand_promotions(&self) -> OperandPromotions {
         OperandPromotions {
             count: self.inner.promotions.load(Ordering::Relaxed),
