@@ -186,6 +186,7 @@ pub enum LinalgKernel {
     /// [`Gemm::linear_rows`]: crate::gemm::Gemm::linear_rows
     MatrixVectorGrouped {
         dtype: DType,
+        weight: DType,
         vector: bool,
         select: bool,
     },
@@ -234,9 +235,10 @@ impl LinalgKernel {
             } => crate::gemv::gemv_rows_source(dtype, weight, vector),
             Self::MatrixVectorGrouped {
                 dtype,
+                weight,
                 vector,
                 select,
-            } => crate::gemv::grouped_source(dtype, vector, select),
+            } => crate::gemv::grouped_source(dtype, weight, vector, select),
             Self::Im2col { dtype } => {
                 static TABLE: OnceLock<SourceTable> = OnceLock::new();
                 instantiated(&TABLE, &text[0], "saferocm_im2col", &params(dtype))
@@ -265,6 +267,18 @@ impl LinalgKernel {
                         weight,
                         vector,
                     },
+                    Self::MatrixVectorGrouped {
+                        dtype,
+                        weight,
+                        vector,
+                        select: false,
+                    },
+                    Self::MatrixVectorGrouped {
+                        dtype,
+                        weight,
+                        vector,
+                        select: true,
+                    },
                 ]
             })
         };
@@ -273,26 +287,6 @@ impl LinalgKernel {
             .flat_map(|dtype| {
                 [
                     Self::Gemm { dtype },
-                    Self::MatrixVectorGrouped {
-                        dtype,
-                        vector: false,
-                        select: false,
-                    },
-                    Self::MatrixVectorGrouped {
-                        dtype,
-                        vector: false,
-                        select: true,
-                    },
-                    Self::MatrixVectorGrouped {
-                        dtype,
-                        vector: true,
-                        select: false,
-                    },
-                    Self::MatrixVectorGrouped {
-                        dtype,
-                        vector: true,
-                        select: true,
-                    },
                     Self::Im2col { dtype },
                     Self::Direct { dtype },
                 ]

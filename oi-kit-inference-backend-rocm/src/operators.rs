@@ -42,7 +42,10 @@ use saferocm::{
 use crate::{
     error::{invalid, unsupported},
     quantized::{dequantized, packed_format, packed_projection, packed_rows, weight_blocks},
-    tensor::{compute_dtype, element, native, promotion, require_float, wrap, Encoding},
+    tensor::{
+        compute_dtype, element, native, promotion, reads_stored_weight, require_float, wrap,
+        Encoding,
+    },
     RocmContext, RocmTensor,
 };
 
@@ -387,8 +390,9 @@ impl LinearOperator<RocmTensor> for RocmLinear {
 /// `projections` of one input row in one launch through
 /// [`saferocm::Gemm::linear_rows`], followed by `epilogue`, or `None` when
 /// a projection is outside that kernel's class. Inside it (one input row,
-/// dense weights and biases of the input's float dtype, native
-/// arithmetic) the native projection is exactly `Gemm::linear` on the
+/// dense weights and biases of the input's float dtype, or F16 or BF16
+/// weights of one dtype read as stored with an F32 row, native arithmetic)
+/// the native projection is exactly `Gemm::linear` on the
 /// stored operands, whose values `linear_rows` reproduces bit for bit, so
 /// each result equals the separate projection (and its epilogue) for
 /// finite values; NaN results stay NaN. Packed weights take
@@ -426,10 +430,15 @@ pub(crate) fn projected_rows(
             return Ok(None);
         }
     }
+    let weight_dtype = projections
+        .first()
+        .map_or(dtype, |projection| projection.weight.as_ref().dtype());
     let in_class = |projection: &&RocmLinear| {
         let weight = projection.weight.as_ref();
         !weight.is_packed()
-            && weight.dtype() == dtype
+            && weight.dtype() == weight_dtype
+            && (weight_dtype == dtype
+                || reads_stored_weight(input.array(), weight.array(), context))
             && projection
                 .bias
                 .as_ref()

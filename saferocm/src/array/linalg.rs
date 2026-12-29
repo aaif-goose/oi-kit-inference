@@ -443,8 +443,10 @@ fn merge_batch(shape: &[usize], layouts: &[Layout; 3]) -> (Vec<usize>, [Vec<i64>
     (dims, strides)
 }
 
-/// One projection of [`Gemm::linear_rows`]: an `[out, in]` weight and an
-/// optional `[out]` bias of the input's dtype.
+/// One projection of [`Gemm::linear_rows`]: an `[out, in]` weight of the
+/// input's dtype (or, for an F32 input, F16 or BF16; one weight dtype for
+/// every projection of a call) and an optional `[out]` bias of the input's
+/// dtype.
 #[derive(Clone, Copy, Debug)]
 pub struct RowProjection<'a> {
     pub weight: &'a Array,
@@ -526,7 +528,11 @@ impl Gemm {
                     rhs: weight.shape().to_vec(),
                 });
             }
-            expect_dtype("linear_rows", dtype, weight.dtype)?;
+            let first = projections[0].weight.dtype;
+            if weight.dtype != first || !crate::gemv::weight_supported(dtype, weight.dtype) {
+                expect_dtype("linear_rows", first, weight.dtype)?;
+                expect_dtype("linear_rows", dtype, weight.dtype)?;
+            }
             weight.check_device(stream)?;
             if let Some(bias) = projection.bias {
                 if bias.shape() != [weight.shape()[0]] {

@@ -195,7 +195,7 @@ __device__ inline ACC saferocm_dot(
    the loads of both in flight together; each result is folded exactly as
    saferocm_dot folds it. */
 __device__ inline void saferocm_dot2(
-    const T* wr, const T* ur, const T* xr, const saferocm_gemv& g, int lane, long long chunks,
+    const W* wr, const W* ur, const T* xr, const saferocm_gemv& g, int lane, long long chunks,
     ACC* acc_out, ACC* up_out)
 {
     ACC acc = -(ACC)0;
@@ -203,24 +203,24 @@ __device__ inline void saferocm_dot2(
     const long long complete = g.k / CHUNK;
     const long long step = g.lanes;
     for (long long c = lane; c < complete; c += UNROLL2 * step) {
-        saferocm_raw wv[UNROLL2];
-        saferocm_raw uv[UNROLL2];
+        saferocm_wraw wv[UNROLL2];
+        saferocm_wraw uv[UNROLL2];
         saferocm_raw xv[UNROLL2];
         _Pragma("unroll") for (int u = 0; u < UNROLL2; ++u) {
             const long long p = (c + u * step) * CHUNK;
             if (c + u * step < complete) {
-                wv[u] = SAFEROCM_CHUNK(wr + p * g.w_col, g.w_col);
-                uv[u] = SAFEROCM_CHUNK(ur + p * g.w_col, g.w_col);
+                wv[u] = SAFEROCM_WCHUNK(wr + p * g.w_col, g.w_col);
+                uv[u] = SAFEROCM_WCHUNK(ur + p * g.w_col, g.w_col);
                 xv[u] = SAFEROCM_CHUNK(xr + p * g.x_stride, g.x_stride);
             }
         }
         _Pragma("unroll") for (int u = 0; u < UNROLL2; ++u) {
             if (c + u * step < complete) {
                 _Pragma("unroll") for (int i = 0; i < CHUNK; ++i) {
-                    acc = FMA(LOAD(xv[u].t[i]), LOAD(wv[u].t[i]), acc);
+                    acc = FMA(LOAD(xv[u].t[i]), WVALUE(wv[u], i, 0.0f), acc);
                 }
                 _Pragma("unroll") for (int i = 0; i < CHUNK; ++i) {
-                    up = FMA(LOAD(xv[u].t[i]), LOAD(uv[u].t[i]), up);
+                    up = FMA(LOAD(xv[u].t[i]), WVALUE(uv[u], i, 0.0f), up);
                 }
             }
         }
@@ -228,17 +228,17 @@ __device__ inline void saferocm_dot2(
     if (complete < chunks && lane == complete % step) {
         const long long p = complete * CHUNK;
         const int count = (int)(g.k - p);
-        const saferocm_raw wv = saferocm_scalar_load(wr + p * g.w_col, g.w_col, count);
-        const saferocm_raw uv = saferocm_scalar_load(ur + p * g.w_col, g.w_col, count);
+        const saferocm_wraw wv = saferocm_scalar_wload(wr + p * g.w_col, g.w_col, count);
+        const saferocm_wraw uv = saferocm_scalar_wload(ur + p * g.w_col, g.w_col, count);
         const saferocm_raw xv = saferocm_scalar_load(xr + p * g.x_stride, g.x_stride, count);
         _Pragma("unroll") for (int i = 0; i < CHUNK; ++i) {
             if (i < count) {
-                acc = FMA(LOAD(xv.t[i]), LOAD(wv.t[i]), acc);
+                acc = FMA(LOAD(xv.t[i]), WVALUE(wv, i, 0.0f), acc);
             }
         }
         _Pragma("unroll") for (int i = 0; i < CHUNK; ++i) {
             if (i < count) {
-                up = FMA(LOAD(xv.t[i]), LOAD(uv.t[i]), up);
+                up = FMA(LOAD(xv.t[i]), WVALUE(uv, i, 0.0f), up);
             }
         }
     }
@@ -633,8 +633,8 @@ __device__ inline void saferocm_finish(
 #endif
 }
 extern "C" __global__ void ENTRY(
-    const T* x, T* y0, const T* w0, const T* b0, T* y1, const T* w1, const T* b1,
-    T* y2, const T* w2, const T* b2, const T* residual, saferocm_group_set s)
+    const T* x, T* y0, const W* w0, const T* b0, T* y1, const W* w1, const T* b1,
+    T* y2, const W* w2, const T* b2, const T* residual, saferocm_group_set s)
 {
     int grp = 0;
     if (s.count > 1 && (int)blockIdx.x >= s.block_end[0]) {
@@ -645,7 +645,7 @@ extern "C" __global__ void ENTRY(
     }
     const saferocm_gemv g = grp == 0 ? s.g[0] : (grp == 1 ? s.g[1] : s.g[2]);
     T* y = grp == 0 ? y0 : (grp == 1 ? y1 : y2);
-    const T* w = grp == 0 ? w0 : (grp == 1 ? w1 : w2);
+    const W* w = grp == 0 ? w0 : (grp == 1 ? w1 : w2);
     const T* bias = grp == 0 ? b0 : (grp == 1 ? b1 : b2);
     candidate best = 0;
     const bool gated = !SELECT && s.mode == 2;
@@ -1396,32 +1396,47 @@ pub(crate) enum GroupEpilogue<'a> {
     Greedy { admitted: usize },
 }
 
-/// The matrix-vector grouped kernel for `dtype` with or without 16-byte
-/// loads.
+/// The matrix-vector grouped kernel for operands of `dtype` and weights of
+/// `weight` (see [`weight_supported`]) with or without chunk loads.
 pub(crate) fn grouped_source(
     dtype: DType,
+    weight: DType,
     vector: bool,
     select: bool,
 ) -> Result<&'static KernelSource> {
-    if !FALLBACK_GEMM_DTYPES.contains(&dtype) {
-        return Err(Error::InvalidArgument(format!(
-            "the matrix-vector kernel does not support {dtype}"
-        )));
+    check_weight("matrix-vector", dtype, weight)?;
+    let text = |loader| {
+        with_weight(
+            &format!(
+                "{GEMV_HEAD}{}{}",
+                crate::array::greedy::CANDIDATES,
+                GROUPED_ENTRY.replace("GATED_VALUE_TEXT", GATED_VALUE)
+            ),
+            loader,
+        )
+    };
+    if weight != dtype {
+        static TEXT: OnceLock<String> = OnceLock::new();
+        static TABLE: OnceLock<SourceTable> = OnceLock::new();
+        let [t, wt, f64] = wide_params(weight);
+        return instantiated(
+            &TABLE,
+            TEXT.get_or_init(|| text(Loader::Wide)),
+            "saferocm_gemv_grouped",
+            &[
+                t,
+                wt,
+                f64,
+                ("VEC", TemplateArg::Int(i64::from(vector))),
+                ("SELECT", TemplateArg::Int(i64::from(select))),
+            ],
+        );
     }
     static TEXT: OnceLock<String> = OnceLock::new();
     static TABLE: OnceLock<SourceTable> = OnceLock::new();
     instantiated(
         &TABLE,
-        TEXT.get_or_init(|| {
-            with_weight(
-                &format!(
-                    "{GEMV_HEAD}{}{}",
-                    crate::array::greedy::CANDIDATES,
-                    GROUPED_ENTRY.replace("GATED_VALUE_TEXT", GATED_VALUE)
-                ),
-                Loader::Dense,
-            )
-        }),
+        TEXT.get_or_init(|| text(Loader::Dense)),
         "saferocm_gemv_grouped",
         &[
             ("T", TemplateArg::Type(dtype)),
@@ -1445,10 +1460,10 @@ struct GroupSet {
 impl KernelValue for GroupSet {}
 
 /// Runs up to [`MAX_GROUPS`] problems with `m == 1` that share their `x`
-/// operand (the same buffer, offset and stride) as one launch. Each output
-/// receives the value [`launch`] would compute for its problem: every
-/// problem keeps its own lanes and fold. See [`GroupEpilogue`] for what is
-/// stored.
+/// operand (the same buffer, offset and stride) and their weight dtype as
+/// one launch. Each output receives the value [`launch`] would compute for
+/// its problem: every problem keeps its own lanes and fold. See
+/// [`GroupEpilogue`] for what is stored.
 pub(crate) fn launch_grouped(
     device: &Device,
     stream: &Stream,
@@ -1472,7 +1487,7 @@ pub(crate) fn launch_grouped(
         problem.m == 1
             && problem.batch == 1
             && problem.dtype == dtype
-            && problem.weight == dtype
+            && problem.weight == first.weight
             && problem.k == first.k
             && std::ptr::eq(problem.a.buffer, first.a.buffer)
             && problem.a.offset == first.a.offset
@@ -1543,6 +1558,7 @@ pub(crate) fn launch_grouped(
     let (function, _) = device.load_kernel(
         grouped_source(
             dtype,
+            first.weight,
             vector,
             matches!(epilogue, GroupEpilogue::Greedy { .. }),
         )?,
@@ -1560,7 +1576,7 @@ pub(crate) fn launch_grouped(
                 } else {
                     args.buffer_at(problem.c.buffer, address(&problem.c, size)?)?;
                 }
-                args.input_at(w.buffer, address(w, size)?)?;
+                args.input_at(w.buffer, address(w, first.weight.size())?)?;
                 match problem.bias {
                     Some((buffer, offset)) => {
                         args.input_at(buffer, mul(offset, size, "bias offset")?)?

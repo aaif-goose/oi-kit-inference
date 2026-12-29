@@ -1163,7 +1163,8 @@ BF16.
   `input @ Wᵀ + bias` of one input row (every dimension but the last of
   extent 1) in one launch of the grouped matrix-vector kernel: each
   projection uses the same lanes and fold as its own matrix-vector
-  launch, so every value is bit-identical to `Gemm::linear`.
+  launch, so every value is bit-identical to `Gemm::linear`. An F32 row
+  takes F16 or BF16 weights of one dtype as `Gemm::linear` takes them.
   `Residual(r)` stores `r + v` with `v`
   rounded to the dtype first and the sum rounded once (a separate
   projection then elementwise addition); `Gated(params)` computes a gate
@@ -1258,11 +1259,14 @@ packing with a by-value struct and f16/bf16 scalars, and GEMM on arrays
 (hipBLASLt, and the matrix-vector kernel for the single-row shapes) and
 the fallback kernel against a host reference. It compares F32 products
 with stored F16 and BF16 weights (one row under each policy that takes
-them, with a bias, with `alpha` and `beta`, and row-tiled) with the same
-products on the weights widened by `Array::cast`, word for word, over
-every class of 16-bit weight value, weight views that take chunk or
-element loads, and activations without NaN, and checks that the products
-the policies do not take are refused with their typed errors. With
+them, with a bias, with `alpha` and `beta`, row-tiled, and in
+`Gemm::linear_rows` with each epilogue) with the same products on the
+weights widened by `Array::cast`, word for word, over every class of
+16-bit weight value, weight views that take chunk or element loads, and
+activations without NaN; the grouped forms also against separate
+projections and epilogues, value for value. It checks that the products
+the policies do not take, and groups of mixed weight dtypes, are refused
+with their typed errors. With
 `--compile-only <arch>...` it compiles every shipped kernel and the smoke
 kernels without a device. It exits with 3 when no device is present.
 `scripts/rocm-gpu-check.sh <rocm-prefix>` builds and runs it against one

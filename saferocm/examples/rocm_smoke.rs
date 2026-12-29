@@ -23,10 +23,11 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use half::{bf16, f16};
+use saferocm::array::{GateActivation, GatedParams, RowEpilogue, RowProjection};
 use saferocm::{
-    kernels, sys, Array, CacheOutcome, Completion, DType, Device, DeviceBuffer, Error, Gemm,
-    GemmPath, GemmPolicy, KernelArgs, KernelCompiler, KernelSource, KernelTemplate, KernelValue,
-    LaunchConfig, Layout, PinnedBuffer, Stream, TemplateArg,
+    kernels, sys, Array, BinaryOp, CacheOutcome, Completion, DType, Device, DeviceBuffer, Error,
+    Gemm, GemmPath, GemmPolicy, KernelArgs, KernelCompiler, KernelSource, KernelTemplate,
+    KernelValue, LaunchConfig, Layout, PinnedBuffer, Stream, TemplateArg,
 };
 
 type Failure = Box<dyn std::error::Error>;
@@ -744,11 +745,18 @@ fn bits16(dtype: DType, value: f32) -> u16 {
 }
 
 /// Row-major `[n, k]` weight bits: random values with one of
-/// [`special_bits`] per row. With three or more rows, the next-to-last row
-/// holds subnormals only and the last one zeros signed so that each
-/// product with `x` is `-0`.
-fn weight_bits(rng: &mut Rng, dtype: DType, [n, k]: [usize; 2], x: &[f32]) -> Vec<u16> {
+/// [`special_bits`] per row (only its zeros and subnormals when `finite`).
+/// With three or more rows, the next-to-last row holds subnormals only and
+/// the last one zeros signed so that each product with `x` is `-0`.
+fn weight_bits(
+    rng: &mut Rng,
+    dtype: DType,
+    [n, k]: [usize; 2],
+    x: &[f32],
+    finite: bool,
+) -> Vec<u16> {
     let special = special_bits(dtype);
+    let classes = if finite { 4 } else { special.len() };
     let mantissa = if dtype == DType::BF16 { 127.0 } else { 1023.0 };
     let mut bits = Vec::with_capacity(n * k);
     for j in 0..n {
@@ -763,7 +771,7 @@ fn weight_bits(rng: &mut Rng, dtype: DType, [n, k]: [usize; 2], x: &[f32]) -> Ve
             } else if n >= 3 && j == n - 2 {
                 ((value.abs() * mantissa) as u16).max(1) | if value < 0.0 { 0x8000 } else { 0 }
             } else if p == (5 * j + 1) % k {
-                special[j % special.len()]
+                special[j % classes]
             } else {
                 bits16(dtype, value)
             });
@@ -822,10 +830,17 @@ fn words(stream: &Stream, result: saferocm::Result<Vec<Array>>) -> Result<Words,
 struct Tally(Vec<(String, usize, usize)>);
 
 impl Tally {
-    /// Counts a case of `form`: equal when both results have the same bits.
-    fn compare(&mut self, form: String, case: &str, a: &Words, b: &Words) {
+    /// Counts a case of `form`: equal when both results have the same bits
+    /// (`exact`) or the same values, NaN where either is NaN.
+    fn compare(&mut self, form: String, case: &str, a: &Words, b: &Words, exact: bool) {
         let same = match (a, b) {
-            (Ok(a), Ok(b)) => a == b,
+            (Ok(a), Ok(b)) => {
+                a.len() == b.len()
+                    && a.iter().zip(b).all(|(&x, &y)| {
+                        x == y
+                            || (!exact && f32::from_bits(x).is_nan() && f32::from_bits(y).is_nan())
+                    })
+            }
             (Err(error), _) | (_, Err(error)) => {
                 println!("SUMMARY mixed_weights form={form} {case} error={error:?}");
                 false
@@ -889,7 +904,8 @@ fn mixed_weights(device: &Device, stream: &Stream) -> Result<(), Failure> {
             let x: Vec<f32> = (0..9 * k).map(|_| rng.next()).collect();
             let rows = Array::from_slice(stream, &[9, k], &x)?;
             let row = rows.narrow(0, 0, 1)?;
-            let bits = weight_bits(&mut rng, weight, [n, k], &x[..k]);
+            let bits = weight_bits(&mut rng, weight, [n, k], &x[..k], false);
+            let up_bits = weight_bits(&mut rng, weight, [n, k], &x[..k], true);
             let values: Vec<f32> = (0..2 * n).map(|_| rng.next()).collect();
             let bias = Array::from_slice(stream, &[n], &values[..n])?;
             for (view, offset, pad) in views {
@@ -900,7 +916,7 @@ fn mixed_weights(device: &Device, stream: &Stream) -> Result<(), Failure> {
                     |form: String, product: &dyn Fn(&Array) -> saferocm::Result<Array>| {
                         let direct = words(stream, product(&w).map(|out| vec![out]))?;
                         let widened = words(stream, product(&wide).map(|out| vec![out]))?;
-                        tally.compare(form, &case, &direct, &widened);
+                        tally.compare(form, &case, &direct, &widened, true);
                         Ok::<_, Failure>(())
                     };
                 for policy in policies {
@@ -920,6 +936,9 @@ fn mixed_weights(device: &Device, stream: &Stream) -> Result<(), Failure> {
                 pair(format!("{weight}/row_tiled"), &|w| {
                     Ok(order.linear(stream, &rows, w, None)?.0)
                 })?;
+                let up = weight_view(stream, weight, [n, k], &up_bits, offset, pad)?;
+                let residual = Array::from_slice(stream, &[1, n], &values[n..])?;
+                mixed_grouped(&auto, stream, &mut tally, &case, &row, [&w, &up], &residual)?;
             }
         }
         let x = Array::from_slice(stream, &[4, 16], &[0.5f32; 64])?;
@@ -931,6 +950,16 @@ fn mixed_weights(device: &Device, stream: &Stream) -> Result<(), Failure> {
         let column = w.narrow(0, 0, 1)?.transpose(0, 1)?;
         let bias = w.narrow(1, 0, 1)?.reshape(&[8])?;
         let mut alias = w.reinterpret(DType::F32)?.narrow(0, 0, 1)?;
+        let other = if weight == DType::F16 {
+            DType::BF16
+        } else {
+            DType::F16
+        };
+        let (narrow, wide) = (w.cast(stream, other)?, w.cast(stream, DType::F32)?);
+        let group = |weights: [&Array; 2]| {
+            let projections = weights.map(|weight| RowProjection { weight, bias: None });
+            auto.linear_rows(stream, &row, &projections, RowEpilogue::Plain)
+        };
         for ok in [
             refused(
                 weight,
@@ -956,6 +985,14 @@ fn mixed_weights(device: &Device, stream: &Stream) -> Result<(), Failure> {
                 auto.array_matmul_into(stream, &row, &w.transpose(0, 1)?, &mut alias, 1.0, 0.0),
                 layout,
             ),
+            refused(
+                weight,
+                "group_of_f16_and_bf16",
+                group([&w, &narrow]),
+                dtypes,
+            ),
+            refused(weight, "group_then_f32", group([&w, &wide]), dtypes),
+            refused(weight, "group_f32_first", group([&wide, &w]), dtypes),
         ] {
             refusals += usize::from(!ok);
         }
@@ -970,6 +1007,109 @@ fn mixed_weights(device: &Device, stream: &Stream) -> Result<(), Failure> {
     }
     if failures > 0 {
         return Err(format!("{failures} mixed-weight cases failed").into());
+    }
+    Ok(())
+}
+
+/// The grouped row projections of [`mixed_weights`] with the stored
+/// weights `[gate, up]`: each epilogue against the same call on the
+/// widened weights (bits) and against separate projections and epilogues
+/// on them (values).
+fn mixed_grouped(
+    gemm: &Gemm,
+    stream: &Stream,
+    tally: &mut Tally,
+    case: &str,
+    row: &Array,
+    [gate, up]: [&Array; 2],
+    residual: &Array,
+) -> Result<(), Failure> {
+    let weight = gate.dtype();
+    let (gate_wide, up_wide) = (gate.cast(stream, DType::F32)?, up.cast(stream, DType::F32)?);
+    let grouped = |weights: &[&Array], epilogue| {
+        let projections: Vec<_> = weights
+            .iter()
+            .map(|&weight| RowProjection { weight, bias: None })
+            .collect();
+        gemm.linear_rows(stream, row, &projections, epilogue)
+    };
+    let linear = |weight: &Array| -> saferocm::Result<Array> {
+        Ok(gemm.linear(stream, row, weight, None)?.0)
+    };
+    let mut check = |form: &str,
+                     direct: saferocm::Result<Vec<Array>>,
+                     widened: saferocm::Result<Vec<Array>>,
+                     separate: saferocm::Result<Vec<Array>>,
+                     exact: bool| {
+        let direct = words(stream, direct)?;
+        let form = format!("{weight}/grouped_{form}");
+        tally.compare(form.clone(), case, &direct, &words(stream, widened)?, true);
+        let separate = words(stream, separate)?;
+        tally.compare(
+            format!("{form}_vs_separate"),
+            case,
+            &direct,
+            &separate,
+            exact,
+        );
+        Ok::<_, Failure>(())
+    };
+    let plain = |weights: [&Array; 2]| grouped(&weights, RowEpilogue::Plain);
+    check(
+        "plain",
+        plain([gate, up]),
+        plain([&gate_wide, &up_wide]),
+        linear(&gate_wide).and_then(|g| Ok(vec![g, linear(&up_wide)?])),
+        false,
+    )?;
+    let fused = |weight: &Array| grouped(&[weight], RowEpilogue::Residual(residual));
+    check(
+        "residual",
+        fused(gate),
+        fused(&gate_wide),
+        linear(&gate_wide).and_then(|v| Ok(vec![residual.binary(stream, BinaryOp::Add, &v)?])),
+        false,
+    )?;
+    let sigmoid = GateActivation::Sigmoid {
+        multiplier: 1.702,
+        multiply_first: false,
+    };
+    for (name, activation, bound, offset) in [
+        ("gated_silu", GateActivation::Silu, None, 0.0),
+        ("gated_clamped_sigmoid", sigmoid, Some(7.0), 1.0),
+    ] {
+        let params = GatedParams {
+            activation,
+            gate_upper_bound: bound,
+            up_absolute_bound: bound,
+            up_offset: offset,
+        };
+        let gated = |weights: [&Array; 2]| grouped(&weights, RowEpilogue::Gated(params));
+        let separate = linear(&gate_wide).and_then(|g| {
+            Ok(vec![g.gated_product(
+                stream,
+                &linear(&up_wide)?,
+                &params,
+            )?])
+        });
+        check(
+            name,
+            gated([gate, up]),
+            gated([&gate_wide, &up_wide]),
+            separate,
+            false,
+        )?;
+    }
+    let n = gate.shape()[0];
+    for (name, [stored, widened], admitted) in [
+        ("greedy_specials", [gate, &gate_wide], n),
+        ("greedy_finite", [up, &up_wide], n),
+        ("greedy_prefix", [up, &up_wide], n.div_ceil(2)),
+    ] {
+        let greedy = |weight: &Array| grouped(&[weight], RowEpilogue::Greedy { admitted });
+        let separate = linear(widened)
+            .and_then(|scores| Ok(vec![scores.narrow(1, 0, admitted)?.greedy_rows(stream)?]));
+        check(name, greedy(stored), greedy(widened), separate, true)?;
     }
     Ok(())
 }
