@@ -567,7 +567,7 @@ pub use residency::{
 };
 pub use speculative::{RunSpeculativeGeneration, SpeculativeScheduler};
 pub use speculative_selection::{
-    select_and_prepare_speculative_realization,
+    missing_speculative_mechanisms, select_and_prepare_speculative_realization,
     select_and_prepare_speculative_realization_observed, select_speculative_realization,
     ConstructedSpeculativeResources, PreparedSpeculativeRealization, SelectedSpeculativeCompletion,
     SelectedSpeculativePlacement, SelectedSpeculativeRealization, SelectedSpeculativeSampling,

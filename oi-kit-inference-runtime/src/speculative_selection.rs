@@ -1126,6 +1126,55 @@ impl SpeculativeSelectionError {
     }
 }
 
+/// Backend mechanisms that a speculative realization requires and the
+/// capabilities lack, in the order selection reports them.
+///
+/// This is a pure query over mechanism facts. An empty result does not mean
+/// that selection succeeds: architecture, tokenizer, capture and storage
+/// proofs are checked only by [`select_speculative_realization`].
+pub fn missing_speculative_mechanisms(
+    requirements: &SpeculativeRealizationRequirements,
+    request: &SpeculativeSelectionRequest,
+    capabilities: &SpeculativeMechanismCapabilities,
+) -> Vec<SpeculativeMechanism> {
+    let mut missing = missing_required_mechanisms(requirements, capabilities);
+    missing.extend(missing_placement_mechanism(
+        requirements,
+        request,
+        capabilities,
+    ));
+    missing
+}
+
+fn missing_required_mechanisms(
+    requirements: &SpeculativeRealizationRequirements,
+    capabilities: &SpeculativeMechanismCapabilities,
+) -> Vec<SpeculativeMechanism> {
+    requirements
+        .mechanisms
+        .mechanisms()
+        .iter()
+        .copied()
+        .filter(|mechanism| !capabilities.supports(*mechanism))
+        .collect()
+}
+
+fn missing_placement_mechanism(
+    requirements: &SpeculativeRealizationRequirements,
+    request: &SpeculativeSelectionRequest,
+    capabilities: &SpeculativeMechanismCapabilities,
+) -> Option<SpeculativeMechanism> {
+    // Independent external models exchange committed token IDs and score rows.
+    // Their split placement carries no target-feature tensor handoff.
+    let independent = requirements.strategy.class == SpeculativeStrategyClass::External
+        && requirements.capture.entries().is_empty()
+        && requirements.capture.attention_reads().0.is_empty();
+    request
+        .placement
+        .required_mechanism()
+        .filter(|mechanism| !independent && !capabilities.supports(*mechanism))
+}
+
 /// Selects the complete speculative realization without invoking native construction.
 pub fn select_speculative_realization(
     requirements: &SpeculativeRealizationRequirements,
@@ -1156,27 +1205,14 @@ pub fn select_speculative_realization(
     if request.capture != requirements.capture {
         issues.push("target capture path, order, shape, owner, or observation mismatch".into());
     }
-    for mechanism in requirements.mechanisms.mechanisms() {
-        if !capabilities.supports(*mechanism) {
-            issues.push(format!("missing speculative mechanism {mechanism:?}"));
-        }
+    for mechanism in missing_required_mechanisms(requirements, capabilities) {
+        issues.push(format!("missing speculative mechanism {mechanism:?}"));
     }
-    // Independent external models exchange committed token IDs and score rows.
-    // Their split placement carries no target-feature tensor handoff.
-    let independent = requirements.strategy.class == SpeculativeStrategyClass::External
-        && requirements.capture.entries().is_empty()
-        && requirements.capture.attention_reads().0.is_empty();
-    if let Some(mechanism) = request
-        .placement
-        .required_mechanism()
-        .filter(|_| !independent)
-    {
-        if !capabilities.supports(mechanism) {
-            issues.push(format!(
-                "placement {:?} requires speculative mechanism {mechanism:?}",
-                request.placement
-            ));
-        }
+    if let Some(mechanism) = missing_placement_mechanism(requirements, request, capabilities) {
+        issues.push(format!(
+            "placement {:?} requires speculative mechanism {mechanism:?}",
+            request.placement
+        ));
     }
     let copies_attention = match request.placement {
         SpeculativePlacementRequest::Single => false,

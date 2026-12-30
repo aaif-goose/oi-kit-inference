@@ -14,7 +14,10 @@ use oi_kit_inference_core::communication::CommunicationCompletionPolicy;
 /// Portable drafting intent resolved before checkpoint payload selection.
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
 pub enum DraftingLoadRequest {
-    /// Preserve direct-load behavior by installing an admitted embedded extension.
+    /// Install an admitted embedded extension when the backend reports every
+    /// speculative mechanism it requires; otherwise materialize only the
+    /// ordinary target. Architectures whose ordinary loading does not opt
+    /// into speculation always materialize only the ordinary target.
     #[default]
     ArchitectureDefault,
     /// Materialize only the ordinary target.

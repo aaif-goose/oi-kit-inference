@@ -673,18 +673,50 @@ fn select_text_preparation(
         .prediction_target_projection_ref()
         .map_err(|error| PreparationSelectionError::PredictionProjection(error.into()))?;
     let discovered_extension = projection.map(|(_, extension)| extension);
-    let prediction_extension = match request.drafting() {
-        DraftingLoadRequest::ArchitectureDefault => discovered_extension,
-        DraftingLoadRequest::Disabled | DraftingLoadRequest::ExternalTarget => None,
-        DraftingLoadRequest::Embedded { .. } => Some(
-            discovered_extension.ok_or(PreparationSelectionError::MissingPredictionExtension)?,
-        ),
+    let (prediction_extension, prediction_realization) = match request.drafting() {
+        DraftingLoadRequest::ArchitectureDefault => match discovered_extension {
+            Some(extension) => {
+                let contract = embedded_prediction_contract(inspection, extension, request)?;
+                let selection = contract.selection_request(
+                    oi_kit_inference_runtime::SpeculativePlacementRequest::Single,
+                );
+                let speculative = mechanisms.speculative_capabilities();
+                // The default installs an admitted head only where the backend
+                // can run it; the target remains independently usable.
+                if oi_kit_inference_runtime::missing_speculative_mechanisms(
+                    contract.requirements(),
+                    &selection,
+                    &speculative,
+                )
+                .is_empty()
+                {
+                    let selected = oi_kit_inference_runtime::select_speculative_realization(
+                        contract.requirements(),
+                        &selection,
+                        &speculative,
+                    )?;
+                    (Some(extension), Some(selected))
+                } else {
+                    (None, None)
+                }
+            }
+            None => (None, None),
+        },
+        DraftingLoadRequest::Disabled | DraftingLoadRequest::ExternalTarget => (None, None),
+        DraftingLoadRequest::Embedded { .. } => {
+            let extension = discovered_extension
+                .ok_or(PreparationSelectionError::MissingPredictionExtension)?;
+            let contract = embedded_prediction_contract(inspection, extension, request)?;
+            let selected = oi_kit_inference_runtime::select_speculative_realization(
+                contract.requirements(),
+                &contract.selection_request(
+                    oi_kit_inference_runtime::SpeculativePlacementRequest::Single,
+                ),
+                &mechanisms.speculative_capabilities(),
+            )?;
+            (Some(extension), Some(selected))
+        }
     };
-    let prediction_realization = prediction_extension
-        .map(|extension| {
-            select_embedded_prediction_realization(inspection, extension, request, mechanisms)
-        })
-        .transpose()?;
     let projected_inspection = projection.map(|(target, _)| {
         let target = target.clone();
         let target = if prediction_extension.is_some() {
@@ -1093,15 +1125,11 @@ where
         .transpose()
 }
 
-fn select_embedded_prediction_realization<P>(
+fn embedded_prediction_contract(
     inspection: &ArtifactInspection<ArtifactArchitecturePlan>,
     extension: &PredictionExtensionPlan,
     request: &NormalizedLoadRequest,
-    mechanisms: &P,
-) -> Result<oi_kit_inference_runtime::SelectedSpeculativeRealization, PreparationSelectionError>
-where
-    P: PreparationMechanismProvider,
-{
+) -> Result<crate::prediction_extension::EmbeddedSpeculativeContract, PreparationSelectionError> {
     let identity = |value: String| {
         oi_kit_inference_runtime::SpeculativeIdentity::new(value).map_err(prediction_error)
     };
@@ -1155,7 +1183,7 @@ where
         }
         format => return Err(PreparationSelectionError::MissingArchitecturePlan { format }),
     };
-    let contract = embedded_speculative_contract(
+    embedded_speculative_contract(
         extension,
         EmbeddedSpeculativeContractRequest::new(
             identity(format!("target/{:?}", extension.kind()))?,
@@ -1168,13 +1196,7 @@ where
             maximum_draft_tokens,
         ),
     )
-    .map_err(|error| PreparationSelectionError::Prediction(error.into()))?;
-    oi_kit_inference_runtime::select_speculative_realization(
-        contract.requirements(),
-        &contract.selection_request(oi_kit_inference_runtime::SpeculativePlacementRequest::Single),
-        &mechanisms.speculative_capabilities(),
-    )
-    .map_err(Into::into)
+    .map_err(|error| PreparationSelectionError::Prediction(error.into()))
 }
 
 fn positive_bound(
