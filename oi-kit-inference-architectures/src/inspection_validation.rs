@@ -17,6 +17,12 @@ use crate::{
 pub(crate) struct InspectionValidation {
     pub projection:
         OnceLock<Result<Option<(ArtifactArchitecturePlan, PredictionExtensionPlan)>, String>>,
+    pub text_only: OnceLock<
+        Result<
+            Option<ArtifactArchitecturePlan>,
+            Arc<oi_kit_inference_core::artifact::ArtifactError>,
+        >,
+    >,
     admissions: Mutex<Vec<(ArtifactAdmissionToken, Arc<AdmittedValidation>)>>,
 }
 
@@ -49,6 +55,7 @@ impl InspectionValidation {
             .collect();
         Arc::new(Self {
             projection: OnceLock::new(),
+            text_only: OnceLock::new(),
             admissions: Mutex::new(retained),
         })
     }

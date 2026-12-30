@@ -1781,6 +1781,122 @@ impl SafetensorsArchitecturePlan {
         )))
     }
 
+    /// The independently usable text model of an admitted composite artifact,
+    /// read in place from the same checkpoint.
+    ///
+    /// The view keeps every admitted text tensor with its aliases, alternate
+    /// shapes and quantization companions, and any embedded prediction layers.
+    /// It claims no media tensor, so media payloads are never authorised for
+    /// reading. `None` for artifacts without optional media components.
+    pub(crate) fn text_only_projection(&self) -> Result<Option<Self>, ArtifactError> {
+        let SafetensorsModelConfig::QwenHybrid(args) = &self.model else {
+            return Ok(None);
+        };
+        let (Some(vision), Some(text)) = (args.vision.as_ref(), args.text_only()) else {
+            return Ok(None);
+        };
+        let invalid = ArtifactError::InvalidArchitecturePlan;
+        let media = crate::qwen::vision::safetensors_plan(vision).map_err(invalid)?;
+        let media_keys = media
+            .common_tensors
+            .iter()
+            .chain(
+                media
+                    .layout_groups
+                    .iter()
+                    .flat_map(|group| &group.variants)
+                    .flat_map(|variant| &variant.tensors),
+            )
+            .map(|tensor| tensor.key.as_str())
+            .collect::<BTreeSet<_>>();
+        let media_groups = media
+            .layout_groups
+            .iter()
+            .map(|group| group.id.as_str())
+            .collect::<BTreeSet<_>>();
+        let names = |tensor: &oi_kit_inference_checkpoint::schema::SafetensorsTensorConstraint| {
+            std::iter::once(tensor.key.clone())
+                .chain(tensor.aliases.iter().cloned())
+                .collect::<Vec<_>>()
+        };
+        let mut checkpoint = self.checkpoint.clone();
+        let mut removed_keys = BTreeSet::new();
+        let mut removed_names = BTreeSet::new();
+        checkpoint.common_tensors.retain(|tensor| {
+            let keep = !media_keys.contains(tensor.key.as_str());
+            if !keep {
+                removed_keys.insert(tensor.key.clone());
+                removed_names.extend(names(tensor));
+            }
+            keep
+        });
+        checkpoint.layout_groups.retain(|group| {
+            let keep = !media_groups.contains(group.id.as_str());
+            if !keep {
+                for tensor in group.variants.iter().flat_map(|variant| &variant.tensors) {
+                    removed_keys.insert(tensor.key.clone());
+                    removed_names.extend(names(tensor));
+                }
+            }
+            keep
+        });
+        if removed_keys.len() != media_keys.len()
+            || !removed_keys
+                .iter()
+                .all(|key| media_keys.contains(key.as_str()))
+        {
+            return Err(invalid(format!(
+                "the admitted checkpoint declares {} of {} media tensors",
+                removed_keys.len(),
+                media_keys.len()
+            )));
+        }
+        checkpoint.identity = format!("{} text view", self.checkpoint.identity);
+        let checkpoint_resolution = self
+            .checkpoint_resolution
+            .as_ref()
+            .map(|resolution| {
+                let sources = resolution
+                    .source_keys()
+                    .iter()
+                    .filter(|source| !removed_names.contains(*source))
+                    .cloned()
+                    .collect::<BTreeSet<_>>();
+                if sources.len() == resolution.source_keys().len() {
+                    return Err(invalid(
+                        "the admitted resolution claims no media source".into(),
+                    ));
+                }
+                let retained = checkpoint
+                    .common_tensors
+                    .iter()
+                    .chain(
+                        checkpoint
+                            .layout_groups
+                            .iter()
+                            .flat_map(|group| &group.variants)
+                            .flat_map(|variant| &variant.tensors),
+                    )
+                    .flat_map(names)
+                    .collect::<BTreeSet<_>>();
+                if let Some(source) = sources.iter().find(|source| !retained.contains(*source)) {
+                    return Err(invalid(format!(
+                        "admitted source {source:?} belongs to no text tensor"
+                    )));
+                }
+                resolution
+                    .project_claimed_sources(checkpoint.identity.clone(), sources)
+                    .map_err(invalid)
+            })
+            .transpose()?;
+        Ok(Some(Self {
+            model: SafetensorsModelConfig::QwenHybrid(text),
+            checkpoint,
+            checkpoint_resolution,
+            ..self.clone()
+        }))
+    }
+
     pub(crate) fn resolve_mla_moe_catalog(
         &mut self,
         tensors: &TensorCatalog,

@@ -7,7 +7,7 @@ use super::{safetensors_fixture_with_names, Mechanisms, MEDIA};
 use oi_kit_inference::api::*;
 use oi_kit_inference_architectures::PreparationMechanismProvider;
 use oi_kit_inference_core::communication::CommunicationCapabilities;
-use oi_kit_inference_core::{InputModality, PreparationMechanismCapabilities};
+use oi_kit_inference_core::{ArtifactModality, InputModality, PreparationMechanismCapabilities};
 use oi_kit_inference_runtime::*;
 
 /// The cold facts of `Mechanisms` plus image and video preparation and every
@@ -274,6 +274,15 @@ fn issues(outcome: &ModelInspectionOutcome) -> String {
     format!("{:?}", outcome.report().issues)
 }
 
+fn processor(outcome: &ModelInspectionOutcome) -> Option<&SelectedProcessorExecution> {
+    outcome
+        .selected()
+        .expect("loadable selection")
+        .preparation()
+        .execution()
+        .processor()
+}
+
 fn drafted(outcome: &ModelInspectionOutcome) -> bool {
     let preparation = outcome
         .selected()
@@ -295,8 +304,224 @@ fn materialized(outcome: &ModelInspectionOutcome) -> u64 {
         .expect("selected parameter bytes")
 }
 
+fn disabled_media() -> NormalizedLoadRequest {
+    NormalizedLoadRequest::default().with_media_execution(MediaLoadRequest::Disabled)
+}
+
+fn without_drafting(request: NormalizedLoadRequest) -> NormalizedLoadRequest {
+    request.with_drafting(DraftingLoadRequest::Disabled)
+}
+
 fn embedded(request: NormalizedLoadRequest) -> NormalizedLoadRequest {
     request.with_drafting(DraftingLoadRequest::embedded(1).unwrap())
+}
+
+/// Parameter, residency and generation forecasts of two selections agree.
+fn assert_same_resources(view: &ModelInspectionOutcome, text: &ModelInspectionOutcome) {
+    let (view_report, text_report) = (&view.report().resources, &text.report().resources);
+    assert_eq!(
+        view_report.materialized_parameter_bytes,
+        text_report.materialized_parameter_bytes
+    );
+    assert_eq!(
+        view_report.pinned_parameter_bytes,
+        text_report.pinned_parameter_bytes
+    );
+    assert_eq!(
+        view_report.largest_execution_group_bytes,
+        text_report.largest_execution_group_bytes
+    );
+    assert_eq!(
+        view_report.largest_adjacent_execution_groups_bytes,
+        text_report.largest_adjacent_execution_groups_bytes
+    );
+    assert_eq!(
+        view_report.expert_parameter_bytes,
+        text_report.expert_parameter_bytes
+    );
+    for positions in [4, 128] {
+        let mut options = GenerationMemoryOptions::new(
+            oi_kit_inference_core::InputTokenCount::text(positions),
+            GenerationMemoryPlacement::Unified,
+        );
+        options.max_output_tokens = Some(8);
+        let calibration = Default::default();
+        assert_eq!(
+            forecast_inspected_generation(view, &options, &calibration)
+                .unwrap()
+                .estimate,
+            forecast_inspected_generation(text, &options, &calibration)
+                .unwrap()
+                .estimate,
+            "{positions} positions"
+        );
+    }
+}
+
+fn session_note(outcome: &ModelInspectionOutcome) -> Vec<&InspectionIssue> {
+    outcome
+        .report()
+        .issues
+        .iter()
+        .filter(|issue| issue.code == InspectionIssueCode::MissingProcessor)
+        .collect()
+}
+
+/// Text-only facts: the session runs the text weights and the report still
+/// names the media the artifact contains.
+#[test]
+fn composite_qwen35_falls_back_to_text_without_media_facts() {
+    for routed in [false, true] {
+        let composite = fixture(Layout::Composite, routed, 0);
+        let text = fixture(Layout::Text, routed, 0);
+        let request = without_drafting(NormalizedLoadRequest::default());
+        let outcome = inspect(&composite, &request, &Mechanisms);
+        assert!(outcome.report().is_loadable(), "{}", issues(&outcome));
+        assert!(processor(&outcome).is_none());
+        let report = outcome.report();
+        assert_eq!(report.multimodal, InspectionReadiness::Unsupported);
+        for modality in [ArtifactModality::Image, ArtifactModality::Video] {
+            assert!(
+                report.expected_modalities.contains(&modality),
+                "{modality:?}"
+            );
+        }
+        let note = session_note(&outcome);
+        assert_eq!(note.len(), 1, "{}", issues(&outcome));
+        assert_eq!(note[0].severity, InspectionSeverity::Info);
+        let reference = inspect(&text, &request, &Mechanisms);
+        assert!(reference.report().is_loadable(), "{}", issues(&reference));
+        assert_same_resources(&outcome, &reference);
+    }
+}
+
+/// Disabled media selects text even where the backend could prepare media.
+#[test]
+fn composite_qwen35_disabled_media_selects_text_on_media_backends() {
+    for routed in [false, true] {
+        let composite = fixture(Layout::Composite, routed, 0);
+        let text = fixture(Layout::Text, routed, 0);
+        let outcome = inspect(&composite, &disabled_media(), &MediaMechanisms);
+        assert!(outcome.report().is_loadable(), "{}", issues(&outcome));
+        assert!(processor(&outcome).is_none());
+        assert_eq!(
+            outcome.report().multimodal,
+            InspectionReadiness::NotApplicable
+        );
+        assert_eq!(session_note(&outcome).len(), 1, "{}", issues(&outcome));
+        let reference = inspect(&text, &disabled_media(), &MediaMechanisms);
+        assert_same_resources(&outcome, &reference);
+        // The ordinary default keeps the vision tower and pays for it.
+        let media = inspect(
+            &composite,
+            &NormalizedLoadRequest::default(),
+            &MediaMechanisms,
+        );
+        assert!(media.report().is_loadable(), "{}", issues(&media));
+        assert!(processor(&media)
+            .unwrap()
+            .modalities()
+            .contains(&InputModality::Image));
+        assert!(materialized(&outcome) < materialized(&media));
+        assert!(session_note(&media)
+            .iter()
+            .all(|issue| issue.severity != InspectionSeverity::Info));
+    }
+}
+
+/// Required media is never satisfied by the text view.
+#[test]
+fn composite_qwen35_required_media_stays_strict() {
+    let composite = fixture(Layout::Composite, false, 0);
+    let required =
+        NormalizedLoadRequest::default().with_media_execution(MediaLoadRequest::Required(
+            MediaExecutionPolicy::new(ProcessorSelectionRequest::new([InputModality::Image]))
+                .unwrap(),
+        ));
+    for outcome in [
+        inspect(&composite, &required, &Mechanisms),
+        inspect(&composite, &required, &MediaMechanisms),
+    ] {
+        assert!(!outcome.report().is_loadable());
+        assert!(outcome.selected().is_none());
+    }
+}
+
+/// Bounded and partitioned admission of the view matches the text weights.
+#[test]
+fn composite_qwen35_text_view_bounded_and_partitioned_admission() {
+    use oi_kit_inference_architectures::preparation_selection::ArchitectureLoadAdmission;
+    let completion = oi_kit_inference_core::communication::CommunicationCompletionPolicy::new(
+        std::time::Duration::from_secs(1),
+        oi_kit_inference_core::CompletionCancellationMode::QuarantineUntilComplete,
+    )
+    .unwrap();
+    let partitioned = ParallelLoadRequest::new(
+        oi_kit_inference_core::ParallelRankTopology::new(
+            oi_kit_inference_core::ParallelTopology::new(1, 2, 1, 1).unwrap(),
+            0,
+        )
+        .unwrap(),
+        PipelineWireContract::new(
+            oi_kit_inference_core::communication::PipelineActivationDtype::Float32,
+        ),
+        1,
+        64,
+        completion,
+    )
+    .unwrap();
+    for routed in [false, true] {
+        let composite = fixture(Layout::Composite, routed, 0);
+        let text = fixture(Layout::Text, routed, 0);
+        let bounded = [
+            LayerWeightResidency::LayerwiseHost(Default::default()),
+            LayerWeightResidency::DenseDiskStream(
+                DenseDiskStreamLoadOptions::new(1 << 20, 1 << 20, 2, 1).unwrap(),
+            ),
+        ]
+        .map(|layers| {
+            without_drafting(NormalizedLoadRequest::default())
+                .with_weight_residency(WeightResidency::with_layers(layers))
+        });
+        for request in bounded {
+            let view = inspect(&composite, &request, &Mechanisms);
+            let reference = inspect(&text, &request, &Mechanisms);
+            assert!(view.report().is_loadable(), "{}", issues(&view));
+            assert!(reference.report().is_loadable(), "{}", issues(&reference));
+            assert_same_resources(&view, &reference);
+            let window = |root: &tempfile::TempDir| {
+                let inspection =
+                    oi_kit_inference_architectures::configuration::inspect_artifact(root.path())
+                        .unwrap();
+                ArchitectureLoadAdmission::new(request.clone(), Mechanisms)
+                    .bounded_residency_requirement(&inspection)
+                    .unwrap()
+            };
+            assert_eq!(window(&composite), window(&text));
+        }
+        let request = without_drafting(NormalizedLoadRequest::default())
+            .with_parallel_execution(partitioned)
+            .unwrap();
+        let view = inspect(&composite, &request, &Mechanisms);
+        let reference = inspect(&text, &request, &Mechanisms);
+        assert_eq!(
+            view.report().is_loadable(),
+            reference.report().is_loadable(),
+            "{} / {}",
+            issues(&view),
+            issues(&reference)
+        );
+        let selection_issues = |outcome: &ModelInspectionOutcome| {
+            outcome
+                .report()
+                .issues
+                .iter()
+                .filter(|issue| issue.code != InspectionIssueCode::MissingProcessor)
+                .map(|issue| (issue.code, issue.detail.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(selection_issues(&view), selection_issues(&reference));
+    }
 }
 
 /// A default embedded head is installed only where speculation is available.
@@ -308,13 +533,12 @@ fn default_drafting_resolves_the_embedded_head_against_speculative_facts() {
             &NormalizedLoadRequest::default(),
             &Mechanisms,
         );
-        let headed = fixture(Layout::Text, routed, 1);
-        let outcome = inspect(&headed, &NormalizedLoadRequest::default(), &Mechanisms);
-        assert!(outcome.report().is_loadable(), "{}", issues(&outcome));
-        assert!(!drafted(&outcome));
-        assert_eq!(materialized(&outcome), materialized(&plain));
         for layout in [Layout::Text, Layout::Composite] {
             let headed = fixture(layout, routed, 1);
+            let outcome = inspect(&headed, &NormalizedLoadRequest::default(), &Mechanisms);
+            assert!(outcome.report().is_loadable(), "{}", issues(&outcome));
+            assert!(!drafted(&outcome), "{layout:?}");
+            assert_eq!(materialized(&outcome), materialized(&plain), "{layout:?}");
             // Explicit drafting is honoured or refused, never dropped.
             let explicit = inspect(
                 &headed,
@@ -332,5 +556,33 @@ fn default_drafting_resolves_the_embedded_head_against_speculative_facts() {
         let capable = inspect(&headed, &NormalizedLoadRequest::default(), &MediaMechanisms);
         assert!(capable.report().is_loadable(), "{}", issues(&capable));
         assert!(drafted(&capable));
+    }
+}
+
+/// Explicit and default drafting install the head on the text view of a
+/// composite.
+#[test]
+fn drafting_with_disabled_media_installs_the_head_on_the_text_view() {
+    for routed in [false, true] {
+        let composite = fixture(Layout::Composite, routed, 1);
+        let text = fixture(Layout::Text, routed, 1);
+        for request in [embedded(disabled_media()), disabled_media()] {
+            let outcome = inspect(&composite, &request, &MediaMechanisms);
+            assert!(outcome.report().is_loadable(), "{}", issues(&outcome));
+            assert!(drafted(&outcome), "{:?}", request.drafting());
+            assert!(processor(&outcome).is_none());
+            let reference = inspect(&text, &request, &MediaMechanisms);
+            assert!(drafted(&reference));
+            assert_same_resources(&outcome, &reference);
+        }
+        // The capable default keeps both the tower and the head.
+        let media = inspect(
+            &composite,
+            &NormalizedLoadRequest::default(),
+            &MediaMechanisms,
+        );
+        assert!(media.report().is_loadable(), "{}", issues(&media));
+        assert!(drafted(&media));
+        assert!(processor(&media).is_some());
     }
 }

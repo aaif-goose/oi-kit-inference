@@ -157,6 +157,13 @@ impl HybridConfig {
         scopes.shared = None;
         result
     }
+    /// Removes the multi-axis media rotary and its position state, leaving the
+    /// text decoder of a conditional configuration.
+    pub(crate) fn without_media(&self) -> Self {
+        let mut result = self.clone();
+        result.media_rotary = None;
+        result
+    }
     /// Projects encodings from retained slots, rejecting non-format policy changes.
     pub fn with_formats(&self, policy: HybridPolicy) -> Result<Self, Error> {
         if policy == self.policy {
