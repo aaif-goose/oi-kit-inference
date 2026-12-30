@@ -2202,6 +2202,21 @@ fn exercise(args: &crate::Args) -> Result<()> {
         arguments.validate_case(family, "safetensors", encoding)?;
         return multimodal::qwen(scratch.path(), model_type, fp8, None);
     }
+    #[cfg(feature = "image")]
+    if let Some((model_type, fp8)) = match recipe {
+        "qwen35-text-view-bf16" => Some(("qwen3_5", false)),
+        "qwen35-moe-text-view-bf16" => Some(("qwen3_5_moe", false)),
+        "qwen35-moe-text-view-fp8" => Some(("qwen3_5_moe", true)),
+        _ => None,
+    } {
+        let encoding = if fp8 {
+            Encoding::BlockFp8
+        } else {
+            Encoding::Bf16
+        };
+        arguments.validate_case("qwen3_5", "safetensors", encoding)?;
+        return multimodal::qwen_text_view(scratch.path(), model_type, fp8);
+    }
     if matches!(recipe, "moshi-bf16" | "personaplex-bf16") {
         arguments.validate_case("moshi", "safetensors", Encoding::Bf16)?;
         return realtime!(run categorical::moshi(scratch.path(), recipe == "personaplex-bf16"));

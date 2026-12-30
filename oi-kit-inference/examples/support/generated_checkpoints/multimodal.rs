@@ -183,6 +183,24 @@ fn qwen35_mlx_fixture_config(config: &mut serde_json::Value, mlx: QwenMlx) {
 }
 
 pub(super) fn qwen(root: &Path, model_type: &str, fp8: bool, mlx: Option<QwenMlx>) -> Result<()> {
+    let hybrid = matches!(model_type, "qwen3_5" | "qwen3_5_moe");
+    let (path, _, _) = write_qwen(root, model_type, fp8, mlx)?;
+    let family = if hybrid { "qwen3_5" } else { model_type };
+    compare_media(&path, family, true)?;
+    if hybrid && mlx.is_none() {
+        super::speculative::compare_embedded(&path, 1)?;
+    }
+    Ok(())
+}
+
+/// Writes a Qwen vision-language release layout and returns its directory,
+/// tensors and configuration.
+fn write_qwen(
+    root: &Path,
+    model_type: &str,
+    fp8: bool,
+    mlx: Option<QwenMlx>,
+) -> Result<(std::path::PathBuf, Vec<SafeTensor>, serde_json::Value)> {
     let path = root.join("qwen-vision");
     let moe = matches!(model_type, "qwen3_vl_moe" | "qwen3_5_moe");
     let hybrid = matches!(model_type, "qwen3_5" | "qwen3_5_moe");
@@ -452,11 +470,339 @@ pub(super) fn qwen(root: &Path, model_type: &str, fp8: bool, mlx: Option<QwenMlx
     for member in ["preprocessor_config.json", "video_preprocessor_config.json"] {
         fs::write(path.join(member), serde_json::to_vec(&processor)?)?;
     }
-    let family = if hybrid { "qwen3_5" } else { model_type };
-    compare_media(&path, family, true)?;
-    if hybrid && mlx.is_none() {
-        super::speculative::compare_embedded(&path, 1)?;
+    Ok((path, tensors, config))
+}
+
+/// Compares the text view of a composite Qwen3.5 release layout with the
+/// same text weights published alone.
+///
+/// Expectations follow the selected backend's media facts: the default keeps
+/// the vision tower only where image tensors can be prepared.
+pub(super) fn qwen_text_view(root: &Path, model_type: &str, fp8: bool) -> Result<()> {
+    use oi_kit_inference_core::{InspectionReadiness, InputModality};
+    use oi_kit_inference_runtime::{
+        DraftingLoadRequest, MediaExecutionPolicy, MediaLoadRequest, NormalizedLoadRequest,
+        PreparationMechanismProvider, ProcessorSelectionRequest,
+    };
+    let (path, tensors, config) = write_qwen(root, model_type, fp8, None)?;
+    let index: serde_json::Value =
+        serde_json::from_slice(&fs::read(path.join("model.safetensors.index.json"))?)?;
+    let members = index["weight_map"]
+        .as_object()
+        .context("composite weight map")?;
+    let mut shards = std::collections::BTreeMap::<&str, (bool, bool)>::new();
+    for (name, member) in members {
+        let entry = shards
+            .entry(member.as_str().context("weight map member")?)
+            .or_default();
+        if name.starts_with("model.visual.") {
+            entry.0 = true;
+        } else {
+            entry.1 = true;
+        }
     }
+    ensure!(
+        shards.values().any(|&(visual, text)| visual && text),
+        "no composite shard holds both text and vision tensors"
+    );
+
+    // The same encoded text tensors under a promoted text configuration.
+    let mut text_config = config["text_config"].clone();
+    if let Some(quantization) = config.get("quantization_config") {
+        text_config["quantization_config"] = quantization.clone();
+    }
+    let text_plan = resolve_model_config(&text_config)?;
+    let text_names = {
+        let plan = text_plan.architecture.checkpoint();
+        plan.common_tensors
+            .iter()
+            .chain(
+                plan.layout_groups
+                    .iter()
+                    .flat_map(|group| &group.variants)
+                    .flat_map(|variant| &variant.tensors),
+            )
+            .flat_map(|tensor| std::iter::once(&tensor.key).chain(&tensor.aliases))
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let text_tensors = tensors
+        .iter()
+        .filter(|tensor| text_names.contains(&tensor.name))
+        .collect::<Vec<_>>();
+    let media = tensors
+        .iter()
+        .filter(|tensor| tensor.name.starts_with("model.visual."))
+        .count();
+    ensure!(
+        media > 0 && text_tensors.len() + media == tensors.len(),
+        "the text configuration claims {} of {} non-vision tensors",
+        text_tensors.len(),
+        tensors.len() - media
+    );
+    let reference_path = root.join("qwen-text");
+    super::fixtures::write_safetensors_groups(
+        &reference_path,
+        &text_config,
+        true,
+        std::collections::BTreeMap::from([("model.safetensors".to_owned(), text_tensors)]),
+    )?;
+    let encoding = if fp8 {
+        super::Encoding::BlockFp8
+    } else {
+        super::Encoding::Bf16
+    };
+    let fixture = |checkpoint: &Path, shards: usize| super::Fixture {
+        checkpoint: checkpoint.to_owned(),
+        reference_checkpoint: checkpoint.to_owned(),
+        format: oi_kit_inference_core::ArtifactFormat::SafeTensors,
+        encoding,
+        family: "qwen3_5",
+        vocabulary: 64,
+        shards,
+    };
+    let composite = fixture(&path, shards.len());
+    let reference = fixture(&reference_path, 1);
+
+    let (device, factory) = backend::selection()?;
+    let mechanisms = oi_kit_inference_core::preparation::PlanMechanismFacts::preparation_mechanisms(
+        &factory,
+        Some(&device),
+    );
+    let media_features =
+        oi_kit_inference_core::preparation::PlanMechanismFacts::media_features(&factory);
+    let media_kept = PreparationMechanismProvider::processor_capabilities(&mechanisms)
+        .prepared_modalities()
+        .contains(&InputModality::Image);
+    let disabled = NormalizedLoadRequest::default()
+        .with_media_execution(MediaLoadRequest::Disabled)
+        .with_drafting(DraftingLoadRequest::Disabled);
+    let inspect = |checkpoint: &Path, request: &NormalizedLoadRequest| {
+        oi_kit_inference_architectures::inspect_model(
+            checkpoint,
+            request,
+            &mechanisms,
+            media_features,
+        )
+    };
+    let materialized = |outcome: &oi_kit_inference_architectures::ModelInspectionOutcome| {
+        outcome
+            .report()
+            .resources
+            .materialized_parameter_bytes
+            .value()
+            .copied()
+            .context("selected parameter bytes")
+    };
+    super::conformance("optional_media", "text", || {
+        let plan = ExecutionPlan::fully_resident(device.clone());
+        let default = oi_kit_inference::api::inspect_execution(&factory, &path, &plan, None)?;
+        let selected = default
+            .selected()
+            .with_context(|| format!("default selection: {:?}", default.report().issues))?;
+        let processor = selected.preparation().execution().processor().is_some();
+        ensure!(
+            processor == media_kept,
+            "default load kept a processor: {processor}, image preparation reported: {media_kept}"
+        );
+        if !media_kept {
+            ensure!(
+                default.report().multimodal == InspectionReadiness::Unsupported,
+                "text fallback reports {:?}",
+                default.report().multimodal
+            );
+        }
+        let view = inspect(&path, &disabled);
+        let selected = view
+            .selected()
+            .with_context(|| format!("disabled media: {:?}", view.report().issues))?;
+        ensure!(
+            selected.preparation().execution().processor().is_none(),
+            "disabled media selected a processor"
+        );
+        let required = NormalizedLoadRequest::default().with_media_execution(
+            MediaLoadRequest::Required(MediaExecutionPolicy::new(
+                ProcessorSelectionRequest::new([InputModality::Image]),
+            )?),
+        );
+        ensure!(
+            inspect(&path, &required).selected().is_none(),
+            "required image execution was admitted as text"
+        );
+        let text = inspect(&reference_path, &disabled);
+        ensure!(
+            materialized(&view)? == materialized(&text)?,
+            "text view materializes {} bytes, the text weights alone {}",
+            materialized(&view)?,
+            materialized(&text)?
+        );
+        if media_kept {
+            ensure!(
+                materialized(&view)? < materialized(&default)?,
+                "the text view does not exclude the vision tower"
+            );
+        }
+        Ok(())
+    })?;
+
+    let prefix = [1, 17, 7, 4, 17];
+    let continuation = [21, 12, 31, 4];
+    let rows = |runtime: &mut backend::Runtime| -> Result<Vec<Vec<f32>>> {
+        let scores = super::prefill(runtime, &prefix)?;
+        let rows = super::cached_rows(runtime, scores, &continuation)?;
+        super::prefill::with_earlier_rows(runtime, &prefix, rows)
+    };
+    let direct = |request: NormalizedLoadRequest| -> Result<Option<backend::Runtime>> {
+        backend::direct_runtime(inspect_artifact(&ArtifactSource::new(&path))?, request)
+    };
+    let expected = rows(&mut super::load(&reference_path, &reference, false)?)?;
+    // Without a direct load the view itself never executes here, so the
+    // default plan load stands in and the view-only checks are not recorded.
+    let (view_rows, direct_view) = match direct(disabled.clone())? {
+        Some(mut runtime) => (rows(&mut runtime)?, true),
+        None => (rows(&mut super::load(&path, &composite, false)?)?, false),
+    };
+    super::check("storage_equivalence", "text", || {
+        let label = if direct_view {
+            "text view"
+        } else {
+            "default plan load"
+        };
+        compare_text_rows(label, &view_rows, &expected)?;
+        if !media_kept {
+            let fallback = rows(&mut super::load(&path, &composite, false)?)?;
+            compare_text_rows("automatic text fallback", &fallback, &expected)?;
+        }
+        Ok(())
+    });
+    super::check("publisher_fp32", "text", || {
+        super::publisher(&path, "qwen3_5", &prefix, &continuation, &view_rows, "text")
+    });
+    if !direct_view {
+        println!("text view: no direct load on this backend; bounded_residency and controlled_session not run");
+        return Ok(());
+    }
+    super::conformance("bounded_residency", "text", || {
+        use oi_kit_inference_runtime::{
+            DenseDiskStreamLoadOptions, LayerWeightResidency, WeightResidency,
+        };
+        for (label, layers) in [
+            (
+                "host layerwise",
+                LayerWeightResidency::LayerwiseHost(Default::default()),
+            ),
+            (
+                "dense disk stream",
+                LayerWeightResidency::DenseDiskStream(DenseDiskStreamLoadOptions::new(
+                    1 << 20,
+                    1 << 20,
+                    2,
+                    1,
+                )?),
+            ),
+        ] {
+            let request = disabled
+                .clone()
+                .with_weight_residency(WeightResidency::with_layers(layers));
+            let mut runtime = direct(request)?.context("no direct bounded text view load")?;
+            compare_text_rows(label, &rows(&mut runtime)?, &view_rows)?;
+        }
+        Ok(())
+    })?;
+    super::conformance("controlled_session", "text", || {
+        let prepared = PreparedTextModel::from_artifact(
+            inspect_artifact(&ArtifactSource::new(&path))?,
+            Default::default(),
+        )?;
+        let mut model = backend::direct_model(prepared, disabled.clone())?
+            .context("no direct text view model")?;
+        controlled_text_parity(&mut model)
+    })
+}
+
+/// Exact greedy IDs and row agreement of a text view with its reference.
+fn compare_text_rows(check: &str, actual: &[Vec<f32>], expected: &[Vec<f32>]) -> Result<()> {
+    ensure!(
+        actual.len() == expected.len() && !actual.is_empty(),
+        "{check}: {} rows, reference {}",
+        actual.len(),
+        expected.len()
+    );
+    let mut maximum = 0_f32;
+    for (step, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+        let (id, expected_id) = (super::greedy(actual), super::greedy(expected));
+        ensure!(
+            id == expected_id,
+            "{check}: greedy {id} versus {expected_id} at step {step}"
+        );
+        maximum = actual
+            .iter()
+            .zip(expected)
+            .map(|(a, b)| (a - b).abs())
+            .fold(maximum, f32::max);
+        super::compare_row(check, step, actual, expected.clone())?;
+    }
+    println!("{check}: maximum absolute row difference {maximum:e}");
+    Ok(())
+}
+
+/// Controlled advancement and uninterrupted generation emit the same IDs.
+fn controlled_text_parity<B, I>(
+    model: &mut oi_kit_inference::api::LoadedModel<B, I>,
+) -> Result<()>
+where
+    B: oi_kit_inference_core::TextGenerationBackend,
+    I: oi_kit_inference_core::TextExecutionSession<B>
+        + oi_kit_inference_core::ModelCapabilitySession<B>
+        + oi_kit_inference_core::AutomaticPromptCacheSession<B>
+        + oi_kit_inference_core::MultimodalPreparationSession<B>,
+{
+    let input = || ChatInputRequest {
+        messages: vec![ChatMessage::User(vec![ChatPart::Text(
+            "ABCDEFGHIJKLM".into(),
+        )])],
+        ..Default::default()
+    };
+    let settings = PreparedChatGenerationSettings {
+        overrides: GenerationConfigOverrides {
+            max_new_tokens: Some(6),
+            temperature: Some(0.0),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // The chat only supplies the output contract for these fixture IDs.
+    model.set_chat_template(Some(
+        "{% for message in messages %}{{ message.content }}{% endfor %}"
+            .to_owned()
+            .into(),
+    ));
+    let mut outputs = Vec::new();
+    for controlled in [false, true] {
+        let (chat, payload) = model.prepare_chat_input(input())?.into_parts();
+        let request = GenerationRequest {
+            input: payload.into_input(model, &chat)?,
+            output_mode: OutputMode::Text,
+            settings: settings.clone(),
+            caller_stop_sequences: &[],
+            cancellation: Default::default(),
+            control_handle: None,
+            on_event: |_| {},
+        };
+        let mut session = model.session();
+        let output = if controlled {
+            session.with_controlled(request, Default::default(), |advance| advance.run())?
+        } else {
+            session.generate(request)?
+        };
+        outputs.push((output.token_ids, output.finish_reason));
+    }
+    ensure!(!outputs[0].0.is_empty(), "text generation emitted no IDs");
+    ensure!(
+        outputs[0] == outputs[1],
+        "controlled text output differs from uninterrupted generation"
+    );
+    println!("controlled text view token IDs {:?}", outputs[0].0);
     Ok(())
 }
 

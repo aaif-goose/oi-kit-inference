@@ -27,6 +27,43 @@ pub(super) fn context(runtime: &Runtime) -> &Context {
     runtime.backend()
 }
 
+pub(super) type DirectModel = oi_kit_inference::api::LoadedModel<
+    Context,
+    <Context as oi_kit_inference::api::TextSessionComposition>::Installed,
+>;
+
+/// Loads an inspected artifact with an exact normalized request, without an
+/// execution plan.
+pub(super) fn direct_runtime(
+    inspection: oi_kit_inference::api::ArtifactInspection,
+    request: oi_kit_inference_runtime::NormalizedLoadRequest,
+) -> Result<Option<Runtime>> {
+    let backend = open_context()?;
+    let prepared = oi_kit_inference_core::prepare_inspected_model::<
+        _,
+        _,
+        oi_kit_inference_runtime::ModelLoadFacts<_>,
+    >(
+        &backend,
+        inspection,
+        oi_kit_inference_core::ModelLoadOptions::new(request),
+    )?;
+    Ok(Some(ModelRuntime::install::<TextDriver>(backend, prepared)?))
+}
+
+/// Loads a prepared text model with an exact normalized request.
+pub(super) fn direct_model(
+    prepared: oi_kit_inference::api::PreparedTextModel,
+    request: oi_kit_inference_runtime::NormalizedLoadRequest,
+) -> Result<Option<DirectModel>> {
+    Ok(Some(
+        prepared.load_on::<_, oi_kit_inference_runtime::ModelLoadFacts<_>>(
+            open_context()?,
+            oi_kit_inference_core::ModelLoadOptions::new(request),
+        )?,
+    ))
+}
+
 pub(super) fn tokens(runtime: &Runtime, ids: &[i32]) -> Result<DeviceTensor> {
     Ok(NativeTensor::from_i32_slice(
         ids,

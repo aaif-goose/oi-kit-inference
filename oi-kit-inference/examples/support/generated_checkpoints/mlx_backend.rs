@@ -105,6 +105,24 @@ pub(super) fn logits(
     output.into_scores()
 }
 
+pub(super) type DirectModel = oi_kit_inference::api::LoadedModel<TextBackend, TextDriver>;
+
+/// MLX sessions are created through execution plans only.
+pub(super) fn direct_runtime(
+    _: oi_kit_inference::api::ArtifactInspection,
+    _: oi_kit_inference_runtime::NormalizedLoadRequest,
+) -> Result<Option<Runtime>> {
+    Ok(None)
+}
+
+/// MLX sessions are created through execution plans only.
+pub(super) fn direct_model(
+    _: oi_kit_inference::api::PreparedTextModel,
+    _: oi_kit_inference_runtime::NormalizedLoadRequest,
+) -> Result<Option<DirectModel>> {
+    Ok(None)
+}
+
 #[cfg(feature = "distributed")]
 pub(super) fn bind_ranked_voicechat(
     artifact: &oi_kit_inference::api::realtime::PreparedRealtimeArtifact,

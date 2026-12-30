@@ -20811,6 +20811,75 @@
       ]
     },
     {
+      "id": "qwen35-dense-safetensors-bf16-text-view",
+      "family": "qwen3_5",
+      "profile": "qwen35-dense-hybrid-vision",
+      "format": "safetensors",
+      "quantization": "BF16",
+      "recipe": "qwen35-text-view-bf16",
+      "reference_inputs": ["text"],
+      "tags": ["qwen-checkpoint", "qwen-hybrid", "storage-text", "optional-media-text"],
+      "sources": [
+        {
+          "publisher": "official",
+          "repository": "Qwen/Qwen3.5-0.8B",
+          "revision": "2fc06364715b967f1860aea9cf38778875588b17",
+          "files": [
+            "model.safetensors.index.json",
+            "model.safetensors-00001-of-00001.safetensors",
+            "preprocessor_config.json",
+            "video_preprocessor_config.json"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "qwen35-moe-safetensors-bf16-text-view",
+      "family": "qwen3_5",
+      "profile": "qwen35-packed-target-split-mtp",
+      "format": "safetensors",
+      "quantization": "BF16",
+      "recipe": "qwen35-moe-text-view-bf16",
+      "reference_inputs": ["text"],
+      "tags": ["qwen-checkpoint", "qwen-hybrid", "storage-text", "optional-media-text"],
+      "sources": [
+        {
+          "publisher": "official",
+          "repository": "Qwen/Qwen3.5-35B-A3B",
+          "revision": "59d61f3ce65a6d9863b86d2e96597125219dc754",
+          "files": [
+            "model.safetensors.index.json",
+            "preprocessor_config.json",
+            "video_preprocessor_config.json"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "qwen35-moe-safetensors-fp8-text-view",
+      "family": "qwen3_5",
+      "profile": "qwen36-split-fp8-target-and-mtp",
+      "format": "safetensors",
+      "quantization": "FP8-E4M3-BLOCK128",
+      "recipe": "qwen35-moe-text-view-fp8",
+      "reference_inputs": ["text"],
+      "tags": ["qwen-checkpoint", "qwen-hybrid", "storage-text", "optional-media-text"],
+      "sources": [
+        {
+          "publisher": "official",
+          "repository": "Qwen/Qwen3.6-35B-A3B-FP8",
+          "revision": "c653bba46dfa06e9658dcc0b0dc87fe4685f14a2",
+          "files": [
+            "config.json",
+            "model.safetensors.index.json",
+            "layers-0.safetensors",
+            "layers-3.safetensors",
+            "mtp.safetensors"
+          ]
+        }
+      ]
+    },
+    {
       "id": "qwen35-mlx-affine4",
       "family": "qwen3_5",
       "profile": "qwen35-dense-mlx-media",
