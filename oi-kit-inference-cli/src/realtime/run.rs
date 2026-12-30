@@ -1072,19 +1072,17 @@ mod tests {
             (0..32).map(|id| (id, format!("token_{id}"))).collect();
         vocabulary.insert(0, "[UNK]".to_owned());
         vocabulary.insert(30, r#"{"name":"weather","arguments":{}}"#.to_owned());
-        let model = tokenizers::models::wordlevel::WordLevel::builder()
-            .vocab(
-                vocabulary
-                    .into_iter()
-                    .map(|(id, text)| (text, id))
-                    .collect(),
-            )
-            .unk_token("[UNK]".to_owned())
-            .build()
-            .unwrap();
-        let tokenizer = oi_kit_inference_text::tokenizer::Tokenizer::from_tokenizer(
-            tokenizers::Tokenizer::new(model),
-        );
+        let vocab = vocabulary
+            .into_iter()
+            .map(|(id, text)| (text, id))
+            .collect::<BTreeMap<_, _>>();
+        let tokenizer = oi_kit_inference_text::tokenizer::Tokenizer::from_bytes(
+            serde_json::to_vec(&serde_json::json!({"model":{
+                "type":"WordLevel", "vocab":vocab, "unk_token":"[UNK]"
+            }}))
+            .unwrap(),
+        )
+        .unwrap();
         let host = PreparedHostConditioning {
             tokenizer,
             characters: CharacterMapping::new(
