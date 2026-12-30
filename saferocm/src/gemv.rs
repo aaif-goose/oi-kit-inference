@@ -20,12 +20,19 @@
 //! `v` is rounded once to the output dtype.
 //!
 //! Operands: `x`, `y`, the weight and the bias share one dtype, except in
-//! the block-FP8 instantiations (`fp8_source`): F32 `x` and bias, a weight
-//! of E4M3 bytes with one scale per 128 x 128 block, and an output of F32,
-//! F16 or BF16. Their weight part of a chunk is its four codes in one
-//! 4-byte word, each value `decode(code) * scale` (one rounded
-//! multiplication) folded where the F32 weight would be, so chunks, lanes,
-//! order and epilogue are those of the F32 problem on the decoded matrix.
+//! two kinds of instantiations. In the 16-bit weight instantiations (`x`,
+//! `y` and the bias F32, the weight F16 or BF16; see [`weight_supported`])
+//! a chunk's weight part is its four elements, in one 8-byte load where
+//! the chunks are aligned (element loads otherwise), each widened exactly
+//! to `float` where the F32 weight would be read, so chunks, lanes, order
+//! and epilogue are those of the F32 problem with the weight stored as
+//! F32, and the result has its values. In the block-FP8 instantiations
+//! (`fp8_source`): F32 `x` and bias, a weight of E4M3 bytes with one scale
+//! per 128 x 128 block, and an output of F32, F16 or BF16. Their weight
+//! part of a chunk is its four codes in one 4-byte word, each value
+//! `decode(code) * scale` (one rounded multiplication) folded where the
+//! F32 weight would be, so chunks, lanes, order and epilogue are those of
+//! the F32 problem on the decoded matrix.
 //!
 //! Decomposition: the lanes of an output are a function of the dtype, `k`
 //! and the outputs `r` of one logical row (`r = n` for a product with `m ==
@@ -188,7 +195,7 @@ __device__ inline ACC saferocm_dot(
    the loads of both in flight together; each result is folded exactly as
    saferocm_dot folds it. */
 __device__ inline void saferocm_dot2(
-    const T* wr, const T* ur, const T* xr, const saferocm_gemv& g, int lane, long long chunks,
+    const W* wr, const W* ur, const T* xr, const saferocm_gemv& g, int lane, long long chunks,
     ACC* acc_out, ACC* up_out)
 {
     ACC acc = -(ACC)0;
@@ -196,24 +203,24 @@ __device__ inline void saferocm_dot2(
     const long long complete = g.k / CHUNK;
     const long long step = g.lanes;
     for (long long c = lane; c < complete; c += UNROLL2 * step) {
-        saferocm_raw wv[UNROLL2];
-        saferocm_raw uv[UNROLL2];
+        saferocm_wraw wv[UNROLL2];
+        saferocm_wraw uv[UNROLL2];
         saferocm_raw xv[UNROLL2];
         _Pragma("unroll") for (int u = 0; u < UNROLL2; ++u) {
             const long long p = (c + u * step) * CHUNK;
             if (c + u * step < complete) {
-                wv[u] = SAFEROCM_CHUNK(wr + p * g.w_col, g.w_col);
-                uv[u] = SAFEROCM_CHUNK(ur + p * g.w_col, g.w_col);
+                wv[u] = SAFEROCM_WCHUNK(wr + p * g.w_col, g.w_col);
+                uv[u] = SAFEROCM_WCHUNK(ur + p * g.w_col, g.w_col);
                 xv[u] = SAFEROCM_CHUNK(xr + p * g.x_stride, g.x_stride);
             }
         }
         _Pragma("unroll") for (int u = 0; u < UNROLL2; ++u) {
             if (c + u * step < complete) {
                 _Pragma("unroll") for (int i = 0; i < CHUNK; ++i) {
-                    acc = FMA(LOAD(xv[u].t[i]), LOAD(wv[u].t[i]), acc);
+                    acc = FMA(LOAD(xv[u].t[i]), WVALUE(wv[u], i, 0.0f), acc);
                 }
                 _Pragma("unroll") for (int i = 0; i < CHUNK; ++i) {
-                    up = FMA(LOAD(xv[u].t[i]), LOAD(uv[u].t[i]), up);
+                    up = FMA(LOAD(xv[u].t[i]), WVALUE(uv[u], i, 0.0f), up);
                 }
             }
         }
@@ -221,17 +228,17 @@ __device__ inline void saferocm_dot2(
     if (complete < chunks && lane == complete % step) {
         const long long p = complete * CHUNK;
         const int count = (int)(g.k - p);
-        const saferocm_raw wv = saferocm_scalar_load(wr + p * g.w_col, g.w_col, count);
-        const saferocm_raw uv = saferocm_scalar_load(ur + p * g.w_col, g.w_col, count);
+        const saferocm_wraw wv = saferocm_scalar_wload(wr + p * g.w_col, g.w_col, count);
+        const saferocm_wraw uv = saferocm_scalar_wload(ur + p * g.w_col, g.w_col, count);
         const saferocm_raw xv = saferocm_scalar_load(xr + p * g.x_stride, g.x_stride, count);
         _Pragma("unroll") for (int i = 0; i < CHUNK; ++i) {
             if (i < count) {
-                acc = FMA(LOAD(xv.t[i]), LOAD(wv.t[i]), acc);
+                acc = FMA(LOAD(xv.t[i]), WVALUE(wv, i, 0.0f), acc);
             }
         }
         _Pragma("unroll") for (int i = 0; i < CHUNK; ++i) {
             if (i < count) {
-                up = FMA(LOAD(xv.t[i]), LOAD(uv.t[i]), up);
+                up = FMA(LOAD(xv.t[i]), WVALUE(uv, i, 0.0f), up);
             }
         }
     }
@@ -626,8 +633,8 @@ __device__ inline void saferocm_finish(
 #endif
 }
 extern "C" __global__ void ENTRY(
-    const T* x, T* y0, const T* w0, const T* b0, T* y1, const T* w1, const T* b1,
-    T* y2, const T* w2, const T* b2, const T* residual, saferocm_group_set s)
+    const T* x, T* y0, const W* w0, const T* b0, T* y1, const W* w1, const T* b1,
+    T* y2, const W* w2, const T* b2, const T* residual, saferocm_group_set s)
 {
     int grp = 0;
     if (s.count > 1 && (int)blockIdx.x >= s.block_end[0]) {
@@ -638,7 +645,7 @@ extern "C" __global__ void ENTRY(
     }
     const saferocm_gemv g = grp == 0 ? s.g[0] : (grp == 1 ? s.g[1] : s.g[2]);
     T* y = grp == 0 ? y0 : (grp == 1 ? y1 : y2);
-    const T* w = grp == 0 ? w0 : (grp == 1 ? w1 : w2);
+    const W* w = grp == 0 ? w0 : (grp == 1 ? w1 : w2);
     const T* bias = grp == 0 ? b0 : (grp == 1 ? b1 : b2);
     candidate best = 0;
     const bool gated = !SELECT && s.mode == 2;
@@ -785,21 +792,112 @@ struct saferocm_fp8w {
 #define SCALE_ROW(j) (scales + ((j) / f.rpp * f.spp + ((j) % f.rpp) / EDGE) * f.s_row)
 "#;
 
-/// `template` with the weight loader of dense or block-FP8 kernels.
-fn with_weight(template: &str, fp8: bool) -> String {
-    let (loader, args) = if fp8 {
-        (FP8_WEIGHT, ", const S* scales, saferocm_fp8w f")
-    } else {
-        (DENSE_WEIGHT, "")
+/// The weight loader of F32 kernels over F16 or BF16 weights (`WT`): a
+/// chunk's weight part is its four elements, in one 8-byte load with
+/// `VEC` (aligned chunks) and element loads otherwise, each widened exactly
+/// to `float` where the F32 weight would be read, so the fold is the F32
+/// kernel's fold of the same weights stored as F32.
+const WIDE_WEIGHT: &str = r#"
+typedef WT W;
+typedef float S;
+typedef T Y;
+#define YLOAD(x) LOAD(x)
+#define YSTORE(v) STORE(v)
+struct saferocm_wraw {
+    W t[CHUNK];
+};
+__device__ inline saferocm_wraw saferocm_scalar_wload(const W* p, long long stride, int count)
+{
+    saferocm_wraw r;
+    _Pragma("unroll") for (int i = 0; i < CHUNK; ++i) {
+        r.t[i] = i < count ? p[i * stride] : (W)0;
+    }
+    return r;
+}
+#if VEC
+typedef unsigned int saferocm_u2 __attribute__((ext_vector_type(2)));
+#define SAFEROCM_WCHUNK(p, stride) __builtin_bit_cast(saferocm_wraw, *(const saferocm_u2*)(p))
+#else
+#define SAFEROCM_WCHUNK(p, stride) saferocm_scalar_wload(p, stride, CHUNK)
+#endif
+#define WSCALE(sr, p) 0.0f
+#define WVALUE(raw, i, s) WT_TO_F32((raw).t[i])
+#define WROWVALUE(raw, i, s) WT_TO_F32((raw).t[i])
+#define WROWUSE(wi, raw, i) (wi)
+#define SCALE_ROW(j) ((const S*)nullptr)
+"#;
+
+/// The weight loader a kernel text is instantiated with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Loader {
+    /// Weights of the operands' dtype.
+    Dense,
+    /// F16 or BF16 weights of F32 operands.
+    Wide,
+    /// E4M3 weights with block scales.
+    BlockFp8,
+}
+
+/// `template` with the weight loader `loader`.
+fn with_weight(template: &str, loader: Loader) -> String {
+    let (text, args) = match loader {
+        Loader::Dense => (DENSE_WEIGHT, ""),
+        Loader::Wide => (WIDE_WEIGHT, ""),
+        Loader::BlockFp8 => (FP8_WEIGHT, ", const S* scales, saferocm_fp8w f"),
     };
     let text = template
-        .replace("WEIGHT_LOADER", loader)
+        .replace("WEIGHT_LOADER", text)
         .replace("WEIGHT_ARGS", args);
-    if fp8 {
+    if loader == Loader::BlockFp8 {
         format!("{}{text}", crate::array::E4M3_DEVICE)
     } else {
         text
     }
+}
+
+/// The weight dtypes F32 products read directly besides F32.
+const WIDE_WEIGHTS: [DType; 2] = [DType::F16, DType::BF16];
+
+/// Whether the matrix-vector kernels take a weight of dtype `weight` with
+/// input, output and bias of `dtype`: the same dtype, or F16 or BF16 with
+/// F32.
+pub(crate) fn weight_supported(dtype: DType, weight: DType) -> bool {
+    if weight == dtype {
+        FALLBACK_GEMM_DTYPES.contains(&dtype)
+    } else {
+        dtype == DType::F32 && WIDE_WEIGHTS.contains(&weight)
+    }
+}
+
+/// An error unless [`weight_supported`] holds for `kernel`.
+fn check_weight(kernel: &str, dtype: DType, weight: DType) -> Result<()> {
+    if weight_supported(dtype, weight) {
+        Ok(())
+    } else if weight == dtype {
+        Err(Error::InvalidArgument(format!(
+            "the {kernel} kernel does not support {dtype}"
+        )))
+    } else {
+        Err(Error::InvalidArgument(format!(
+            "the {kernel} kernel does not support {weight} weights with {dtype} operands"
+        )))
+    }
+}
+
+/// The 16-bit weight instantiation's type parameters: F32 operands and
+/// weights of `weight`.
+fn wide_params(weight: DType) -> [(&'static str, TemplateArg); 3] {
+    [
+        ("T", TemplateArg::Type(DType::F32)),
+        ("WT", TemplateArg::Type(weight)),
+        ("F64", TemplateArg::Int(0)),
+    ]
+}
+
+/// Bytes of one chunk's weight part: [`CHUNK_BYTES`] of `dtype` elements,
+/// each stored as `weight`.
+fn weight_chunk_bytes(dtype: DType, weight: DType) -> usize {
+    CHUNK_BYTES / dtype.size() * weight.size()
 }
 
 /// Rows of one tile of the row-tiled kernel.
@@ -811,22 +909,42 @@ const TREE_MERGE_BYTES: usize = 40 * 1024;
 /// Outputs per lane group of one tile of the row-tiled kernel.
 pub(crate) const TILE_OUTPUTS: usize = 4;
 
-/// The row-tiled kernel instantiated for `dtype`, with 16-byte loads when
-/// `vector`, as for [`gemv_source`].
-pub(crate) fn gemv_rows_source(dtype: DType, vector: bool) -> Result<&'static KernelSource> {
-    if !FALLBACK_GEMM_DTYPES.contains(&dtype) {
-        return Err(Error::InvalidArgument(format!(
-            "the row-tiled matrix-vector kernel does not support {dtype}"
-        )));
+/// The row-tiled kernel instantiated for operands of `dtype` and weights of
+/// `weight`, with chunk loads when `vector`, as for [`gemv_source`].
+pub(crate) fn gemv_rows_source(
+    dtype: DType,
+    weight: DType,
+    vector: bool,
+) -> Result<&'static KernelSource> {
+    check_weight("row-tiled matrix-vector", dtype, weight)?;
+    let rows_text = |loader| {
+        with_weight(
+            &ROWS_TEMPLATE.replace("/*MERGE_STEPS*/", &merge_steps("g.lanes", "1", "ACC")),
+            loader,
+        )
+    };
+    if weight != dtype {
+        static TABLE: OnceLock<SourceTable> = OnceLock::new();
+        static TEXT: OnceLock<String> = OnceLock::new();
+        let [t, wt, f64] = wide_params(weight);
+        return instantiated(
+            &TABLE,
+            TEXT.get_or_init(|| rows_text(Loader::Wide)),
+            "saferocm_gemv_rows",
+            &[
+                t,
+                wt,
+                f64,
+                ("VEC", TemplateArg::Int(i64::from(vector))),
+                ("ROWS", TemplateArg::Int(TILE_ROWS as i64)),
+                ("OUTS", TemplateArg::Int(TILE_OUTPUTS as i64)),
+                ("F16", TemplateArg::Int(0)),
+            ],
+        );
     }
     static TABLE: OnceLock<SourceTable> = OnceLock::new();
     static TEXT: OnceLock<String> = OnceLock::new();
-    let text = TEXT.get_or_init(|| {
-        with_weight(
-            &ROWS_TEMPLATE.replace("/*MERGE_STEPS*/", &merge_steps("g.lanes", "1", "ACC")),
-            false,
-        )
-    });
+    let text = TEXT.get_or_init(|| rows_text(Loader::Dense));
     instantiated(
         &TABLE,
         text,
@@ -842,21 +960,33 @@ pub(crate) fn gemv_rows_source(dtype: DType, vector: bool) -> Result<&'static Ke
     )
 }
 
-/// The matrix-vector kernel instantiated for `dtype` (F32, F16, BF16 or
-/// F64), with 16-byte loads of complete chunks when `vector` (operands
-/// with unit `k` strides and 16-byte aligned chunks) or element loads
-/// through any strides.
-pub(crate) fn gemv_source(dtype: DType, vector: bool) -> Result<&'static KernelSource> {
-    if !FALLBACK_GEMM_DTYPES.contains(&dtype) {
-        return Err(Error::InvalidArgument(format!(
-            "the matrix-vector kernel does not support {dtype}"
-        )));
+/// The matrix-vector kernel instantiated for operands of `dtype` (F32, F16,
+/// BF16 or F64) and weights of `weight` (see [`weight_supported`]), with
+/// one load per complete chunk when `vector` (operands with unit `k`
+/// strides and chunks aligned to their size) or element loads through any
+/// strides.
+pub(crate) fn gemv_source(
+    dtype: DType,
+    weight: DType,
+    vector: bool,
+) -> Result<&'static KernelSource> {
+    check_weight("matrix-vector", dtype, weight)?;
+    if weight != dtype {
+        static TEXT: OnceLock<String> = OnceLock::new();
+        static TABLE: OnceLock<SourceTable> = OnceLock::new();
+        let [t, wt, f64] = wide_params(weight);
+        return instantiated(
+            &TABLE,
+            TEXT.get_or_init(|| with_weight(&format!("{GEMV_HEAD}{GEMV_ENTRY}"), Loader::Wide)),
+            "saferocm_gemv",
+            &[t, wt, f64, ("VEC", TemplateArg::Int(i64::from(vector)))],
+        );
     }
     static TEXT: OnceLock<String> = OnceLock::new();
     static TABLE: OnceLock<SourceTable> = OnceLock::new();
     instantiated(
         &TABLE,
-        TEXT.get_or_init(|| with_weight(&format!("{GEMV_HEAD}{GEMV_ENTRY}"), false)),
+        TEXT.get_or_init(|| with_weight(&format!("{GEMV_HEAD}{GEMV_ENTRY}"), Loader::Dense)),
         "saferocm_gemv",
         &[
             ("T", TemplateArg::Type(dtype)),
@@ -963,7 +1093,39 @@ struct Plan {
     blocks: u32,
 }
 
+/// Whether every chunk of `operand` (elements of `size` bytes, chunks of
+/// `chunk` bytes) starts on a multiple of `chunk` bytes, for its first
+/// element and each `(extent, stride)` it is stepped along.
+fn chunk_aligned(
+    operand: &Operand<'_>,
+    size: usize,
+    chunk: usize,
+    extents: &[(usize, i64)],
+) -> Result<bool> {
+    let start = operand.buffer.device_ptr() + address(operand, size)?;
+    Ok(start.is_multiple_of(chunk)
+        && extents.iter().all(|&(extent, stride)| {
+            extent <= 1 || (stride.unsigned_abs() as usize * size).is_multiple_of(chunk)
+        }))
+}
+
+/// An error unless a problem with a weight of another dtype than its
+/// operands is one the 16-bit weight instantiations of `kernel` take: one
+/// row on the left (`one_row`: the weight is `B`, read as `W`) or the
+/// row-tiled kernel.
+fn check_problem_weight(problem: &Problem<'_>, kernel: &str, one_row: bool) -> Result<()> {
+    check_weight(kernel, problem.dtype, problem.weight)?;
+    if problem.weight != problem.dtype && one_row && problem.m != 1 {
+        return Err(Error::InvalidArgument(format!(
+            "the {kernel} kernel takes {} weights with {} operands only with one row on the left",
+            problem.weight, problem.dtype
+        )));
+    }
+    Ok(())
+}
+
 fn plan(device: &Device, problem: &Problem<'_>) -> Result<Plan> {
+    check_problem_weight(problem, "matrix-vector", true)?;
     let dtype = problem.dtype;
     let size = dtype.size();
     let map = mapping(problem);
@@ -975,15 +1137,15 @@ fn plan(device: &Device, problem: &Problem<'_>) -> Result<Plan> {
     let block = block_threads(device);
     let (x, x_stride) = map.x;
     let (w, w_k, w_out) = map.w;
-    let aligned = |operand: &Operand<'_>, extents: &[(usize, i64)]| -> Result<bool> {
-        let start = operand.buffer.device_ptr() + address(operand, size)?;
-        Ok(start.is_multiple_of(CHUNK_BYTES)
-            && extents.iter().all(|&(extent, stride)| {
-                extent <= 1 || (stride.unsigned_abs() as usize * size).is_multiple_of(CHUNK_BYTES)
-            }))
-    };
-    let w_vector = w_k == 1 && aligned(w, &[(outputs_per_batch, w_out), (problem.batch, w.batch)])?;
-    let x_vector = x_stride == 1 && aligned(x, &[(problem.batch, x.batch)])?;
+    let w_vector = w_k == 1
+        && chunk_aligned(
+            w,
+            problem.weight.size(),
+            weight_chunk_bytes(dtype, problem.weight),
+            &[(outputs_per_batch, w_out), (problem.batch, w.batch)],
+        )?;
+    let x_vector =
+        x_stride == 1 && chunk_aligned(x, size, CHUNK_BYTES, &[(problem.batch, x.batch)])?;
     let columns = w_out.unsigned_abs() == 1 && w_k.unsigned_abs() != 1;
     let wave_merge = !columns && lanes <= device.info().warp_size.clamp(1, 64).next_power_of_two();
     let geometry = Geometry {
@@ -1040,12 +1202,14 @@ pub(crate) fn launch(
     let lanes = geometry.lanes as u32;
     let wave_merge = geometry.wave_merge != 0;
     let block = block_threads(device);
-    let (function, _) =
-        device.load_kernel(gemv_source(dtype, vector)?, &KernelCompiler::global())?;
+    let (function, _) = device.load_kernel(
+        gemv_source(dtype, problem.weight, vector)?,
+        &KernelCompiler::global(),
+    )?;
     let mut args = KernelArgs::new();
     args.buffer_at(problem.c.buffer, address(&problem.c, size)?)?
         .input_at(x.buffer, address(x, size)?)?
-        .input_at(w.buffer, address(w, size)?)?;
+        .input_at(w.buffer, address(w, problem.weight.size())?)?;
     match problem.bias {
         Some((buffer, offset)) => args.input_at(buffer, mul(offset, size, "bias offset")?)?,
         None => args.value(0u64),
@@ -1062,9 +1226,10 @@ pub(crate) fn launch(
     // x_stride`, `W` at `z * w_batch + j * w_row + p * w_col`, `y` at `z *
     // y_batch + j * y_stride` and the bias at `j * bias_stride` for `z <
     // batch`, `j < outputs per batch`, `p < k`) within its buffer, and `y`
-    // addresses each element once without overlapping the inputs. 16-byte
-    // loads are used only where the pointer of every such chunk is 16-byte
-    // aligned. The shared memory holds one accumulator per thread.
+    // addresses each element once without overlapping the inputs. Chunk
+    // loads are used only where the pointer of every such chunk is aligned
+    // to the chunk's size (16 bytes, 8 for a 16-bit weight's chunk of an
+    // F32 product). The shared memory holds one accumulator per thread.
     let completion = unsafe { function.launch(stream, config, &args)? };
     Ok((completion, lanes))
 }
@@ -1108,26 +1273,30 @@ pub(crate) fn launch_rows(
     stream: &Stream,
     problem: &Problem<'_>,
 ) -> Result<(Completion, u32)> {
+    check_problem_weight(problem, "row-tiled matrix-vector", false)?;
     let dtype = problem.dtype;
     let size = dtype.size();
+    let weight_size = problem.weight.size();
     let (a, b, c) = (&problem.a, &problem.b, &problem.c);
     let to_i64 = |value: usize| i64::try_from(value).map_err(|_| Error::Overflow("matrix-vector"));
     let lanes = lanes(dtype, problem.n as u64, problem.k as u64);
     let block = block_threads(device);
     let groups = (block / lanes) as usize;
-    let address = |operand: &Operand<'_>| -> Result<usize> {
-        mul(operand.offset, size, "matrix-vector operand offset")
-    };
-    let aligned = |operand: &Operand<'_>, extents: &[(usize, i64)]| -> Result<bool> {
-        let start = operand.buffer.device_ptr() + address(operand)?;
-        Ok(start.is_multiple_of(CHUNK_BYTES)
-            && extents.iter().all(|&(extent, stride)| {
-                extent <= 1 || (stride.unsigned_abs() as usize * size).is_multiple_of(CHUNK_BYTES)
-            }))
-    };
     // `x` is `A`'s rows (`k` stride `a.col`), `W[j][p] = B[p][j]`.
-    let w_vector = b.row == 1 && aligned(b, &[(problem.n, b.col), (problem.batch, b.batch)])?;
-    let x_vector = a.col == 1 && aligned(a, &[(problem.m, a.row), (problem.batch, a.batch)])?;
+    let w_vector = b.row == 1
+        && chunk_aligned(
+            b,
+            weight_size,
+            weight_chunk_bytes(dtype, problem.weight),
+            &[(problem.n, b.col), (problem.batch, b.batch)],
+        )?;
+    let x_vector = a.col == 1
+        && chunk_aligned(
+            a,
+            size,
+            CHUNK_BYTES,
+            &[(problem.m, a.row), (problem.batch, a.batch)],
+        )?;
     let wave_merge = lanes <= device.info().warp_size.clamp(1, 64).next_power_of_two();
     // Up to MERGE_LANES lanes merge through shared memory, a row of
     // `lanes` sums per output (32 lanes padded to 33 so the threads that
@@ -1169,13 +1338,13 @@ pub(crate) fn launch_rows(
         pitch: pitch as i32,
     };
     let (function, _) = device.load_kernel(
-        gemv_rows_source(dtype, w_vector && x_vector)?,
+        gemv_rows_source(dtype, problem.weight, w_vector && x_vector)?,
         &KernelCompiler::global(),
     )?;
     let mut args = KernelArgs::new();
-    args.buffer_at(c.buffer, address(c)?)?
-        .input_at(a.buffer, address(a)?)?
-        .input_at(b.buffer, address(b)?)?;
+    args.buffer_at(c.buffer, address(c, size)?)?
+        .input_at(a.buffer, address(a, size)?)?
+        .input_at(b.buffer, address(b, weight_size)?)?;
     match problem.bias {
         Some((buffer, offset)) => args.input_at(buffer, mul(offset, size, "bias offset")?)?,
         None => args.value(0u64),
@@ -1200,9 +1369,9 @@ pub(crate) fn launch_rows(
     // c.batch + i * c.row + j * c.col`: the problem's invariants keep each
     // within its buffer, and `C` addresses each element once without
     // overlapping the inputs. Rows and outputs past `m` and `n` read row 0
-    // of the tile or its first valid output and are never stored. 16-byte
-    // loads are used only where every chunk's pointer is 16-byte aligned.
-    // The shared memory holds one accumulator per thread.
+    // of the tile or its first valid output and are never stored. Chunk
+    // loads are used only where every chunk's pointer is aligned to the
+    // chunk's size. The shared memory holds one accumulator per thread.
     let completion = unsafe { function.launch(stream, config, &args)? };
     Ok((completion, lanes))
 }
@@ -1227,32 +1396,47 @@ pub(crate) enum GroupEpilogue<'a> {
     Greedy { admitted: usize },
 }
 
-/// The matrix-vector grouped kernel for `dtype` with or without 16-byte
-/// loads.
+/// The matrix-vector grouped kernel for operands of `dtype` and weights of
+/// `weight` (see [`weight_supported`]) with or without chunk loads.
 pub(crate) fn grouped_source(
     dtype: DType,
+    weight: DType,
     vector: bool,
     select: bool,
 ) -> Result<&'static KernelSource> {
-    if !FALLBACK_GEMM_DTYPES.contains(&dtype) {
-        return Err(Error::InvalidArgument(format!(
-            "the matrix-vector kernel does not support {dtype}"
-        )));
+    check_weight("matrix-vector", dtype, weight)?;
+    let text = |loader| {
+        with_weight(
+            &format!(
+                "{GEMV_HEAD}{}{}",
+                crate::array::greedy::CANDIDATES,
+                GROUPED_ENTRY.replace("GATED_VALUE_TEXT", GATED_VALUE)
+            ),
+            loader,
+        )
+    };
+    if weight != dtype {
+        static TEXT: OnceLock<String> = OnceLock::new();
+        static TABLE: OnceLock<SourceTable> = OnceLock::new();
+        let [t, wt, f64] = wide_params(weight);
+        return instantiated(
+            &TABLE,
+            TEXT.get_or_init(|| text(Loader::Wide)),
+            "saferocm_gemv_grouped",
+            &[
+                t,
+                wt,
+                f64,
+                ("VEC", TemplateArg::Int(i64::from(vector))),
+                ("SELECT", TemplateArg::Int(i64::from(select))),
+            ],
+        );
     }
     static TEXT: OnceLock<String> = OnceLock::new();
     static TABLE: OnceLock<SourceTable> = OnceLock::new();
     instantiated(
         &TABLE,
-        TEXT.get_or_init(|| {
-            with_weight(
-                &format!(
-                    "{GEMV_HEAD}{}{}",
-                    crate::array::greedy::CANDIDATES,
-                    GROUPED_ENTRY.replace("GATED_VALUE_TEXT", GATED_VALUE)
-                ),
-                false,
-            )
-        }),
+        TEXT.get_or_init(|| text(Loader::Dense)),
         "saferocm_gemv_grouped",
         &[
             ("T", TemplateArg::Type(dtype)),
@@ -1276,10 +1460,10 @@ struct GroupSet {
 impl KernelValue for GroupSet {}
 
 /// Runs up to [`MAX_GROUPS`] problems with `m == 1` that share their `x`
-/// operand (the same buffer, offset and stride) as one launch. Each output
-/// receives the value [`launch`] would compute for its problem: every
-/// problem keeps its own lanes and fold. See [`GroupEpilogue`] for what is
-/// stored.
+/// operand (the same buffer, offset and stride) and their weight dtype as
+/// one launch. Each output receives the value [`launch`] would compute for
+/// its problem: every problem keeps its own lanes and fold. See
+/// [`GroupEpilogue`] for what is stored.
 pub(crate) fn launch_grouped(
     device: &Device,
     stream: &Stream,
@@ -1303,6 +1487,7 @@ pub(crate) fn launch_grouped(
         problem.m == 1
             && problem.batch == 1
             && problem.dtype == dtype
+            && problem.weight == first.weight
             && problem.k == first.k
             && std::ptr::eq(problem.a.buffer, first.a.buffer)
             && problem.a.offset == first.a.offset
@@ -1373,6 +1558,7 @@ pub(crate) fn launch_grouped(
     let (function, _) = device.load_kernel(
         grouped_source(
             dtype,
+            first.weight,
             vector,
             matches!(epilogue, GroupEpilogue::Greedy { .. }),
         )?,
@@ -1390,7 +1576,7 @@ pub(crate) fn launch_grouped(
                 } else {
                     args.buffer_at(problem.c.buffer, address(&problem.c, size)?)?;
                 }
-                args.input_at(w.buffer, address(w, size)?)?;
+                args.input_at(w.buffer, address(w, first.weight.size())?)?;
                 match problem.bias {
                     Some((buffer, offset)) => {
                         args.input_at(buffer, mul(offset, size, "bias offset")?)?
@@ -1473,12 +1659,13 @@ pub(crate) fn fp8_source(
         let text = TEXTS[1].get_or_init(|| {
             with_weight(
                 &ROWS_TEMPLATE.replace("/*MERGE_STEPS*/", &merge_steps("g.lanes", "1", "ACC")),
-                true,
+                Loader::BlockFp8,
             )
         });
         instantiated(&TABLES[1], text, "saferocm_gemv_rows_fp8", &params)
     } else {
-        let text = TEXTS[0].get_or_init(|| with_weight(&format!("{GEMV_HEAD}{GEMV_ENTRY}"), true));
+        let text = TEXTS[0]
+            .get_or_init(|| with_weight(&format!("{GEMV_HEAD}{GEMV_ENTRY}"), Loader::BlockFp8));
         instantiated(&TABLES[0], text, "saferocm_gemv_fp8", &params)
     }
 }

@@ -799,7 +799,10 @@ load width: 36.
 beta * C` for `A` `[..., m, k]` and `B` `[..., k, n]` of rank 2 or more,
 with NumPy-style broadcast batch dimensions, in F32, F16, BF16 (hipBLASLt,
 then the fallback kernel) or F64 (fallback kernel). All operands share one
-dtype. The destination is any non-overlapping strided view whose shape is
+dtype, except that an F32 product may take an F16 or BF16 `B` (a weight)
+where it runs in a matrix-vector kernel (see GEMM); it then has the
+values of the same product with `B` widened to F32.
+The destination is any non-overlapping strided view whose shape is
 the broadcast batch shape plus `[m, n]`; it must not share bytes with `A`,
 `B` or a bias, and with `beta == 0` it is not read. An empty reduction
 (`k == 0`) writes `beta * C`. `Gemm::linear` (`Array::linear`) computes
@@ -1079,7 +1082,12 @@ count exceeds hipBLASLt's `i32` batch; `HipBlasLtOnly`
 returns those cases as errors; `FallbackOnly` always uses the tiled kernel;
 `MatrixVectorOnly` uses the matrix-vector kernel and rejects other products
 with `InvalidArgument`; `MatrixVectorOrder` runs every product in the
-matrix-vector kernel's order (below). The
+matrix-vector kernel's order (below). A product of F32 `A` and `C` with an
+F16 or BF16 `B` runs only where the policy runs the same product with an
+F32 `B` in a matrix-vector kernel with `B` as the weight: with one row on
+the left under `Auto`, `MatrixVectorOnly` and `MatrixVectorOrder`, and with
+any rows under `MatrixVectorOrder`; it is refused otherwise, and
+`Gemm::takes_weight` tells which products are taken. The
 kernel accepts arbitrary signed row, column and batch strides for every
 operand, accumulates F32, F16 and BF16 in `float` and F64 in `double`
 (hipBLASLt has no F64 GEMM, so F64 always uses it), folding each
@@ -1100,7 +1108,8 @@ product per output. One launch covers all batches; a problem with `n ==
 1` runs transposed (`yᵀ = Bᵀ Aᵀ`). Each output `j` is the dot product of
 `x` (`A`'s row, or `B`'s column) with row `j` of `W` (`B`'s column `j`,
 or `A`'s row `j`), F32, F16, BF16 or F64, with optional bias, `alpha` and
-`beta`.
+`beta`. With one row on the left and F32 `x` and output, `W` may be F16 or
+BF16.
 
 - *Order and precision.* The `k` products are split into chunks of 16
   bytes (4 F32, 8 F16 or BF16, 2 F64 elements). Lane `l` of the output's
@@ -1109,6 +1118,14 @@ or `A`'s row `j`), F32, F16, BF16 or F64, with optional bias, `alpha` and
   `acc = fma(x[p], W[j][p], acc)` for ascending `p`, starting from `-0`;
   inputs are widened exactly to `float` (`double` for F64). The lanes
   merge pairwise, lane `i` adding lane `i + s` for `s = L / 2, ..., 1`.
+  An F16 or BF16 `W` of an F32 product is widened exactly to `float` where
+  it is folded in, in the F32 product's chunks (4 elements, one 8-byte
+  weight load where the chunks are aligned, element loads otherwise) and
+  lanes, so the result has the values of the same product with `W` stored
+  as F32, NaN where it is NaN, without an F32 copy of `W`. Which payload a
+  NaN result keeps when both factors of a product are NaN is not
+  specified: the compiler orders the factors of each fused multiply-add
+  and may fold the F16 conversion into it.
   Then `v = alpha * acc`, `v = v + beta * c` when `beta != 0` and `v = v +
   bias` with a bias, each rounded in `float` (`double`), and `v` is rounded
   once to the output dtype. This satisfies the GEMM rule above (inputs in
@@ -1146,7 +1163,8 @@ or `A`'s row `j`), F32, F16, BF16 or F64, with optional bias, `alpha` and
   `input @ Wᵀ + bias` of one input row (every dimension but the last of
   extent 1) in one launch of the grouped matrix-vector kernel: each
   projection uses the same lanes and fold as its own matrix-vector
-  launch, so every value is bit-identical to `Gemm::linear`.
+  launch, so every value is bit-identical to `Gemm::linear`. An F32 row
+  takes F16 or BF16 weights of one dtype as `Gemm::linear` takes them.
   `Residual(r)` stores `r + v` with `v`
   rounded to the dtype first and the sum rounded once (a separate
   projection then elementwise addition); `Gated(params)` computes a gate
@@ -1163,17 +1181,18 @@ product `A[i] @ B` in the matrix-vector kernel's order: the lanes `L` of
 a row of `n` outputs, the same chunks per lane, the same fused
 multiply-adds from `-0`, the same pairwise merge and epilogue. So a row has
 the bits the matrix-vector kernel gives it alone, whatever the number of
-rows, the batch or the device. A block of `L` lanes by `256 / L` lane
-groups takes a tile of 8 rows; each group takes 4 outputs, so a thread
-keeps 32 accumulators of its lane and each loaded chunk serves 8 rows or 4
-outputs. Up to 32 lanes merge through shared memory: each output's lane
-sums are written as a row, and one thread merges them in registers in the
-pairwise order. For F16 the operands are widened where the compiler cannot
-fold the conversion into its multiply, since it would otherwise pair two
-products into one two-element dot product instruction, which rounds once
-instead of twice. Every product is a fused multiply-add in `float`
-(`double` for F64), without matrix cores, so it is several times slower
-than hipBLASLt on many rows.
+rows, the batch or the device; an F16 or BF16 `B` of an F32 product is
+read and widened as the matrix-vector kernel reads it. A block of `L`
+lanes by `256 / L` lane groups takes a tile of 8 rows; each group takes 4
+outputs, so a thread keeps 32 accumulators of its lane and each loaded
+chunk serves 8 rows or 4 outputs. Up to 32 lanes merge through shared
+memory: each output's lane sums are written as a row, and one thread
+merges them in registers in the pairwise order. For F16 the operands are
+widened where the compiler cannot fold the conversion into its multiply,
+since it would otherwise pair two products into one two-element dot
+product instruction, which rounds once instead of twice. Every product is
+a fused multiply-add in `float` (`double` for F64), without matrix cores,
+so it is several times slower than hipBLASLt on many rows.
 
 **Numerics.** Inputs are read in their dtype and accumulated in F32 (F64
 for the kernels' F64); the result `alpha * acc + beta * C + bias` is
@@ -1238,7 +1257,16 @@ recorded events, retention until an aggregated completion, argument
 packing with a by-value struct and f16/bf16 scalars, and GEMM on arrays
 (plain and transposed views) for every GEMM dtype under `Auto`
 (hipBLASLt, and the matrix-vector kernel for the single-row shapes) and
-the fallback kernel against a host reference. With
+the fallback kernel against a host reference. It compares F32 products
+with stored F16 and BF16 weights (one row under each policy that takes
+them, with a bias, with `alpha` and `beta`, row-tiled, and in
+`Gemm::linear_rows` with each epilogue) with the same products on the
+weights widened by `Array::cast`, word for word, over every class of
+16-bit weight value, weight views that take chunk or element loads, and
+activations without NaN; the grouped forms also against separate
+projections and epilogues, value for value. It checks that the products
+the policies do not take, and groups of mixed weight dtypes, are refused
+with their typed errors. With
 `--compile-only <arch>...` it compiles every shipped kernel and the smoke
 kernels without a device. It exits with 3 when no device is present.
 `scripts/rocm-gpu-check.sh <rocm-prefix>` builds and runs it against one

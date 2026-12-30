@@ -3,7 +3,9 @@
 //! On a device it checks transfers, kernel caches, deferred retirement,
 //! cross-stream waits, the submission timeline under many tiny launches,
 //! retention until an aggregated completion, argument packing with a
-//! by-value struct and f16/bf16 scalars, and GEMM on both paths. `--compile-only` compiles every shipped
+//! by-value struct and f16/bf16 scalars, GEMM on both paths, and F32
+//! products with stored F16 and BF16 weights against the same products on
+//! widened copies. `--compile-only` compiles every shipped
 //! kernel and the smoke kernels for the given architectures.
 //!
 //! ```text
@@ -21,10 +23,11 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use half::{bf16, f16};
+use saferocm::array::{GateActivation, GatedParams, RowEpilogue, RowProjection};
 use saferocm::{
-    kernels, sys, Array, CacheOutcome, Completion, DType, Device, DeviceBuffer, Gemm, GemmPath,
-    GemmPolicy, KernelArgs, KernelCompiler, KernelSource, KernelTemplate, KernelValue,
-    LaunchConfig, Layout, PinnedBuffer, Stream, TemplateArg,
+    kernels, sys, Array, BinaryOp, CacheOutcome, Completion, DType, Device, DeviceBuffer, Error,
+    Gemm, GemmPath, GemmPolicy, KernelArgs, KernelCompiler, KernelSource, KernelTemplate,
+    KernelValue, LaunchConfig, Layout, PinnedBuffer, Stream, TemplateArg,
 };
 
 type Failure = Box<dyn std::error::Error>;
@@ -179,6 +182,8 @@ fn check_device(device: &Device) -> Result<(), Failure> {
     argument_packing(device, &stream)?;
     step(device, "gemms");
     gemms(device, &stream)?;
+    step(device, "mixed_weights");
+    mixed_weights(device, &stream)?;
     if let Some(failure) = device.failure() {
         return Err(format!("device reported a failure: {failure}").into());
     }
@@ -709,6 +714,402 @@ fn gemms(device: &Device, stream: &Stream) -> Result<(), Failure> {
     }
     if failures > 0 {
         return Err(format!("{failures} GEMM cases failed").into());
+    }
+    Ok(())
+}
+
+/// Bit patterns of each class of F16 or BF16 value: the zeros, the
+/// smallest positive and largest negative subnormal, `±1`, the largest
+/// finite value, `±inf`, quiet NaNs with payloads of both signs and a
+/// signalling NaN.
+fn special_bits(dtype: DType) -> [u16; 12] {
+    if dtype == DType::BF16 {
+        [
+            0x0000, 0x8000, 0x0001, 0x807f, 0x3f80, 0xbf80, 0x7f7f, 0x7f80, 0xff80, 0x7fc1, 0xffe5,
+            0x7f81,
+        ]
+    } else {
+        [
+            0x0000, 0x8000, 0x0001, 0x83ff, 0x3c00, 0xbc00, 0x7bff, 0x7c00, 0xfc00, 0x7e01, 0xfe5a,
+            0x7c01,
+        ]
+    }
+}
+
+fn bits16(dtype: DType, value: f32) -> u16 {
+    if dtype == DType::BF16 {
+        bf16::from_f32(value).to_bits()
+    } else {
+        f16::from_f32(value).to_bits()
+    }
+}
+
+/// Row-major `[n, k]` weight bits: random values with one of
+/// [`special_bits`] per row (only its zeros and subnormals when `finite`).
+/// With three or more rows, the next-to-last row holds subnormals only and
+/// the last one zeros signed so that each product with `x` is `-0`.
+fn weight_bits(
+    rng: &mut Rng,
+    dtype: DType,
+    [n, k]: [usize; 2],
+    x: &[f32],
+    finite: bool,
+) -> Vec<u16> {
+    let special = special_bits(dtype);
+    let classes = if finite { 4 } else { special.len() };
+    let mantissa = if dtype == DType::BF16 { 127.0 } else { 1023.0 };
+    let mut bits = Vec::with_capacity(n * k);
+    for j in 0..n {
+        for (p, &xp) in x.iter().enumerate().take(k) {
+            let value = rng.next();
+            bits.push(if n >= 3 && j == n - 1 {
+                if xp.is_sign_positive() {
+                    0x8000
+                } else {
+                    0
+                }
+            } else if n >= 3 && j == n - 2 {
+                ((value.abs() * mantissa) as u16).max(1) | if value < 0.0 { 0x8000 } else { 0 }
+            } else if p == (5 * j + 1) % k {
+                special[j % classes]
+            } else {
+                bits16(dtype, value)
+            });
+        }
+    }
+    bits
+}
+
+/// A `[n, k]` weight of `bits` that starts `offset` elements into its
+/// buffer, with `pad` elements between rows, and ends at the buffer's end.
+/// The buffer's other elements are signalling NaNs.
+fn weight_view(
+    stream: &Stream,
+    dtype: DType,
+    [n, k]: [usize; 2],
+    bits: &[u16],
+    offset: usize,
+    pad: usize,
+) -> Result<Array, Failure> {
+    let sentinel = if dtype == DType::BF16 { 0x7fa5 } else { 0x7d5a };
+    let row = k + pad;
+    let mut stored = vec![sentinel; offset + (n - 1) * row + k];
+    for (j, values) in bits.chunks(k).enumerate() {
+        stored[offset + j * row..][..k].copy_from_slice(values);
+    }
+    let bytes: Vec<u8> = stored.iter().flat_map(|b| b.to_le_bytes()).collect();
+    let buffer = Array::from_bytes(stream, dtype, &[stored.len()], &bytes)?;
+    let layout = Layout::new(&[n, k], &[row as i64, 1], offset)?;
+    Ok(Array::from_buffer(buffer.buffer().clone(), dtype, layout)?)
+}
+
+/// The 32-bit words of a result's arrays, or its error.
+type Words = Result<Vec<u32>, String>;
+
+fn words(stream: &Stream, result: saferocm::Result<Vec<Array>>) -> Result<Words, Failure> {
+    let arrays = match result {
+        Ok(arrays) => arrays,
+        Err(error) => return Ok(Err(error.to_string())),
+    };
+    let mut words = Vec::new();
+    for array in &arrays {
+        let bytes = array.to_bytes(stream)?;
+        words.extend(
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&w| u32::from_le_bytes(w)),
+        );
+    }
+    Ok(Ok(words))
+}
+
+/// Cases and differing cases per form of [`mixed_weights`].
+#[derive(Default)]
+struct Tally(Vec<(String, usize, usize)>);
+
+impl Tally {
+    /// Counts a case of `form`: equal when both results have the same bits
+    /// (`exact`) or the same values, NaN where either is NaN.
+    fn compare(&mut self, form: String, case: &str, a: &Words, b: &Words, exact: bool) {
+        let same = match (a, b) {
+            (Ok(a), Ok(b)) => {
+                a.len() == b.len()
+                    && a.iter().zip(b).all(|(&x, &y)| {
+                        x == y
+                            || (!exact && f32::from_bits(x).is_nan() && f32::from_bits(y).is_nan())
+                    })
+            }
+            (Err(error), _) | (_, Err(error)) => {
+                println!("SUMMARY mixed_weights form={form} {case} error={error:?}");
+                false
+            }
+        };
+        if !same {
+            println!("SUMMARY mixed_weights form={form} {case} ok=false");
+        }
+        match self.0.iter_mut().find(|entry| entry.0 == form) {
+            Some(entry) => {
+                entry.1 += 1;
+                entry.2 += usize::from(!same);
+            }
+            None => self.0.push((form, 1, usize::from(!same))),
+        }
+    }
+}
+
+/// Whether `result` is the refusal `expected` accepts.
+fn refused<T>(
+    weight: DType,
+    name: &str,
+    result: saferocm::Result<T>,
+    expected: fn(&Error) -> bool,
+) -> bool {
+    let (ok, error) = match &result {
+        Ok(_) => (false, "none".to_owned()),
+        Err(error) => (expected(error), error.to_string()),
+    };
+    println!("SUMMARY mixed_weights weight={weight} refusal={name} ok={ok} error={error:?}");
+    ok
+}
+
+/// F32 products with stored F16 and BF16 weights, each against the same
+/// product on the weight widened by `Array::cast`, word for word. The
+/// weights hold every class of 16-bit value in views that take chunk or
+/// element loads and end at their buffer's end; the activations hold no
+/// NaN, since which payload a product of two NaN factors keeps is not
+/// specified. Products the policies do not take must fail with their typed
+/// errors.
+fn mixed_weights(device: &Device, stream: &Stream) -> Result<(), Failure> {
+    let shapes = [(1, 1), (3, 5), (12, 4), (37, 64), (300, 131), (64, 2051)];
+    let views = [
+        ("contiguous", 0, 0),
+        ("offset4", 4, 0),
+        ("offset1", 1, 0),
+        ("padded", 3, 3),
+    ];
+    let policies = [
+        GemmPolicy::Auto,
+        GemmPolicy::MatrixVectorOnly,
+        GemmPolicy::MatrixVectorOrder,
+    ];
+    let auto = Gemm::new(device);
+    let order = Gemm::new(device).with_policy(GemmPolicy::MatrixVectorOrder);
+    let mut rng = Rng(0x5eed_0016);
+    let mut tally = Tally::default();
+    let mut refusals = 0;
+    for weight in [DType::F16, DType::BF16] {
+        for (n, k) in shapes {
+            let x: Vec<f32> = (0..9 * k).map(|_| rng.next()).collect();
+            let rows = Array::from_slice(stream, &[9, k], &x)?;
+            let row = rows.narrow(0, 0, 1)?;
+            let bits = weight_bits(&mut rng, weight, [n, k], &x[..k], false);
+            let up_bits = weight_bits(&mut rng, weight, [n, k], &x[..k], true);
+            let values: Vec<f32> = (0..2 * n).map(|_| rng.next()).collect();
+            let bias = Array::from_slice(stream, &[n], &values[..n])?;
+            for (view, offset, pad) in views {
+                let case = format!("weight={weight} n={n} k={k} view={view}");
+                let w = weight_view(stream, weight, [n, k], &bits, offset, pad)?;
+                let wide = w.cast(stream, DType::F32)?;
+                let mut pair =
+                    |form: String, product: &dyn Fn(&Array) -> saferocm::Result<Array>| {
+                        let direct = words(stream, product(&w).map(|out| vec![out]))?;
+                        let widened = words(stream, product(&wide).map(|out| vec![out]))?;
+                        tally.compare(form, &case, &direct, &widened, true);
+                        Ok::<_, Failure>(())
+                    };
+                for policy in policies {
+                    let gemm = Gemm::new(device).with_policy(policy);
+                    pair(format!("{weight}/one_row/{policy:?}"), &|w| {
+                        Ok(gemm.linear(stream, &row, w, None)?.0)
+                    })?;
+                }
+                pair(format!("{weight}/one_row_bias"), &|w| {
+                    Ok(auto.linear(stream, &row, w, Some(&bias))?.0)
+                })?;
+                pair(format!("{weight}/one_row_alpha_beta"), &|w| {
+                    let mut c = Array::from_slice(stream, &[1, n], &values[n..])?;
+                    auto.array_matmul_into(stream, &row, &w.transpose(0, 1)?, &mut c, ALPHA, BETA)?;
+                    Ok(c)
+                })?;
+                pair(format!("{weight}/row_tiled"), &|w| {
+                    Ok(order.linear(stream, &rows, w, None)?.0)
+                })?;
+                let up = weight_view(stream, weight, [n, k], &up_bits, offset, pad)?;
+                let residual = Array::from_slice(stream, &[1, n], &values[n..])?;
+                mixed_grouped(&auto, stream, &mut tally, &case, &row, [&w, &up], &residual)?;
+            }
+        }
+        let x = Array::from_slice(stream, &[4, 16], &[0.5f32; 64])?;
+        let row = x.narrow(0, 0, 1)?;
+        let w = weight_view(stream, weight, [8, 16], &[bits16(weight, 0.25); 128], 0, 0)?;
+        let invalid = |error: &Error| matches!(error, Error::InvalidArgument(_));
+        let dtypes = |error: &Error| matches!(error, Error::DTypeMismatch { .. });
+        let layout = |error: &Error| matches!(error, Error::Layout { .. });
+        let column = w.narrow(0, 0, 1)?.transpose(0, 1)?;
+        let bias = w.narrow(1, 0, 1)?.reshape(&[8])?;
+        let mut alias = w.reinterpret(DType::F32)?.narrow(0, 0, 1)?;
+        let other = if weight == DType::F16 {
+            DType::BF16
+        } else {
+            DType::F16
+        };
+        let (narrow, wide) = (w.cast(stream, other)?, w.cast(stream, DType::F32)?);
+        let group = |weights: [&Array; 2]| {
+            let projections = weights.map(|weight| RowProjection { weight, bias: None });
+            auto.linear_rows(stream, &row, &projections, RowEpilogue::Plain)
+        };
+        for ok in [
+            refused(
+                weight,
+                "several_rows",
+                auto.linear(stream, &x, &w, None),
+                invalid,
+            ),
+            refused(
+                weight,
+                "one_column",
+                auto.array_matmul(stream, &x, &column),
+                invalid,
+            ),
+            refused(
+                weight,
+                "weight_dtype_bias",
+                auto.linear(stream, &row, &w, Some(&bias)),
+                dtypes,
+            ),
+            refused(
+                weight,
+                "output_aliases_weight",
+                auto.array_matmul_into(stream, &row, &w.transpose(0, 1)?, &mut alias, 1.0, 0.0),
+                layout,
+            ),
+            refused(
+                weight,
+                "group_of_f16_and_bf16",
+                group([&w, &narrow]),
+                dtypes,
+            ),
+            refused(weight, "group_then_f32", group([&w, &wide]), dtypes),
+            refused(weight, "group_f32_first", group([&wide, &w]), dtypes),
+        ] {
+            refusals += usize::from(!ok);
+        }
+    }
+    let mut failures = refusals;
+    for (form, cases, differing) in &tally.0 {
+        println!(
+            "SUMMARY mixed_weights form={form} cases={cases} differing={differing} ok={}",
+            *differing == 0
+        );
+        failures += differing;
+    }
+    if failures > 0 {
+        return Err(format!("{failures} mixed-weight cases failed").into());
+    }
+    Ok(())
+}
+
+/// The grouped row projections of [`mixed_weights`] with the stored
+/// weights `[gate, up]`: each epilogue against the same call on the
+/// widened weights (bits) and against separate projections and epilogues
+/// on them (values).
+fn mixed_grouped(
+    gemm: &Gemm,
+    stream: &Stream,
+    tally: &mut Tally,
+    case: &str,
+    row: &Array,
+    [gate, up]: [&Array; 2],
+    residual: &Array,
+) -> Result<(), Failure> {
+    let weight = gate.dtype();
+    let (gate_wide, up_wide) = (gate.cast(stream, DType::F32)?, up.cast(stream, DType::F32)?);
+    let grouped = |weights: &[&Array], epilogue| {
+        let projections: Vec<_> = weights
+            .iter()
+            .map(|&weight| RowProjection { weight, bias: None })
+            .collect();
+        gemm.linear_rows(stream, row, &projections, epilogue)
+    };
+    let linear = |weight: &Array| -> saferocm::Result<Array> {
+        Ok(gemm.linear(stream, row, weight, None)?.0)
+    };
+    let mut check = |form: &str,
+                     direct: saferocm::Result<Vec<Array>>,
+                     widened: saferocm::Result<Vec<Array>>,
+                     separate: saferocm::Result<Vec<Array>>,
+                     exact: bool| {
+        let direct = words(stream, direct)?;
+        let form = format!("{weight}/grouped_{form}");
+        tally.compare(form.clone(), case, &direct, &words(stream, widened)?, true);
+        let separate = words(stream, separate)?;
+        tally.compare(
+            format!("{form}_vs_separate"),
+            case,
+            &direct,
+            &separate,
+            exact,
+        );
+        Ok::<_, Failure>(())
+    };
+    let plain = |weights: [&Array; 2]| grouped(&weights, RowEpilogue::Plain);
+    check(
+        "plain",
+        plain([gate, up]),
+        plain([&gate_wide, &up_wide]),
+        linear(&gate_wide).and_then(|g| Ok(vec![g, linear(&up_wide)?])),
+        false,
+    )?;
+    let fused = |weight: &Array| grouped(&[weight], RowEpilogue::Residual(residual));
+    check(
+        "residual",
+        fused(gate),
+        fused(&gate_wide),
+        linear(&gate_wide).and_then(|v| Ok(vec![residual.binary(stream, BinaryOp::Add, &v)?])),
+        false,
+    )?;
+    let sigmoid = GateActivation::Sigmoid {
+        multiplier: 1.702,
+        multiply_first: false,
+    };
+    for (name, activation, bound, offset) in [
+        ("gated_silu", GateActivation::Silu, None, 0.0),
+        ("gated_clamped_sigmoid", sigmoid, Some(7.0), 1.0),
+    ] {
+        let params = GatedParams {
+            activation,
+            gate_upper_bound: bound,
+            up_absolute_bound: bound,
+            up_offset: offset,
+        };
+        let gated = |weights: [&Array; 2]| grouped(&weights, RowEpilogue::Gated(params));
+        let separate = linear(&gate_wide).and_then(|g| {
+            Ok(vec![g.gated_product(
+                stream,
+                &linear(&up_wide)?,
+                &params,
+            )?])
+        });
+        check(
+            name,
+            gated([gate, up]),
+            gated([&gate_wide, &up_wide]),
+            separate,
+            false,
+        )?;
+    }
+    let n = gate.shape()[0];
+    for (name, [stored, widened], admitted) in [
+        ("greedy_specials", [gate, &gate_wide], n),
+        ("greedy_finite", [up, &up_wide], n),
+        ("greedy_prefix", [up, &up_wide], n.div_ceil(2)),
+    ] {
+        let greedy = |weight: &Array| grouped(&[weight], RowEpilogue::Greedy { admitted });
+        let separate = linear(widened)
+            .and_then(|scores| Ok(vec![scores.narrow(1, 0, admitted)?.greedy_rows(stream)?]));
+        check(name, greedy(stored), greedy(widened), separate, true)?;
     }
     Ok(())
 }

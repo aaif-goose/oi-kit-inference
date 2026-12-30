@@ -375,6 +375,24 @@ pub(crate) fn floating_operands(
     }
 }
 
+/// Whether a projection of the rows of `input` with the `[out, in]`
+/// `weight` reads the weight as stored: an F16 or BF16 weight with unit
+/// `in` stride of F32 rows that the projection GEMM runs in its
+/// matrix-vector kernel, with the values of the weight widened to F32 (see
+/// `saferocm`'s README). Other products widen the weight per call.
+pub(crate) fn reads_stored_weight(input: &Array, weight: &Array, context: &RocmContext) -> bool {
+    let rows = match input.shape().split_last() {
+        Some((_, outer)) => outer.iter().product(),
+        None => 1,
+    };
+    input.dtype() != weight.dtype()
+        && weight.rank() == 2
+        && weight.strides()[1] == 1
+        && context
+            .projection_gemm(input.dtype())
+            .takes_weight(input.dtype(), weight.dtype(), rows)
+}
+
 /// F32 for F16, BF16 and F32, F64 for F64: the dtype F16 and BF16 values
 /// are computed in.
 pub(crate) fn compute_dtype(dtype: DType) -> DType {
@@ -1407,7 +1425,11 @@ impl Tensor for RocmTensor {
         if input.array.shape()[input.rank() - 1] != features || features == 0 {
             return Err(invalid("linear input feature count differs from weight"));
         }
-        let (input, weight) = floating_operands(&input.array, &weight.array, context)?;
+        let (input, weight) = if reads_stored_weight(&input.array, &weight.array, context) {
+            (input.array.clone(), weight.array.clone())
+        } else {
+            floating_operands(&input.array, &weight.array, context)?
+        };
         let stream = context.stream();
         let fail = native(context, operation);
         let gemm = context.projection_gemm(input.dtype());

@@ -4,11 +4,15 @@
 //! native arithmetic computes in the promoted dtype of the two, as the
 //! shared contract does. When the weight is the wider one the activation is
 //! converted up to it (the same values as widening both); when the weight
-//! is narrower, it is widened per call, which the context counts as an
-//! operand promotion: rounding the activation to the weight's dtype would
-//! round the activation and the product. An explicit F32 compute policy
-//! (`Compute`) requires F32 operands; with a narrower stored weight it
-//! widens it per call as well. Stored BF16 rows use the fixed FP32
+//! is narrower, the product has the values of the weight widened to the
+//! activation's dtype: rounding the activation to the weight's dtype would
+//! round the activation and the product. One F32 row (a decode step)
+//! reads an F16 or BF16 weight with unit `in` stride as stored, in the
+//! matrix-vector kernel with the values of the widened weight (see
+//! `saferocm`'s README); other products widen the weight per call, which
+//! the context counts as an operand promotion. An explicit F32 compute
+//! policy (`Compute`) requires F32 operands and projects a narrower
+//! stored weight in the same way. Stored BF16 rows use the fixed FP32
 //! reduction for unbiased dense projections and explicit row-major
 //! affine arithmetic. Channel-major affine arithmetic is unsupported.
 //!
@@ -38,7 +42,10 @@ use saferocm::{
 use crate::{
     error::{invalid, unsupported},
     quantized::{dequantized, packed_format, packed_projection, packed_rows, weight_blocks},
-    tensor::{compute_dtype, element, native, promotion, require_float, wrap, Encoding},
+    tensor::{
+        compute_dtype, element, native, promotion, reads_stored_weight, require_float, wrap,
+        Encoding,
+    },
     RocmContext, RocmTensor,
 };
 
@@ -383,8 +390,9 @@ impl LinearOperator<RocmTensor> for RocmLinear {
 /// `projections` of one input row in one launch through
 /// [`saferocm::Gemm::linear_rows`], followed by `epilogue`, or `None` when
 /// a projection is outside that kernel's class. Inside it (one input row,
-/// dense weights and biases of the input's float dtype, native
-/// arithmetic) the native projection is exactly `Gemm::linear` on the
+/// dense weights and biases of the input's float dtype, or F16 or BF16
+/// weights of one dtype read as stored with an F32 row, native arithmetic)
+/// the native projection is exactly `Gemm::linear` on the
 /// stored operands, whose values `linear_rows` reproduces bit for bit, so
 /// each result equals the separate projection (and its epilogue) for
 /// finite values; NaN results stay NaN. Packed weights take
@@ -422,10 +430,15 @@ pub(crate) fn projected_rows(
             return Ok(None);
         }
     }
+    let weight_dtype = projections
+        .first()
+        .map_or(dtype, |projection| projection.weight.as_ref().dtype());
     let in_class = |projection: &&RocmLinear| {
         let weight = projection.weight.as_ref();
         !weight.is_packed()
-            && weight.dtype() == dtype
+            && weight.dtype() == weight_dtype
+            && (weight_dtype == dtype
+                || reads_stored_weight(input.array(), weight.array(), context))
             && projection
                 .bias
                 .as_ref()

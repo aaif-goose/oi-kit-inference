@@ -58,7 +58,9 @@ impl Array {
 impl Gemm {
     /// The batched matrix product `a @ b` as a new contiguous array of shape
     /// `[broadcast batch..., m, n]`. Operands have rank 2 or more and one of
-    /// the dtypes in [`LINALG_DTYPES`].
+    /// the dtypes in [`LINALG_DTYPES`]; with an F32 `a`, `b` may also be F16
+    /// or BF16 where [`Gemm::takes_weight`] says so, and the result has the
+    /// values of the same product with `b` widened to F32.
     pub fn array_matmul(&self, stream: &Stream, a: &Array, b: &Array) -> Result<(Array, GemmPath)> {
         let shape = product_shape(a, b)?;
         let mut out = Array::empty_on(stream, a.dtype, &shape)?;
@@ -87,7 +89,9 @@ impl Gemm {
     /// The affine projection `input @ weightᵀ + bias` for `input`
     /// `[..., in]`, `weight` `[out, in]` and `bias` `[out]`, as a new
     /// contiguous `[..., out]` array. hipBLASLt adds the bias in its
-    /// epilogue, the fallback kernel in its store; either rounds once.
+    /// epilogue, the fallback kernel in its store; either rounds once. An
+    /// F32 input takes an F16 or BF16 weight as [`Gemm::array_matmul`]
+    /// takes such a `b`; the bias has the input's dtype.
     pub fn linear(
         &self,
         stream: &Stream,
@@ -150,7 +154,10 @@ impl Gemm {
                 dtype,
             });
         }
-        expect_dtype("matmul", dtype, b.dtype)?;
+        let mixed = b.dtype != dtype && crate::gemv::weight_supported(dtype, b.dtype);
+        if !mixed {
+            expect_dtype("matmul", dtype, b.dtype)?;
+        }
         expect_dtype("matmul", dtype, c.dtype)?;
         for array in [a, b, &*c].into_iter().chain(bias) {
             array.check_device(stream)?;
@@ -171,6 +178,11 @@ impl Gemm {
         )?;
         let rank = shape.len();
         let (m, n, k) = (shape[rank - 2], shape[rank - 1], a.shape()[a.rank() - 1]);
+        if mixed {
+            // Every policy that allows it runs the product in a
+            // matrix-vector kernel, below.
+            self.policy().mixed(m)?;
+        }
         if c.element_count() == 0 {
             return Ok((Completion::ready(), empty_path()));
         }
@@ -297,6 +309,7 @@ impl Gemm {
             };
             let problem = Problem {
                 dtype: c.dtype,
+                weight: b.dtype,
                 m,
                 n,
                 k,
@@ -430,8 +443,10 @@ fn merge_batch(shape: &[usize], layouts: &[Layout; 3]) -> (Vec<usize>, [Vec<i64>
     (dims, strides)
 }
 
-/// One projection of [`Gemm::linear_rows`]: an `[out, in]` weight and an
-/// optional `[out]` bias of the input's dtype.
+/// One projection of [`Gemm::linear_rows`]: an `[out, in]` weight of the
+/// input's dtype (or, for an F32 input, F16 or BF16; one weight dtype for
+/// every projection of a call) and an optional `[out]` bias of the input's
+/// dtype.
 #[derive(Clone, Copy, Debug)]
 pub struct RowProjection<'a> {
     pub weight: &'a Array,
@@ -513,7 +528,11 @@ impl Gemm {
                     rhs: weight.shape().to_vec(),
                 });
             }
-            expect_dtype("linear_rows", dtype, weight.dtype)?;
+            let first = projections[0].weight.dtype;
+            if weight.dtype != first || !crate::gemv::weight_supported(dtype, weight.dtype) {
+                expect_dtype("linear_rows", first, weight.dtype)?;
+                expect_dtype("linear_rows", dtype, weight.dtype)?;
+            }
             weight.check_device(stream)?;
             if let Some(bias) = projection.bias {
                 if bias.shape() != [weight.shape()[0]] {
@@ -591,6 +610,7 @@ impl Gemm {
                 let target = &targets[index.min(targets.len() - 1)];
                 Problem {
                     dtype,
+                    weight: rhs.dtype,
                     m: 1,
                     n: rhs.shape()[1],
                     k: inner,

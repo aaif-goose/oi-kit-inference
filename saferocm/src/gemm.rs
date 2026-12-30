@@ -86,6 +86,24 @@ impl GemmPolicy {
             Self::General | Self::HipBlasLtOnly | Self::FallbackOnly => Ok(false),
         }
     }
+
+    /// Checks that a product of F32 `A` and `C` with an F16 or BF16 `B` and
+    /// `m` rows on the left may run under this policy: only where the
+    /// policy runs the same product with an F32 `B` in a matrix-vector
+    /// kernel with `B` as the weight, that is with one row on the left
+    /// under `Auto`, `MatrixVectorOnly` and `MatrixVectorOrder`, and with
+    /// any rows under `MatrixVectorOrder`. Its result then has the values
+    /// of that product with `B` widened to F32.
+    pub(crate) fn mixed(self, m: usize) -> Result<()> {
+        match self {
+            Self::MatrixVectorOrder => Ok(()),
+            Self::Auto | Self::MatrixVectorOnly if m == 1 => Ok(()),
+            _ => Err(Error::InvalidArgument(format!(
+                "products with F16 or BF16 weights of F32 operands run only in a \
+                 matrix-vector kernel, which {self:?} does not use for {m} rows"
+            ))),
+        }
+    }
 }
 
 /// One operand of a [`Problem`]: element `(i, j)` of batch `z` lies at
@@ -112,10 +130,13 @@ pub(crate) struct Operand<'a> {
 /// `bias` holds `n` contiguous elements added to every row.
 /// A grouped matrix-vector epilogue may replace the ordinary output.
 /// For greedy selection `C` names a fresh candidate buffer whose size
-/// is checked by the epilogue. Its matrix layout is unused.
+/// is checked by the epilogue. Its matrix layout is unused. `A`, `C` and
+/// the bias have `dtype`; `B` has `weight`, which is `dtype` or, for an
+/// F32 product, F16 or BF16 (see [`GemmPolicy::mixed`]).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Problem<'a> {
     pub dtype: DType,
+    pub weight: DType,
     pub m: usize,
     pub n: usize,
     pub k: usize,
@@ -598,17 +619,33 @@ impl Gemm {
         &self.device
     }
 
+    /// Whether products of `rows` rows of `input` with a weight (`B`) of
+    /// dtype `weight` run under this policy: one dtype for both, or an F16
+    /// or BF16 weight of F32 rows, one row under `Auto`, `MatrixVectorOnly`
+    /// and `MatrixVectorOrder` and any rows under `MatrixVectorOrder`. Such
+    /// a product reads the stored weight and gives the values of the same
+    /// product with the weight widened to F32.
+    pub fn takes_weight(&self, input: DType, weight: DType, rows: usize) -> bool {
+        weight == input
+            || (crate::gemv::weight_supported(input, weight) && self.policy.mixed(rows).is_ok())
+    }
+
     /// Runs `problem` under the policy: the matrix-vector kernel for its
     /// class (`Auto`, `MatrixVectorOnly`, and one-row products under
     /// `MatrixVectorOrder`), the row-tiled kernel in its order for other
     /// products under `MatrixVectorOrder`, otherwise hipBLASLt for F32, F16
     /// and BF16 (with `Auto` and `General`, the fallback kernel when
-    /// hipBLASLt has no algorithm) and the fallback kernel for F64.
+    /// hipBLASLt has no algorithm) and the fallback kernel for F64. A
+    /// product with a weight of another dtype runs only where
+    /// [`GemmPolicy::mixed`] allows it.
     pub(crate) fn run(
         &self,
         stream: &Stream,
         problem: &Problem<'_>,
     ) -> Result<(Completion, GemmPath)> {
+        if problem.weight != problem.dtype {
+            self.policy.mixed(problem.m)?;
+        }
         if self.policy == GemmPolicy::MatrixVectorOrder && problem.m > 1 {
             let (completion, lanes) = crate::gemv::launch_rows(&self.device, stream, problem)?;
             return Ok((completion, GemmPath::MatrixVector { lanes }));
