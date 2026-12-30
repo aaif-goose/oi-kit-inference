@@ -3,11 +3,12 @@
 set -euo pipefail
 : "${VIRTUAL_ENV:?Activate a Python virtual environment first}"
 cd "$(dirname "$0")"
+install=(python -m pip install --require-hashes --only-binary=:all:)
+base=("${install[@]}")
 if [[ $(uname -s) == Linux ]]; then
-    python -m pip install --index-url https://download.pytorch.org/whl/cpu \
-        "$(grep '^torch==' requirements.txt)" "$(grep '^torchvision==' requirements.txt)"
+    base+=(--find-links https://download.pytorch.org/whl/cpu/torch/
+           --find-links https://download.pytorch.org/whl/cpu/torchvision/)
 fi
-python -m pip install -r requirements.txt
-python -m pip install --no-deps --upgrade --target "$VIRTUAL_ENV/nanbeige" \
-    transformers==4.48.3 tokenizers==0.21.4 huggingface-hub==0.36.0
+"${base[@]}" -r requirements.txt
+"${install[@]}" --no-deps --upgrade --target "$VIRTUAL_ENV/nanbeige" -r nanbeige.txt
 python publisher_sources.py

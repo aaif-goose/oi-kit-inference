@@ -1,0 +1,32 @@
+[project]
+name = "generated-checkpoint-references"
+version = "0.0.0"
+requires-python = ">=3.11"
+dependencies = [
+    "torch==2.16.0",
+    "torchvision==0.29.2",
+    "pillow==13.0.0",
+    "transformers==5.27.1",
+    "gguf==0.19.0",
+    "safetensors==0.8.0",
+    "scipy==1.16.3 ; python_version < '3.12'",
+    "scipy==1.18.1 ; python_version >= '3.12'",
+    "numpy==2.4.6 ; python_version < '3.12'",
+    "numpy==2.6.0 ; python_version >= '3.12'",
+    "einops==0.8.2",
+    "omegaconf==2.4.0",
+    "packaging==26.4",
+]
+
+[tool.uv]
+required-version = "==0.14.0"
+package = false
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu", marker = "sys_platform == 'linux'" }
+torchvision = { index = "pytorch-cpu", marker = "sys_platform == 'linux'" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true

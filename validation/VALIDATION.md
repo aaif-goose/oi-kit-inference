@@ -218,7 +218,7 @@ CPU with FP32 weights and activations, in evaluation mode with eager
 operators. [Package pins](generated_checkpoints/requirements.txt) and
 [verified source revisions](generated_checkpoints/publisher_sources.py)
 identify the implementations. Nanbeige uses an isolated Transformers 4.48.3
-installation. Other Transformers adapters use 5.27.0. Setup stages publisher
+installation. Other Transformers adapters use 5.27.1. Setup stages publisher
 files outside the checkout. The adapters check their SHA-256 digests before
 executing the verified source bytes. Strict loading checks named parameters
 against the supplied tensors, including aliases. When Transformers handles
@@ -931,7 +931,7 @@ both the planning and running commands.
 
 ```sh
 scores=$(mktemp -d)
-python3.12 -m venv "$scores/reference"
+python3.15 -m venv "$scores/reference"
 . "$scores/reference/bin/activate"
 bash validation/generated_checkpoints/setup.sh
 python3 validation/generated_checkpoints/plan.py --full --output "$scores/plan.json"
@@ -948,12 +948,19 @@ python3 validation/generated_checkpoints/report.py "$scores/results/results.json
   && test "$run_status" -eq 0
 ```
 
-CI uses Python 3.12. Linux x86-64 audio analysis requires AVX2, FMA and
+CI uses Python 3.15.3. Linux x86-64 audio analysis requires AVX2, FMA and
 `clang++` with C++17 support. Setup downloads the pinned CPU packages and
 hash-checked publisher sources into the virtual environment. The reference
 checks package versions before model execution. Case execution uses local files. When running the
 example directly, set `OI_REFERENCE_PYTHON` to the environment's Python
 executable or activate the environment first.
+
+The generated publisher uses [a CPU wheel lock](generated_checkpoints/requirements.txt)
+and [a Nanbeige overlay](generated_checkpoints/nanbeige.txt). Both require wheel
+hashes. The overlay shares the base installation except for its three pinned
+packages. The [project](generated_checkpoints/pyproject.toml) selects the
+PyTorch CPU index for Linux torch and torchvision only. To refresh either
+lock, run its header command with uv 0.14.0 from its directory.
 
 The runner repeats selection at HEAD and checks the entire plan, including
 inventory, selected IDs and case metadata. Regenerate the plan if a comparison
