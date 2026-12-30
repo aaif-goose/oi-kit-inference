@@ -7,9 +7,10 @@ use std::{
     path::Path,
 };
 
+use crate::tokenizer::TokenizerReader;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;
-use tokenizers::{
+use tokenizers_legacy::{
     decoders::byte_level::ByteLevel as ByteLevelDecoder,
     models::bpe::{Vocab, BPE},
     pre_tokenizers::{
@@ -312,7 +313,7 @@ fn build_prefixed_byte_bpe(
 }
 
 /// Loads the ranked byte vocabulary and reserved prefix from a Tekken asset.
-pub fn load_tekken(model_dir: &Path) -> Result<Tokenizer, Error> {
+pub fn load_tekken(model_dir: &Path) -> Result<TokenizerReader, Error> {
     #[derive(Deserialize)]
     struct Config {
         pattern: String,
@@ -414,12 +415,13 @@ pub fn load_tekken(model_dir: &Path) -> Result<Tokenizer, Error> {
         }
         ranked.ranges.push(start..ranked.bytes.len());
     }
-    build_prefixed_byte_bpe(
+    let tokenizer = build_prefixed_byte_bpe(
         &ranked,
         &file.config.pattern,
         MergePolicy::VocabularySplits,
         &prefix,
-    )
+    )?;
+    Ok(TokenizerReader::from_builder(tokenizer)?)
 }
 
 fn special_tokens(config_path: &Path, base_count: usize) -> Result<Vec<AddedToken>, Error> {
@@ -459,7 +461,7 @@ fn special_tokens(config_path: &Path, base_count: usize) -> Result<Vec<AddedToke
 
 /// Loads the official Kimi/K2 `tiktoken.model` and registers its complete
 /// contiguous reserved-token range without permitting partial registration.
-pub fn load_kimi_k2(model_dir: &Path) -> Result<Tokenizer, Error> {
+pub fn load_kimi_k2(model_dir: &Path) -> Result<TokenizerReader, Error> {
     let ranked = read_ranks(&model_dir.join("tiktoken.model"))?;
     let mut tokenizer = build_byte_bpe(&ranked, KIMI_K2_PATTERN, MergePolicy::RankedPair)?;
     let tokens = special_tokens(&model_dir.join("tokenizer_config.json"), ranked.len())?;
@@ -471,14 +473,14 @@ pub fn load_kimi_k2(model_dir: &Path) -> Result<Tokenizer, Error> {
             )));
         }
     }
-    Ok(tokenizer)
+    Ok(TokenizerReader::from_builder(tokenizer)?)
 }
 
 /// Reconstructs the published Muse Spark L4 byte-BPE tokenizer from
 /// `l4_200k_base` and `tokenizer_config.json`. Only the 1,818 declared added
 /// tokens are registered; unused model-output rows remain outside the vocabulary.
 /// Chat prompts supply their own BOS token, as in the published fast tokenizer.
-pub fn load_muse_spark(model_dir: &Path) -> Result<Tokenizer, Error> {
+pub fn load_muse_spark(model_dir: &Path) -> Result<TokenizerReader, Error> {
     let ranked = read_ranks(&model_dir.join("l4_200k_base"))?;
     if ranked.len() != 200_000 {
         return Err(tokenizer_error("Muse Spark requires 200000 base ranks"));
@@ -487,7 +489,7 @@ pub fn load_muse_spark(model_dir: &Path) -> Result<Tokenizer, Error> {
     let config: TokenizerConfig =
         serde_json::from_slice(&fs::read(model_dir.join("tokenizer_config.json"))?)?;
     register_complete_tokens(&mut tokenizer, config, 200_000, 1_818)?;
-    Ok(tokenizer)
+    Ok(TokenizerReader::from_builder(tokenizer)?)
 }
 
 fn register_complete_tokens(
@@ -559,8 +561,9 @@ mod tests {
         ] {
             let config =
                 serde_json::from_value(serde_json::json!({"added_tokens_decoder":added})).unwrap();
-            let mut tokenizer =
-                tokenizers::Tokenizer::new(tokenizers::models::wordlevel::WordLevel::default());
+            let mut tokenizer = tokenizers_legacy::Tokenizer::new(
+                tokenizers_legacy::models::wordlevel::WordLevel::default(),
+            );
             assert!(super::register_complete_tokens(&mut tokenizer, config, 0, 2).is_err());
             assert_eq!(tokenizer.get_vocab_size(true), 0);
         }

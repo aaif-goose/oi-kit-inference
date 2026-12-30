@@ -109,6 +109,10 @@
       "all": true
     },
     {
+      "prefix": "oi-kit-inference-text/src/tokenizer/",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-text/src/tokenizer.rs",
       "all": true
     },

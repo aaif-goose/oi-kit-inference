@@ -600,7 +600,7 @@ fn qwen_tool_generation_stops_at_eos_or_the_requested_call_limit() {
                         PreparedModel::new((), SessionCapabilities::default()),
                     )
                     .unwrap(),
-                    ChatTokenizer::from_tokenizer(tokenizer.clone()),
+                    ChatTokenizer::from_bytes(tokenizer.to_string(false).unwrap()).unwrap(),
                     LoadedTextModelConfig {
                         model_family: ModelKind::Qwen2,
                         effective_model_type: "qwen2".into(),
@@ -829,7 +829,7 @@ fn sparse_vocabulary_model_with_backend(
             PreparedModel::new((), SessionCapabilities::default()),
         )
         .unwrap(),
-        ChatTokenizer::from_tokenizer(tokenizer),
+        ChatTokenizer::from_bytes(tokenizer.to_string(false).unwrap()).unwrap(),
         LoadedTextModelConfig {
             model_family: ModelKind::Qwen2,
             effective_model_type: "qwen2".into(),
@@ -919,7 +919,7 @@ fn ordinary_generation_fails_if_no_mapped_id_is_executable() {
             PreparedModel::new((), SessionCapabilities::default()),
         )
         .unwrap(),
-        ChatTokenizer::from_tokenizer(Tokenizer::new(words)),
+        ChatTokenizer::from_bytes(Tokenizer::new(words).to_string(false).unwrap()).unwrap(),
         LoadedTextModelConfig {
             model_family: ModelKind::Qwen2,
             effective_model_type: "qwen2".into(),

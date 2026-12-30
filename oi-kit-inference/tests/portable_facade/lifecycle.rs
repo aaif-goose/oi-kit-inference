@@ -257,7 +257,7 @@ fn model() -> (LoadedModel<StatefulBackend, Session>, Rc<State>) {
             PreparedModel::new((), SessionCapabilities::default()),
         )
         .unwrap(),
-        ChatTokenizer::from_tokenizer(tokenizer),
+        ChatTokenizer::from_bytes(tokenizer.to_string(false).unwrap()).unwrap(),
         LoadedTextModelConfig {
             model_family: ModelKind::Qwen2,
             effective_model_type: "qwen2".into(),

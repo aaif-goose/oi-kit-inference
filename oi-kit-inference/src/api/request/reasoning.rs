@@ -233,7 +233,7 @@ pub(super) fn bind_generation_prompt(
         };
         let mut special_tokens = [None; 2];
         if channel.is_some() {
-            let added_tokens = tokenizer.get_added_tokens_decoder();
+            let special = tokenizer.special_tokens();
             for (slot, marker) in special_tokens
                 .iter_mut()
                 .zip([format.opening, format.closing])
@@ -245,7 +245,7 @@ pub(super) fn bind_generation_prompt(
                     if !profile.tool_required_structural_tokens.contains(&spelling) {
                         profile.tool_required_structural_tokens.push(spelling);
                     }
-                    if added_tokens.get(&ids[0]).is_some_and(|token| token.special) {
+                    if special.contains_key(&ids[0]) {
                         *slot = Some((marker, ids[0]));
                     }
                 }

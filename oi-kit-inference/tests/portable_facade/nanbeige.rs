@@ -11,7 +11,6 @@ const TOKENIZER: &str =
 type Calls = std::rc::Rc<std::cell::RefCell<BackendCalls>>;
 
 fn model() -> (LoadedModel<MockBackend, MockSession>, Calls) {
-    let tokenizer = Tokenizer::from_bytes(TOKENIZER).unwrap();
     let backend = MockBackend::default();
     let calls = backend.calls.clone();
     (
@@ -21,7 +20,7 @@ fn model() -> (LoadedModel<MockBackend, MockSession>, Calls) {
                 PreparedModel::new((), SessionCapabilities::default()),
             )
             .unwrap(),
-            ChatTokenizer::from_tokenizer(tokenizer),
+            ChatTokenizer::from_bytes(TOKENIZER).unwrap(),
             LoadedTextModelConfig {
                 model_family: ModelKind::Nanbeige,
                 effective_model_type: "nanbeige".into(),

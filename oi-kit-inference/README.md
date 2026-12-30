@@ -224,11 +224,13 @@ The facade and all backends require Rust 1.95.0 or newer.
 - `image`: image and video preprocessing and conversion in an enabled backend.
 - `audio`: audio preprocessing and conversion in an enabled backend.
 - `nccl`: NCCL distributed support; effective only with `mlx` and CUDA.
-- `onig`: Oniguruma tokenizer regular expressions; enabled by default.
-- `esaxx_fast`: fast SentencePiece-compatible tokenization; enabled by
-  default.
+- `onig` enables Oniguruma for the offset reader and tokenizer builders.
+- `esaxx_fast` enables fast suffix-array construction for the tokenizer builders.
 
-Portable tokenization always includes the pure-Rust `fancy-regex` engine.
+Both tokenizer features are enabled by default. Portable inference always
+includes the pure-Rust `fancy-regex` engine. `api::load_tokenizer` returns an
+immutable `api::TokenizerReader`. Use `reader.encode(text, false)?.get_ids()`
+to access the encoded IDs without inserting special tokens.
 
 ## Execution model
 

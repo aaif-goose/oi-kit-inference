@@ -21,6 +21,7 @@ pub mod realtime;
 mod request;
 pub(crate) mod tokenizer;
 
+pub use oi_kit_inference_text::tokenizer::{Encoding, TokenizerError, TokenizerReader};
 pub use request::{
     GenerationRequest, OutputMode, PreparedChatError, PreparedChatGenerationSettings,
     PreparedChatInput, PreparedChatSpeculativeBatchLane, PreparedChatSpeculativeBatchRequest,

@@ -19,8 +19,8 @@ no-default-features = true
 [features]
 default = ["onig", "esaxx_fast"]
 
-esaxx_fast = ["tokenizers/esaxx_fast"]
-onig = ["tokenizers/onig"]
+esaxx_fast = ["tokenizers-legacy/esaxx_fast"]
+onig = ["tokenizers-legacy/onig"]
 
 [lints]
 workspace = true
@@ -35,5 +35,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2.workspace = true
 thiserror = "2"
-tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
+tokenizers = { version = "1.0.1", features = ["regex"] }
+tokenizers-legacy = { package = "tokenizers", version = "0.23", default-features = false, features = ["fancy-regex"] }
 oi-kit-inference-gguf.workspace = true

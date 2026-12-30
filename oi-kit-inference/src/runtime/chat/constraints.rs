@@ -1275,7 +1275,7 @@ mod tests {
                     .map(|&marker| AddedToken::from(marker, special).normalized(false)),
             )
             .unwrap();
-        super::ChatTokenizer::from_tokenizer(tokenizer)
+        super::ChatTokenizer::from_bytes(tokenizer.to_string(false).unwrap()).unwrap()
     }
 
     #[test]
@@ -1407,12 +1407,10 @@ mod tests {
 
     #[test]
     fn nanbeige_atomic_opening_marker_activates_before_whitespace_and_forbids_early_eos() {
-        let tokenizer = super::ChatTokenizer::from_tokenizer(
-            tokenizers::Tokenizer::from_bytes(include_bytes!(
-                "../../../tests/fixtures/chat_templates/nanbeige4.2-0e137298-tokenizer.json"
-            ))
-            .unwrap(),
-        );
+        let tokenizer = super::ChatTokenizer::from_bytes(include_bytes!(
+            "../../../tests/fixtures/chat_templates/nanbeige4.2-0e137298-tokenizer.json"
+        ))
+        .unwrap();
         let eos = tokenizer.token_to_id("<|im_end|>").unwrap();
         let marker = tokenizer.token_to_id("<tool_call>").unwrap();
         let compiler = ConstraintCompiler::from_tokenizer(&tokenizer, &[eos]).unwrap();

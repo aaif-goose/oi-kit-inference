@@ -31,9 +31,9 @@ fn template(name: &str) -> &'static str {
 
 #[test]
 fn publisher_templates_match_python_jinja_exactly() {
-    let mut tokenizer = Tokenizer::from_tokenizer(tokenizers::Tokenizer::new(
-        tokenizers::models::wordlevel::WordLevel::default(),
-    ));
+    let mut tokenizer =
+        Tokenizer::from_bytes(br#"{"model":{"type":"WordLevel","vocab":{},"unk_token":"<unk>"}}"#)
+            .unwrap();
     for case in cases() {
         tokenizer.set_template_kwargs(case.template_defaults);
         let rendered = tokenizer

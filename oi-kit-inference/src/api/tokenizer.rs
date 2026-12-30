@@ -10,14 +10,13 @@ use oi_kit_inference_text::tokenizer::{
     ModelChatTemplate,
 };
 use serde_json::{Map, Value};
-use tokenizers::Tokenizer;
 
-use super::TextModelOptions;
+use super::{TextModelOptions, TokenizerReader};
 
 /// Derives model identity and the closed generation domain from the same
 /// canonical mapping, including holes and added/special tokens.
 pub(crate) fn generation_vocabulary(
-    tokenizer: &Tokenizer,
+    tokenizer: &TokenizerReader,
 ) -> ([u8; 32], oi_kit_inference_core::TokenFilter) {
     let (fingerprint, allowed) =
         oi_kit_inference_text::tokenizer::vocabulary_fingerprint_and_mask(tokenizer);
@@ -64,7 +63,7 @@ pub enum TextMetadataError {
 /// Loading from GGUF uses embedded tokenizer metadata. A sibling
 /// `tokenizer.json` remains a fallback for missing or unsupported embedded
 /// tokenizer formats.
-pub fn load_tokenizer(model_dir: impl AsRef<Path>) -> Result<Tokenizer, TextMetadataError> {
+pub fn load_tokenizer(model_dir: impl AsRef<Path>) -> Result<TokenizerReader, TextMetadataError> {
     let model_dir = model_dir.as_ref();
     if is_gguf_file(model_dir) {
         return Ok(load_gguf_tokenizer(model_dir)?.tokenizer);
@@ -76,14 +75,14 @@ pub fn load_tokenizer(model_dir: impl AsRef<Path>) -> Result<Tokenizer, TextMeta
 pub(super) fn load_tokenizer_for_kind(
     kind: ModelKind,
     model_dir: &Path,
-) -> Result<Tokenizer, TextMetadataError> {
+) -> Result<TokenizerReader, TextMetadataError> {
     load_tokenizer_for_model_type(kind.canonical_name(), model_dir)
 }
 
 pub(crate) fn load_tokenizer_for_model_type(
     model_type: &str,
     model_dir: &Path,
-) -> Result<Tokenizer, TextMetadataError> {
+) -> Result<TokenizerReader, TextMetadataError> {
     if is_gguf_file(model_dir) {
         return Ok(load_gguf_tokenizer(model_dir)?.tokenizer);
     }
@@ -94,7 +93,7 @@ pub(crate) fn load_tokenizer_for_model_type(
             let tokenizer = if spm.is_file() {
                 gguf_tokenizer::from_sentencepiece_bpe(&std::fs::read(spm)?)?
             } else if path.exists() {
-                Tokenizer::from_file(path)?
+                TokenizerReader::from_file(path)?
             } else {
                 oi_kit_inference_text::tiktoken::load_tekken(model_dir)?
             };
@@ -116,7 +115,7 @@ pub(crate) fn load_tokenizer_for_model_type(
         name if name == ModelKind::KimiLinear.canonical_name() => {
             let converted = model_dir.join("tokenizer.json");
             if converted.exists() {
-                Ok(Tokenizer::from_file(converted)?)
+                Ok(TokenizerReader::from_file(converted)?)
             } else {
                 oi_kit_inference_text::tiktoken::load_kimi_k2(model_dir)
                     .map_err(|error| TextMetadataError::TokenizerConfiguration(error.to_string()))
@@ -125,7 +124,7 @@ pub(crate) fn load_tokenizer_for_model_type(
         name if name == ModelKind::MuseSpark.canonical_name() => {
             let converted = model_dir.join("tokenizer.json");
             if converted.exists() {
-                Ok(Tokenizer::from_file(converted)?)
+                Ok(TokenizerReader::from_file(converted)?)
             } else {
                 oi_kit_inference_text::tiktoken::load_muse_spark(model_dir)
                     .map_err(|error| TextMetadataError::TokenizerConfiguration(error.to_string()))
@@ -134,7 +133,7 @@ pub(crate) fn load_tokenizer_for_model_type(
         name if name == ModelKind::Moshi.canonical_name() || name == ModelKind::VoiceChat.canonical_name() => Err(TextMetadataError::UnsupportedArchitecture(
             "Moshi-family models use a realtime tokenizer contract; load it outside the chat tokenizer API".into(),
         )),
-        _ => Ok(Tokenizer::from_file(model_dir.join("tokenizer.json"))?),
+        _ => Ok(TokenizerReader::from_file(model_dir.join("tokenizer.json"))?),
     }
 }
 
@@ -222,7 +221,7 @@ pub(crate) fn load_gguf_tokenizer_from_metadata(
         return Ok(embedded);
     }
     Ok(GgufTokenizer {
-        tokenizer: Tokenizer::from_file(sidecar_dir.join("tokenizer.json"))?,
+        tokenizer: TokenizerReader::from_file(sidecar_dir.join("tokenizer.json"))?,
         template_kwargs: load_tokenizer_template_kwargs(sidecar_dir)?,
     })
 }
@@ -236,9 +235,9 @@ fn embedded_gguf_tokenizer(
 
 pub(crate) fn load_optional_tokenizer_json(
     directory: &Path,
-) -> Result<Option<Tokenizer>, TextMetadataError> {
+) -> Result<Option<TokenizerReader>, TextMetadataError> {
     match std::fs::read(directory.join("tokenizer.json")) {
-        Ok(bytes) => Ok(Some(Tokenizer::from_bytes(bytes)?)),
+        Ok(bytes) => Ok(Some(TokenizerReader::from_bytes(bytes)?)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
@@ -248,7 +247,7 @@ pub(crate) fn load_optional_tokenizer_json(
 pub(crate) fn load_optional_gguf_tokenizer(
     sidecar_dir: &Path,
     metadata: &std::collections::HashMap<String, GgufMetadataValue>,
-) -> Result<Option<Tokenizer>, TextMetadataError> {
+) -> Result<Option<TokenizerReader>, TextMetadataError> {
     if let Some(embedded) = embedded_gguf_tokenizer(metadata)? {
         return Ok(Some(embedded.tokenizer));
     }
@@ -388,11 +387,11 @@ mod vocabulary_fingerprint_tests {
     use tokenizers::models::wordlevel::WordLevel;
     use tokenizers::AddedToken;
 
-    use super::Tokenizer;
+    use super::TokenizerReader;
     use oi_kit_inference_text::tokenizer::vocabulary_fingerprint;
 
-    fn tokenizer(tokens: &[&str]) -> Tokenizer {
-        let mut tokenizer = Tokenizer::new(WordLevel::default());
+    fn tokenizer(tokens: &[&str]) -> TokenizerReader {
+        let mut tokenizer = tokenizers::Tokenizer::new(WordLevel::default());
         tokenizer
             .add_tokens(
                 tokens
@@ -401,7 +400,7 @@ mod vocabulary_fingerprint_tests {
                     .collect::<Vec<_>>(),
             )
             .unwrap();
-        tokenizer
+        TokenizerReader::from_bytes(tokenizer.to_string(false).unwrap()).unwrap()
     }
 
     #[test]

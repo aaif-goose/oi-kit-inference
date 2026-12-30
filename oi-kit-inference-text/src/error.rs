@@ -37,7 +37,7 @@ pub enum Error {
 
     /// The Hugging Face tokenizer could not encode input or be constructed.
     #[error(transparent)]
-    Encode(#[from] tokenizers::tokenizer::Error),
+    Encode(#[from] crate::tokenizer::TokenizerError),
 
     /// JSON serialization of template inputs failed.
     #[error(transparent)]

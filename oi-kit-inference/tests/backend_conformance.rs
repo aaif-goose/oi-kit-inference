@@ -3259,7 +3259,7 @@ fn assert_prepared_generation_and_speculative_conformance() {
         .unwrap();
     tokenizer.with_decoder(Some(ByteLevel::default()));
     let eos_token_id = tokenizer.token_to_id("<|im_end|>").unwrap();
-    let mut tokenizer = ChatTokenizer::from_tokenizer(tokenizer);
+    let mut tokenizer = ChatTokenizer::from_bytes(tokenizer.to_string(false).unwrap()).unwrap();
     tokenizer.set_template_kwargs(serde_json::Map::from_iter([(
         "bos_token".into(),
         serde_json::json!("<|begin_of_text|>"),
@@ -3567,12 +3567,7 @@ fn unicode_model_with_template(
     )
 }
 
-fn unicode_model_with_runtime(
-    first: Option<u32>,
-    vocabulary_size: u32,
-    template: &str,
-    runtime: ModelRuntime<MockBackend, MockSession>,
-) -> LoadedModel<MockBackend, MockSession> {
+fn unicode_tokenizer(first: Option<u32>, vocabulary_size: u32) -> Tokenizer {
     let mut vocabulary: std::collections::HashMap<String, u32> =
         std::iter::once(("[UNK]".into(), 0))
             .chain((0..vocabulary_size).map(|i| (format!("ordinary_{i}"), i + 1)))
@@ -3594,10 +3589,20 @@ fn unicode_model_with_runtime(
     tokenizer
         .add_special_tokens([AddedToken::from("<|im_end|>", true).normalized(false)])
         .unwrap();
+    tokenizer
+}
+
+fn unicode_model_with_runtime(
+    first: Option<u32>,
+    vocabulary_size: u32,
+    template: &str,
+    runtime: ModelRuntime<MockBackend, MockSession>,
+) -> LoadedModel<MockBackend, MockSession> {
+    let tokenizer = unicode_tokenizer(first, vocabulary_size);
     let eos = tokenizer.token_to_id("<|im_end|>").unwrap();
     LoadedModel::from_runtime(
         runtime,
-        ChatTokenizer::from_tokenizer(tokenizer),
+        ChatTokenizer::from_bytes(tokenizer.to_string(false).unwrap()).unwrap(),
         LoadedTextModelConfig {
             model_family: ModelKind::Qwen2,
             effective_model_type: "qwen2".into(),

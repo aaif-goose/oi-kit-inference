@@ -3,9 +3,9 @@ use serde_json::json;
 
 #[test]
 fn released_nanbeige_template_renders_messages_and_thinking_toggle() {
-    let mut tokenizer = Tokenizer::from_tokenizer(tokenizers::Tokenizer::new(
-        tokenizers::models::wordlevel::WordLevel::default(),
-    ));
+    let mut tokenizer =
+        Tokenizer::from_bytes(br#"{"model":{"type":"WordLevel","vocab":{},"unk_token":"<unk>"}}"#)
+            .unwrap();
     let template = include_str!("fixtures/nanbeige/chat_template.jinja");
     for thinking in [true, false] {
         let kwargs = serde_json::Map::from_iter([("enable_thinking".into(), thinking.into())]);

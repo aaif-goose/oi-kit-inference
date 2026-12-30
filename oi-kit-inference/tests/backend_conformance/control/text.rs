@@ -511,20 +511,18 @@ fn text_admission_never_discards_requested_tools_or_explicit_thinking() {
 
 #[test]
 fn text_sampling_and_forcing_exclude_sparse_and_padded_ids() {
-    let base = unicode_model_with_template(None, 64, TEMPLATE);
-    let mut value: serde_json::Value =
-        serde_json::from_str(&base.tokenizer().to_string(false).unwrap()).unwrap();
+    let mut value: serde_json::Value = serde_json::to_value(unicode_tokenizer(None, 64)).unwrap();
     let vocab = value["model"]["vocab"].as_object_mut().unwrap();
     vocab.remove("ordinary_1"); // Hole at ID 2.
     vocab.insert("<|im_end|>".into(), serde_json::json!(65));
-    let tokenizer = Tokenizer::from_bytes(serde_json::to_vec(&value).unwrap()).unwrap();
+    let tokenizer = ChatTokenizer::from_bytes(serde_json::to_vec(&value).unwrap()).unwrap();
     let mut model = LoadedModel::from_runtime(
         ModelRuntime::install::<MockSession>(
             MockBackend,
             fixture_prepared_model(Default::default()),
         )
         .unwrap(),
-        ChatTokenizer::from_tokenizer(tokenizer),
+        tokenizer,
         LoadedTextModelConfig {
             model_family: ModelKind::Qwen2,
             effective_model_type: "qwen2".into(),
@@ -573,9 +571,7 @@ fn text_sampling_and_forcing_exclude_sparse_and_padded_ids() {
 
 #[test]
 fn text_skips_non_eos_special_tokens_and_delivers_protocol_like_text_literally() {
-    let base = unicode_model_with_template(None, 64, TEMPLATE);
-    let mut value: serde_json::Value =
-        serde_json::from_str(&base.tokenizer().to_string(false).unwrap()).unwrap();
+    let mut value: serde_json::Value = serde_json::to_value(unicode_tokenizer(None, 64)).unwrap();
     let vocab = value["model"]["vocab"].as_object_mut().unwrap();
     for (id, token) in [(1, "<think>literal"), (2, "<tool_call>"), (3, "<hidden>")] {
         vocab.remove(&format!("ordinary_{}", id - 1));
@@ -592,7 +588,7 @@ fn text_skips_non_eos_special_tokens_and_delivers_protocol_like_text_literally()
             fixture_prepared_model(Default::default()),
         )
         .unwrap(),
-        ChatTokenizer::from_tokenizer(tokenizer),
+        ChatTokenizer::from_bytes(tokenizer.to_string(false).unwrap()).unwrap(),
         LoadedTextModelConfig {
             model_family: ModelKind::Qwen2,
             effective_model_type: "qwen2".into(),
