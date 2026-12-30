@@ -50,10 +50,18 @@ impl TokenizerReader {
 
     /// Loads a Hugging Face tokenizer JSON document.
     pub fn from_bytes(bytes: impl AsRef<[u8]>) -> Result<Self, TokenizerError> {
-        Ok(Self {
-            tokenizer: tokenizers::from_bytes(bytes)?,
+        tokenizers::from_bytes(bytes).map(Self::new)
+    }
+
+    pub(crate) fn from_canonical_json(json: &str) -> Result<Self, TokenizerError> {
+        tokenizers::from_json(json).map(Self::new)
+    }
+
+    fn new(tokenizer: tokenizers::Tokenizer) -> Self {
+        Self {
+            tokenizer,
             bounds: OnceLock::new(),
-        })
+        }
     }
 
     // The rank and GGUF importers build mutable pipelines. Freeze their final

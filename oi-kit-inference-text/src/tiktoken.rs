@@ -7,22 +7,11 @@ use std::{
     path::Path,
 };
 
+use crate::config::{AddedToken, Bpe, Config};
+use crate::error::Error;
 use crate::tokenizer::TokenizerReader;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;
-use tokenizers_legacy::{
-    decoders::byte_level::ByteLevel as ByteLevelDecoder,
-    models::bpe::{Vocab, BPE},
-    pre_tokenizers::{
-        byte_level::ByteLevel,
-        sequence::Sequence,
-        split::{Split, SplitPattern},
-        PreTokenizerWrapper,
-    },
-    AddedToken, SplitDelimiterBehavior, Tokenizer,
-};
-
-use crate::error::Error;
 
 /// Official Kimi/K2 Unicode- and Han-aware pre-tokenization expression.
 pub(crate) const KIMI_K2_PATTERN: &str = concat!(
@@ -200,20 +189,12 @@ fn ranked_split(
     (boundaries.len() == 3).then(|| boundaries[1])
 }
 
-fn build_byte_bpe(
-    ranked: &RankedTokens,
-    pattern: &str,
-    policy: MergePolicy,
-) -> Result<Tokenizer, Error> {
-    build_prefixed_byte_bpe(ranked, pattern, policy, &[])
-}
-
-fn build_prefixed_byte_bpe(
+fn byte_bpe(
     ranked: &RankedTokens,
     pattern: &str,
     policy: MergePolicy,
     prefix: &[String],
-) -> Result<Tokenizer, Error> {
+) -> Result<Config, Error> {
     let encoder = byte_encoder();
     let ranks = ranked
         .iter()
@@ -236,7 +217,7 @@ fn build_prefixed_byte_bpe(
                     .map_err(|_| tokenizer_error("vocabulary exceeds u32 token IDs"))?,
             ))
         })
-        .collect::<Result<Vocab, Error>>()?;
+        .collect::<Result<HashMap<_, _>, Error>>()?;
     for (id, name) in prefix.iter().enumerate() {
         if name.is_empty() || vocab.insert(name.clone(), id as u32).is_some() {
             return Err(tokenizer_error(
@@ -286,30 +267,21 @@ fn build_prefixed_byte_bpe(
             merges
         }
     };
-    let mut tokenizer = Tokenizer::new(
-        BPE::builder()
-            .vocab_and_merges(vocab, merges)
-            .ignore_merges(matches!(policy, MergePolicy::VocabularySplits))
-            .build()?,
+    let mut config = Config::byte_bpe(
+        Bpe {
+            vocab,
+            merges,
+            ignore_merges: matches!(policy, MergePolicy::VocabularySplits),
+            ..Default::default()
+        },
+        pattern,
     );
-    tokenizer.with_pre_tokenizer(Some(Sequence::new(vec![
-        PreTokenizerWrapper::Split(Split::new(
-            SplitPattern::Regex(pattern.into()),
-            SplitDelimiterBehavior::Isolated,
-            false,
-        )?),
-        PreTokenizerWrapper::ByteLevel(ByteLevel::new(false, false, false)),
-    ])));
-    tokenizer.with_decoder(Some(ByteLevelDecoder::new(false, false, true)));
-    if !prefix.is_empty() {
-        tokenizer.add_special_tokens(
-            prefix
-                .iter()
-                .map(|name| AddedToken::from(name.clone(), true))
-                .collect::<Vec<_>>(),
-        )?;
-    }
-    Ok(tokenizer)
+    config.added_tokens = prefix
+        .iter()
+        .enumerate()
+        .map(|(id, name)| AddedToken::special(id as u32, name.clone()))
+        .collect();
+    Ok(config)
 }
 
 /// Loads the ranked byte vocabulary and reserved prefix from a Tekken asset.
@@ -415,13 +387,13 @@ pub fn load_tekken(model_dir: &Path) -> Result<TokenizerReader, Error> {
         }
         ranked.ranges.push(start..ranked.bytes.len());
     }
-    let tokenizer = build_prefixed_byte_bpe(
+    byte_bpe(
         &ranked,
         &file.config.pattern,
         MergePolicy::VocabularySplits,
         &prefix,
-    )?;
-    Ok(TokenizerReader::from_builder(tokenizer)?)
+    )?
+    .load()
 }
 
 fn special_tokens(config_path: &Path, base_count: usize) -> Result<Vec<AddedToken>, Error> {
@@ -445,35 +417,27 @@ fn special_tokens(config_path: &Path, base_count: usize) -> Result<Vec<AddedToke
             Ok((id, token.content))
         })
         .collect::<Result<HashMap<_, _>, Error>>()?;
-    Ok((base_count..end)
+    (base_count..end)
         .map(|id| {
-            AddedToken::from(
-                configured
-                    .get(&id)
-                    .cloned()
-                    .unwrap_or_else(|| format!("<|reserved_token_{id}|>")),
-                true,
-            )
-            .normalized(false)
+            let name = configured
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| format!("<|reserved_token_{id}|>"));
+            Ok(AddedToken::special(
+                u32::try_from(id).map_err(|_| tokenizer_error("special-token ID exceeds u32"))?,
+                name,
+            ))
         })
-        .collect())
+        .collect()
 }
 
 /// Loads the official Kimi/K2 `tiktoken.model` and registers its complete
 /// contiguous reserved-token range without permitting partial registration.
 pub fn load_kimi_k2(model_dir: &Path) -> Result<TokenizerReader, Error> {
     let ranked = read_ranks(&model_dir.join("tiktoken.model"))?;
-    let mut tokenizer = build_byte_bpe(&ranked, KIMI_K2_PATTERN, MergePolicy::RankedPair)?;
-    let tokens = special_tokens(&model_dir.join("tokenizer_config.json"), ranked.len())?;
-    tokenizer.add_special_tokens(tokens)?;
-    for id in ranked.len()..ranked.len() + 258 {
-        if tokenizer.id_to_token(id as u32).is_none() {
-            return Err(tokenizer_error(format!(
-                "special token {id} was not registered atomically"
-            )));
-        }
-    }
-    Ok(TokenizerReader::from_builder(tokenizer)?)
+    let mut config = byte_bpe(&ranked, KIMI_K2_PATTERN, MergePolicy::RankedPair, &[])?;
+    config.added_tokens = special_tokens(&model_dir.join("tokenizer_config.json"), ranked.len())?;
+    config.load()
 }
 
 /// Reconstructs the published Muse Spark L4 byte-BPE tokenizer from
@@ -485,19 +449,18 @@ pub fn load_muse_spark(model_dir: &Path) -> Result<TokenizerReader, Error> {
     if ranked.len() != 200_000 {
         return Err(tokenizer_error("Muse Spark requires 200000 base ranks"));
     }
-    let mut tokenizer = build_byte_bpe(&ranked, LLAMA4_PATTERN, MergePolicy::VocabularySplits)?;
     let config: TokenizerConfig =
         serde_json::from_slice(&fs::read(model_dir.join("tokenizer_config.json"))?)?;
-    register_complete_tokens(&mut tokenizer, config, 200_000, 1_818)?;
-    Ok(TokenizerReader::from_builder(tokenizer)?)
+    let mut tokenizer = byte_bpe(&ranked, LLAMA4_PATTERN, MergePolicy::VocabularySplits, &[])?;
+    tokenizer.added_tokens = complete_tokens(config, 200_000, 1_818)?;
+    tokenizer.load()
 }
 
-fn register_complete_tokens(
-    tokenizer: &mut Tokenizer,
+fn complete_tokens(
     config: TokenizerConfig,
     base_count: u32,
     count: u32,
-) -> Result<(), Error> {
+) -> Result<Vec<AddedToken>, Error> {
     let end = base_count + count;
     let mut configured = std::collections::BTreeMap::new();
     let mut contents = HashSet::new();
@@ -518,32 +481,21 @@ fn register_complete_tokens(
                 "added-token flags at {id} differ from the Muse Spark contract"
             )));
         }
-        if token.content.is_empty()
-            || !contents.insert(token.content.clone())
-            || tokenizer.token_to_id(&token.content).is_some()
-        {
+        if token.content.is_empty() || !contents.insert(token.content.clone()) {
             return Err(tokenizer_error(format!(
                 "duplicate or empty added token at {id}"
             )));
         }
         configured.insert(id, token.content);
     }
-    let tokens = (base_count..end)
+    (base_count..end)
         .map(|id| {
             configured
-                .get(&id)
-                .cloned()
-                .map(|token| AddedToken::from(token, true).normalized(false))
+                .remove(&id)
+                .map(|token| AddedToken::special(id, token))
                 .ok_or_else(|| tokenizer_error(format!("missing added-token ID {id}")))
         })
-        .collect::<Result<Vec<_>, _>>()?;
-    tokenizer.add_special_tokens(tokens)?;
-    for (id, token) in configured {
-        if tokenizer.token_to_id(&token) != Some(id) {
-            return Err(tokenizer_error(format!("added-token ID {id} was remapped")));
-        }
-    }
-    Ok(())
+        .collect()
 }
 
 #[cfg(test)]
@@ -561,11 +513,7 @@ mod tests {
         ] {
             let config =
                 serde_json::from_value(serde_json::json!({"added_tokens_decoder":added})).unwrap();
-            let mut tokenizer = tokenizers_legacy::Tokenizer::new(
-                tokenizers_legacy::models::wordlevel::WordLevel::default(),
-            );
-            assert!(super::register_complete_tokens(&mut tokenizer, config, 0, 2).is_err());
-            assert_eq!(tokenizer.get_vocab_size(true), 0);
+            assert!(super::complete_tokens(config, 0, 2).is_err());
         }
     }
 
