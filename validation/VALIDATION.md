@@ -15,7 +15,7 @@ The text-checkpoint path uses three artifacts:
    backends and modalities.
 
 Install the shared runner in a clean Python 3.15.3 environment. Its wheel lock
-selects PyTorch 2.15.0. Family validation records specify their own reference
+selects PyTorch 2.16.0. Family validation records specify their own reference
 versions when reproducing published scores.
 
 ```bash
@@ -1134,16 +1134,16 @@ compiles the installed CUDA, CuTe, and CUTLASS headers with NVRTC. At runtime,
 `MLX_CUDA_JIT_INCLUDE_DIRS` gives MLX explicit header roots instead of relying
 on the executable's installed location.
 
-The image targets CUDA 13.2.2 with the PyTorch 2.15.0 and torchvision 0.29.2
-CUDA 13.2 wheels. It uses Transformers 5.27.0 and Hugging Face Hub 2.7.0.
+The image targets CUDA 13.2.2 with the PyTorch 2.16.0 and torchvision 0.29.2
+CUDA 13.2 wheels. It uses Transformers 5.27.1 and Hugging Face Hub 2.8.0.
 BuildKit resolves the Dockerfile frontend and all base images by digest.
 The publish workflow checks the Buildx binary hash and pins the BuildKit daemon
 and SBOM generator by image digest. Both Ubuntu stages install from the signed
-2026-12-11 archive snapshot. The builder verifies the SHA-256 of each NVIDIA
-package, including cuDNN 9.26.0.51 to match PyTorch. Pip checks wheel hashes before installing CMake and the Python runtime dependencies.
+2026-12-29 archive snapshot. The builder verifies the SHA-256 of each NVIDIA
+package, including cuDNN 9.28.1.4 to match PyTorch. Pip checks wheel hashes before installing CMake and the Python runtime dependencies.
 
 ```text
-ghcr.io/aaif-goose/oi-kit-inference-validation:cuda13.2.2-rust1.100.1-torch2.15.0-v1
+ghcr.io/aaif-goose/oi-kit-inference-validation:cuda13.2.2-rust1.101.0-torch2.16.0-v1
 ```
 
 After publication, run it on a host with the NVIDIA Container Toolkit, mounting checkpoints and
@@ -1155,7 +1155,7 @@ the R595 driver branch. [CUDA driver compatibility](https://docs.nvidia.com/cuda
 docker run --rm --gpus all \
   -v "$PWD/models:/models:ro" \
   -v "$PWD/validation/results:/data/results" \
-  ghcr.io/aaif-goose/oi-kit-inference-validation:cuda13.2.2-rust1.100.1-torch2.15.0-v1 \
+  ghcr.io/aaif-goose/oi-kit-inference-validation:cuda13.2.2-rust1.101.0-torch2.16.0-v1 \
   checkpoint_probe --help
 ```
 

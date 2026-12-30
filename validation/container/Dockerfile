@@ -1,9 +1,9 @@
 # syntax=docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 
 # Rust is mounted into the build step and is not retained in the final image.
-FROM docker.io/library/rust:1.100.1-bookworm@sha256:544d4010f765adba2f996d292a7c7e17ba6e980e9e55752568d861fa292bd601 AS rust-toolchain
+FROM docker.io/library/rust:1.101.0-bookworm@sha256:2c873f08f668851095c2df73442a1a3097ba696d5a3ad46b05b52b69cf6b2e19 AS rust-toolchain
 
-FROM docker.io/library/ubuntu:22.04@sha256:b682e31336cc8e0a73ed91ab32b7a95e32591c5ff09994490a20accf9b3600f9 AS checkpoint-probe-builder
+FROM docker.io/library/ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f AS checkpoint-probe-builder
 
 COPY --from=rust-toolchain /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 
@@ -30,11 +30,11 @@ RUN --mount=type=bind,from=rust-toolchain,source=/usr/local/cargo/bin,target=/op
     set -eux; \
     export PATH="/opt/rust/bin:${PATH}"; \
     export RUSTUP_HOME=/opt/rustup; \
-    export RUSTUP_TOOLCHAIN=1.100.1-x86_64-unknown-linux-gnu; \
+    export RUSTUP_TOOLCHAIN=1.101.0-x86_64-unknown-linux-gnu; \
     export CARGO_HOME=/tmp/oi-kit-inference-cargo; \
     export CARGO_TARGET_DIR=/tmp/oi-kit-inference-target; \
     cd /src; \
-    rustc --version | grep -F 'rustc 1.100.1'; \
+    rustc --version | grep -F 'rustc 1.101.0'; \
     cargo build --locked --release \
         -p oi-kit-inference \
         --no-default-features \
@@ -79,11 +79,11 @@ RUN --mount=type=bind,from=rust-toolchain,source=/usr/local/cargo/bin,target=/op
 
 # The Ubuntu 24.04 runtime supplies CPython 3.12. The locked PyTorch wheels
 # supply the CUDA 13.2 math libraries, cuDNN and NVRTC.
-FROM docker.io/library/ubuntu:24.04@sha256:b7521181b30c566b297c6b60a0a59124213353c05552c67c76285ffef2866486
+FROM docker.io/library/ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
 
 ARG BUILD_DATE=unknown
 ARG VCS_REF=unknown
-ARG IMAGE_VERSION=cuda13.2.2-rust1.100.1-torch2.15.0-v1
+ARG IMAGE_VERSION=cuda13.2.2-rust1.101.0-torch2.16.0-v1
 
 LABEL org.opencontainers.image.title="oi-kit-inference CUDA checkpoint validation" \
       org.opencontainers.image.description="Pinned CUDA environment for oi-kit-inference checkpoint correctness and performance probes" \
@@ -149,7 +149,7 @@ RUN set -eux; \
     rm /tmp/checkpoint-probe.ldd; \
     python -m unittest validation.test_checkpoint_validation -q; \
     python -m unittest discover -s /opt/oi-kit-inference/validation -p 'test_projection_baseline.py' -q; \
-    python -c 'import torch, torchvision, transformers; assert torch.__version__ == "2.15.0+cu132"; assert torchvision.__version__ == "0.29.2+cu132"; assert torch.version.cuda == "13.2"; assert transformers.__version__ == "5.27.0"'
+    python -c 'import torch, torchvision, transformers; assert torch.__version__ == "2.16.0+cu132"; assert torchvision.__version__ == "0.29.2+cu132"; assert torch.version.cuda == "13.2"; assert transformers.__version__ == "5.27.1"'
 
 WORKDIR /workspace
 CMD ["/bin/bash"]

@@ -148,7 +148,7 @@ jobs:
       - uses: ./.github/actions/build-cache
         id: cache
         with:
-          variant: cuda13.2.2-cudnn9.26.0.51-nccl2.30.4-sm80
+          variant: cuda13.2.2-cudnn9.28.1.4-nccl2.30.4-sm80
       - name: Build the native CUDA library
         run: cargo build --locked -vv -j 1 -p safemlx-sys --no-default-features --features nccl
       - uses: ./.github/actions/save-native-cache

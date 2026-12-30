@@ -1,6 +1,6 @@
 -c cuda-constraints.txt
-transformers==5.27.0
+transformers==5.27.1
 accelerate==1.16.0
-huggingface-hub==2.7.0
-PyYAML==6.0.4
+huggingface-hub==2.8.0
+PyYAML==6.0.5
 safetensors==0.8.0

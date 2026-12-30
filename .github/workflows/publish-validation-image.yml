@@ -31,7 +31,7 @@ concurrency:
 
 env:
   IMAGE: ghcr.io/aaif-goose/oi-kit-inference-validation
-  VERSION_TAG: cuda13.2.2-rust1.100.1-torch2.15.0-v1
+  VERSION_TAG: cuda13.2.2-rust1.101.0-torch2.16.0-v1
 
 jobs:
   build-and-publish:
