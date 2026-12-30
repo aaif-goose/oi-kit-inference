@@ -4,6 +4,23 @@ This file records consumer-facing compatibility changes and Git lineage notices.
 Workspace crates have independent release versions; see the
 [release guide](doc/releasing.md) for package release records.
 
+## Optional media and default drafting from backend facts
+
+Composite Qwen3.5 and Qwen3.8 SafeTensors releases load their text model when
+media execution is disabled, and under the default media request on backends
+without the required media mechanisms; both cases previously failed. The text
+model reads the original shards in place and never materializes or forecasts the
+vision tower. Required media requests are unchanged.
+
+A direct load with default drafting installs an embedded prediction head only
+when the backend reports the speculative mechanisms it needs, and otherwise
+loads the target alone instead of failing. This changes direct default loads of
+Qwen3.5/Qwen3-Next, DeepSeek-V3/R1, GLM-4.7-Flash, DeepSeek-V4, Inkling and
+Nemotron-H checkpoints with an embedded head on backends without those
+mechanisms, such as ROCm. Qwen4 still never installs its head by default.
+Explicit embedded drafting still fails with a typed error when unsupported.
+[Optional media components](doc/model-loading.md#optional-media-components)
+
 ## Independent text generation requests (breaking)
 
 `LoadedModel::generate_tokens` and `PlannedModel::generate` take a complete
