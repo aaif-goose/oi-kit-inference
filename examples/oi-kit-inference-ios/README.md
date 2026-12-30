@@ -6,7 +6,7 @@ oi-kit-inference generation to the screen.
 
 Bootstrap verifies the SHA-256 of the XcodeGen 2.49.1 release bundle and uses
 it to generate the Xcode project from `project.yml`. The app uses
-[Swift Hugging Face 1.0.2](https://github.com/huggingface/swift-huggingface/releases/tag/1.0.2)
+[Swift Hugging Face 1.0.3](https://github.com/huggingface/swift-huggingface/releases/tag/1.0.3)
 for resumable snapshot downloads and the Hugging Face cache layout. The project
 spec pins the package commit. XcodeGen copies the checked-in
 [`Package.resolved`](Package.resolved) into the generated workspace, and
@@ -17,9 +17,9 @@ optional Xet trait disabled.
 
 | Tool | Required version |
 | --- | --- |
-| Xcode | 27.2, build `27B52`, selected via `xcode-select` or `DEVELOPER_DIR` |
-| Xcode Metal Toolchain | Apple Metal 32023.922, compiler build `metalfe-32023.922.4` |
-| CMake | 4.5.1 |
+| Xcode | 27.3, build `27C47`, selected via `xcode-select` or `DEVELOPER_DIR` |
+| Xcode Metal Toolchain | Apple Metal 32023.928, compiler build `metalfe-32023.928.1` |
+| CMake | 4.5.2 |
 | Rust | The workspace [toolchain](../../rust-toolchain.toml), with the `aarch64-apple-ios` target |
 
 Install the Metal component for the selected Xcode with

@@ -3,7 +3,7 @@ options:
   bundleIdPrefix: com.example
   deploymentTarget:
     iOS: "17.0"
-  xcodeVersion: "27.2"
+  xcodeVersion: "27.3"
   preGenCommand: ./scripts/check-toolchain.sh
   postGenCommand: >-
     lockdir=OiKitInferenceDemo.xcodeproj/project.xcworkspace/xcshareddata/swiftpm &&
@@ -13,7 +13,7 @@ options:
 packages:
   HuggingFace:
     url: https://github.com/huggingface/swift-huggingface.git
-    revision: 4937896c2202083ddeb7af4396ab6be909c5b572 # 1.0.2
+    revision: 8a7e49cd3b2f2b2396155a9109f20ced07dca741 # 1.0.3
 
 targets:
   OiKitInferenceDemo:
