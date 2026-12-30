@@ -22,13 +22,16 @@ versions when reproducing published scores.
 python -m pip install --require-hashes --only-binary=:all: -r validation/requirements.txt
 ```
 
-The family references use uv 0.13.14 and a lock for Apple Silicon and Linux
+The family references use uv 0.14.0 and a lock for Apple Silicon and Linux
 x86-64 in
 [reference-environments](reference-environments/pyproject.toml). Select the
 group for the recorded comparison. For example, the following environment
 runs the Gemma 2 fixtures with Transformers 4.48.3. Other groups cover GLM-4.7-Flash, Phi-4,
 LFM3, Muse Spark, component and prefill validation, Qwen3.5 MLX, DiffusionGemma
 and both Inkling references. Muse Spark requires Python 3.11.
+The `moshi-mlx` group supplies the native Moshi fixture exporter on Apple
+silicon with Python 3.12. The `shieldstral` group supplies Mistral Common
+with image support for Python 3.13.
 
 ```sh
 UV_PROJECT_ENVIRONMENT=/tmp/gemma2-reference uv sync --locked --project validation/reference-environments --only-group gemma2 --python 3.11.18

@@ -58,9 +58,15 @@ question determines what a positive result means.
 
 ## Released checkpoint acceptance
 
-CPU FP32 eager references use the [pinned Python environment](../validation/generated_checkpoints/requirements.txt)
-with `mistral-common[image]==1.13.1`. All 458 official parameters match
-byte for byte across layouts after name and rotary transforms. The GGUF
+The [locked reference environment](../validation/reference-environments/pyproject.toml)
+for CPU FP32 eager execution includes `mistral-common[image]==1.13.1`.
+
+```sh
+UV_PROJECT_ENVIRONMENT=/tmp/shieldstral-reference uv sync --locked --project validation/reference-environments --only-group shieldstral --python 3.13
+```
+
+All 458 official parameters match byte for byte across layouts after name
+and rotary transforms. The GGUF
 reference decodes the exact pinned language and projector files.
 
 | MLX Metal layout | Text max relative L2 | Two images max relative L2 | Largest absolute decision score error |
