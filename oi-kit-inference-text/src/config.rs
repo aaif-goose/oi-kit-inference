@@ -27,6 +27,11 @@ pub(crate) struct Config {
 pub(crate) enum Model {
     #[serde(rename = "BPE")]
     Bpe(Bpe),
+    Unigram {
+        vocab: Vec<(String, f64)>,
+        unk_id: Option<usize>,
+        byte_fallback: bool,
+    },
 }
 
 #[derive(Default, Serialize)]
@@ -54,13 +59,17 @@ pub(crate) struct AddedToken {
 
 impl AddedToken {
     pub fn special(id: u32, content: String) -> Self {
+        Self::new(id, content, true, false)
+    }
+
+    pub fn new(id: u32, content: String, special: bool, strip: bool) -> Self {
         Self {
             id,
             content,
-            special: true,
+            special,
             single_word: false,
-            lstrip: false,
-            rstrip: false,
+            lstrip: strip,
+            rstrip: strip,
             normalized: false,
             control: false,
         }
@@ -81,12 +90,19 @@ impl Config {
         }
     }
 
-    pub fn byte_bpe(mut bpe: Bpe, pattern: &str) -> Self {
+    pub fn byte_bpe(mut bpe: Bpe, pattern: Option<&str>) -> Self {
+        // A byte-level tokenizer without a publisher split uses the GPT-2 pattern.
+        const GPT2: &str =
+            r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+";
+        let (pattern, syntax) = match pattern {
+            Some(pattern) => (pattern, "oniguruma"),
+            None => (GPT2, "fancy_regex"),
+        };
         bpe.byte_level = true;
         let mut config = Self::new(Model::Bpe(bpe));
         config.pre_tokenizer = json!({
             "type": "Split",
-            "pattern": {"Regex": {"pattern": pattern, "syntax": "oniguruma"}},
+            "pattern": {"Regex": {"pattern": pattern, "syntax": syntax}},
             "behavior": "Isolated",
             "invert": false
         });

@@ -274,7 +274,7 @@ fn byte_bpe(
             ignore_merges: matches!(policy, MergePolicy::VocabularySplits),
             ..Default::default()
         },
-        pattern,
+        Some(pattern),
     );
     config.added_tokens = prefix
         .iter()
