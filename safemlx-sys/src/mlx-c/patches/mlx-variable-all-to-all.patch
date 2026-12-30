@@ -69,10 +69,10 @@ index 217ee3c..ee7c55f 100644
 +
  } // namespace mlx::core::distributed
 diff --git a/mlx/backend/no_cpu/primitives.cpp b/mlx/backend/no_cpu/primitives.cpp
-index 2ad6461..c0c25da 100644
+index 9e92219..ba900bb 100644
 --- a/mlx/backend/no_cpu/primitives.cpp
 +++ b/mlx/backend/no_cpu/primitives.cpp
-@@ -144,6 +144,7 @@ NO_CPU_MULTI(AllGather)
+@@ -146,6 +146,7 @@ NO_CPU_MULTI(AllGather)
  NO_CPU_MULTI(Send)
  NO_CPU_MULTI(Recv)
  NO_CPU_MULTI(ReduceScatter)
@@ -81,10 +81,10 @@ index 2ad6461..c0c25da 100644
  
  } // namespace mlx::core
 diff --git a/mlx/backend/no_gpu/primitives.cpp b/mlx/backend/no_gpu/primitives.cpp
-index e8a2704..f41e044 100644
+index 15e7177..a7d416a 100644
 --- a/mlx/backend/no_gpu/primitives.cpp
 +++ b/mlx/backend/no_gpu/primitives.cpp
-@@ -214,6 +214,7 @@ NO_GPU_MULTI(AllGather)
+@@ -216,6 +216,7 @@ NO_GPU_MULTI(AllGather)
  NO_GPU_MULTI(Send)
  NO_GPU_MULTI(Recv)
  NO_GPU_MULTI(ReduceScatter)
@@ -287,7 +287,7 @@ index 603765a..6b33a78 100644
  };
  
 diff --git a/mlx/distributed/jaccl/lib/jaccl/mesh.cpp b/mlx/distributed/jaccl/lib/jaccl/mesh.cpp
-index cdc991f..7819ba6 100644
+index 94e771b..9644d24 100644
 --- a/mlx/distributed/jaccl/lib/jaccl/mesh.cpp
 +++ b/mlx/distributed/jaccl/lib/jaccl/mesh.cpp
 @@ -6,6 +6,9 @@
@@ -300,7 +300,7 @@ index cdc991f..7819ba6 100644
  
  namespace jaccl {
  
-@@ -227,6 +230,52 @@ void MeshGroup::recv(void* output, size_t n_bytes, int src) {
+@@ -235,6 +238,52 @@ void MeshGroup::recv(void* output, size_t n_bytes, int src) {
    });
  }
  
@@ -354,10 +354,10 @@ index cdc991f..7819ba6 100644
    uint8_t b = 0;
    all_sum(&b, &b, sizeof(b), Dtype::UInt8);
 diff --git a/mlx/distributed/jaccl/lib/jaccl/mesh.h b/mlx/distributed/jaccl/lib/jaccl/mesh.h
-index aa19fdd..dab3cde 100644
+index 9b222e8..155cbe8 100644
 --- a/mlx/distributed/jaccl/lib/jaccl/mesh.h
 +++ b/mlx/distributed/jaccl/lib/jaccl/mesh.h
-@@ -49,6 +49,13 @@ class MeshGroup : public Group {
+@@ -50,6 +50,13 @@ class MeshGroup : public Group {
  
    void send(const void* input, size_t n_bytes, int dst) override;
    void recv(void* output, size_t n_bytes, int src) override;
@@ -509,19 +509,18 @@ index c901c15..9a72d20 100644
    void barrier() override;
  
 diff --git a/mlx/distributed/mpi/mpi.cpp b/mlx/distributed/mpi/mpi.cpp
-index ea3960e..a7bf019 100644
+index 8e1b65c..088820e 100644
 --- a/mlx/distributed/mpi/mpi.cpp
 +++ b/mlx/distributed/mpi/mpi.cpp
-@@ -3,6 +3,8 @@
- #include <dlfcn.h>
+@@ -5,6 +5,7 @@
  #include <cstdlib>
  #include <iostream>
-+#include <limits>
+ #include <limits>
 +#include <sstream>
+ #include <type_traits>
  
  #include "mlx/backend/cpu/encoder.h"
- #include "mlx/distributed/distributed.h"
-@@ -129,6 +131,7 @@ struct MPIWrapper {
+@@ -150,6 +151,7 @@ struct MPIWrapper {
      LOAD_SYMBOL(MPI_Comm_free, comm_free);
      LOAD_SYMBOL(MPI_Allreduce, all_reduce);
      LOAD_SYMBOL(MPI_Allgather, all_gather);
@@ -529,7 +528,7 @@ index ea3960e..a7bf019 100644
      LOAD_SYMBOL(MPI_Send, send);
      LOAD_SYMBOL(MPI_Recv, recv);
      LOAD_SYMBOL(MPI_Type_contiguous, mpi_type_contiguous);
-@@ -242,6 +245,10 @@ struct MPIWrapper {
+@@ -263,6 +265,10 @@ struct MPIWrapper {
      }
    }
  
@@ -540,7 +539,7 @@ index ea3960e..a7bf019 100644
    MPI_Op op_sum(const array& arr) {
      switch (arr.dtype()) {
        case float16:
-@@ -295,6 +302,16 @@ struct MPIWrapper {
+@@ -316,6 +322,16 @@ struct MPIWrapper {
        int,
        MPI_Datatype,
        MPI_Comm);
@@ -557,7 +556,7 @@ index ea3960e..a7bf019 100644
    int (*comm_split)(MPI_Comm, int, int, MPI_Comm*);
    int (*comm_free)(MPI_Comm*);
    int (*send)(const void*, int, MPI_Datatype, int, int, MPI_Comm);
-@@ -481,6 +498,67 @@ class MPIGroup : public GroupImpl {
+@@ -502,6 +518,67 @@ class MPIGroup : public GroupImpl {
      throw std::runtime_error("[mpi] sum_scatter not yet implemented.");
    }
  
@@ -1139,7 +1138,7 @@ index f82ac78..d63367f 100644
    template <typename T, typename ReduceOp>
    void all_reduce(
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 6f57d2e..3bb7920 100644
+index e513ce8..5794501 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -41,6 +41,7 @@ target_sources(

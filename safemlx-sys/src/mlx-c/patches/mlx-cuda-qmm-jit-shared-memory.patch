@@ -1,10 +1,12 @@
 diff --git a/mlx/backend/cuda/quantized/qmm/qmm_naive.cu b/mlx/backend/cuda/quantized/qmm/qmm_naive.cu
+index 6b20e27..4ec8947 100644
 --- a/mlx/backend/cuda/quantized/qmm/qmm_naive.cu
 +++ b/mlx/backend/cuda/quantized/qmm/qmm_naive.cu
-@@ -97,9 +97,18 @@
-   size_t smem_bytes =
+@@ -80,7 +80,15 @@ void qmm_naive(
        x.itemsize() * (cute::cosize(sA_layout) + cute::cosize(sB_layout));
  
+   constexpr int max_grid_z = 65535;
+-  auto kernel = mod.get_kernel(kernel_name);
 +  // Wide scale groups can exceed CUDA's default per-block allocation.
 +  auto kernel = mod.get_kernel(kernel_name, [&](CUfunction kernel) {
 +    if (smem_bytes > 48 * 1024) {
@@ -14,9 +16,6 @@ diff --git a/mlx/backend/cuda/quantized/qmm/qmm_naive.cu b/mlx/backend/cuda/quan
 +          static_cast<int>(smem_bytes)));
 +    }
 +  });
-   encoder.add_kernel_node_ex(
--      mod.get_kernel(kernel_name),
-+      kernel,
-       num_blocks,
-       block_dims,
-       {},
+   for (int batch_offset = 0; batch_offset < l;) {
+     int batch_size = std::min(l - batch_offset, max_grid_z);
+     num_blocks.z = batch_size;

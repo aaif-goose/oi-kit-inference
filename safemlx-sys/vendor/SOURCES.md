@@ -6,7 +6,7 @@ build-tree copy of each patched dependency. The archive digest and patch content
 
 | Archive | Upstream revision | SHA-256 |
 | --- | --- | --- |
-| [mlx-v0.32.5.tar.gz](https://codeload.github.com/ml-explore/mlx/tar.gz/cfc675e9e59cb6ee29a647cf8fe87ef844eff879) | `cfc675e9e59cb6ee29a647cf8fe87ef844eff879` | `932473c50f96f776b60cb75914840c3e472c412558c3c9cb95c8c6fe87a93c44` |
+| [mlx-v0.33.0.tar.gz](https://codeload.github.com/ml-explore/mlx/tar.gz/e3bfb83227c593f289824ee011d1e13e1f44ceb7) | `e3bfb83227c593f289824ee011d1e13e1f44ceb7` | `10301139e108dc304c8b7af7bf047608abbba7c52cd0fd49e42d1ae97e5c9c8d` |
 | [fmt-12.2.1.tar.gz](https://codeload.github.com/fmtlib/fmt/tar.gz/208219daff58f2a7438f6931cc2ddc358acf33ef) | `208219daff58f2a7438f6931cc2ddc358acf33ef` | `c1106d5352f722a9ed1a822ec64d8ac6513db865bd218cb5e89a6a560c35a3b6` |
 | [json-v3.12.0.tar.xz](https://github.com/nlohmann/json/releases/download/v3.12.0/json.tar.xz) | `55f93686c01528224f448c19128836e7df245f72` | `42f6e95cad6ec532fd372391373363b62a14af6d771056dbfc86160e6dfff7aa` |
 | [metal-cpp-27.0.1.tar.gz](https://codeload.github.com/apple/metal-cpp/tar.gz/8cdde68ae36a636c84cbb48ebcbc8f3b60251ea0) | `8cdde68ae36a636c84cbb48ebcbc8f3b60251ea0` | `c2f3d57088cef7264feb68c9fc552ce46e269979360db9877b16e251af368a08` |
@@ -29,7 +29,7 @@ on Linux. [Upstream fmt fix](https://github.com/fmtlib/fmt/commit/588b3a0f8f6a8b
 ## MLX patch inventory
 
 Each name below identifies a file under `src/mlx-c/patches` with the prefix
-`mlx-` and suffix `.patch`. The middle column describes the pinned MLX 0.32.5
+`mlx-` and suffix `.patch`. The middle column describes the pinned MLX 0.33.0
 source before patching.
 
 | Patch | Upstream behavior | Workspace requirement |
@@ -37,7 +37,11 @@ source before patching.
 | `apple-mobile-platforms` | Metal configuration and runtime availability checks cover only part of the Apple platform matrix. MLX also supplies a hash that metal-cpp 27.0.1 defines. | Compile shaders with the target SDK and deployment floor, guard newer GPU APIs on tvOS and visionOS, and use the header's hash. |
 | `blas-header-discovery` | The non-Accelerate CPU build searches for CBLAS and LAPACKE headers without covering nested provider layouts. | Resolve the headers from provider metadata, nested paths or explicit overrides. |
 | `cuda-jit-include-dirs` | NVRTC's header search assumes a toolkit layout or a known CCCL installation. | Find the toolkit and CCCL headers when a Cargo binary is run outside the MLX build tree. |
-| `cuda-jit-cache` | The disk lookup uses the module name across devices and runs even when disk caching is disabled. | Reuse binaries only for compatible GPU, MLX, NVRTC and driver versions, and honor the cache switch. |
+| `cuda-jit-cutlass-include` | The JIT searches for CUTLASS in the installation layout. | Locate the headers in build trees and alongside installed executables. |
+| `cuda-jit-cache` | Custom kernels include a device signature, but the disk cache has no driver-specific namespace for all modules. | Separate cached binaries by GPU architecture, MLX, NVRTC and driver version and report CUDA load errors. |
+| `cuda-affine-group16` | CUDA affine dispatch omits groups of 16. | Support group-of-16 matrix-vector products and dequantization. |
+| `cuda-qmm-jit-packed-offset` | Sub-byte weight offsets use a CUDA standard library expression in the JIT source. | Compute the packed byte offset with a compile-time bit width. |
+| `cuda-qmm-jit-shared-memory` | The JIT launches quantized matmul with the default dynamic shared memory limit. | Opt in to larger allocations for wide scale groups before the first batch. |
 | `embedded-metallib` | Metal loads its default library from a file. | Load the compressed library shipped inside a Rust executable without a separate resource file. |
 | `prefix-append-exports` | The strided CPU copy overload and tracing stack lack DLL exports. | Allow mlx-c prefix append and graph replay to call them across the Windows shared-library boundary. |
 | `completion-events` | Asynchronous evaluation does not return the completion handle consumed by safemlx. | Poll or wait for submitted work, order a consumer stream after it and preserve failures. |
@@ -56,10 +60,13 @@ source before patching.
 | `prepared-kernel-output` | A custom Metal primitive allocates outputs inside its evaluator. | Encode a kernel into the output storage reserved by graph replay. |
 | `metal-shared-program` | Generated source is cached, but each lazy custom primitive stores its own string. | Share immutable program source across repeated graph nodes. |
 | `metal-kernel-selection-trace` | Pipeline lookup does not emit the selected kernel name. | The projection baseline checks the kernels used by mixed-storage GEMM, including cache hits. |
-| `metal-mixed-storage-gemm` | The ordinary Metal GEMM path uses one operand type. | Read FP16 or BF16 weights directly in FP32 GEMM without materializing a converted weight matrix. |
+| `metal-mixed-storage-gemm` | Wide GEMV reads both operands as the output type. Steel GEMM assumes one input type. | Use Steel for SIMD FP32 matmul with both narrow and preconverted weights. Read FP16 or BF16 weights directly with the same reduction order and split-K workspace. |
+| `metal-affine-projection` | Short affine projections can split the reduction across thread groups. | Keep up to 128 FP32 input features in one accumulator. |
+| `metal-aligned-projection` | Steel accumulates a partial tile before complete tiles. | Use aligned 16-feature tiles for FP32 projections with a 16-feature tail. |
 | `affine-group16` | CPU quantized matmul dispatch and the compiled Metal affine kernels cover groups of 32, 64 and 128. | Execute the group-of-16 affine blocks used for GGUF Q2_K, Q3_K and Q6_K. |
 | `cpu-bf16-row-reduction` | BF16 matmul delegates its reduction order to the GEMM implementation. | Accumulate in FP32 with a fixed row reduction for reference parity across prompt lengths. |
 | `cpu-strided-gemm` | Matmul copies padded matrices even though the underlying kernel accepts their leading dimensions. | Pass compatible padded row and column views to GEMM directly. |
+| `cpu-openblas-projection` | The two halves of an x86 OpenBLAS SGEMM tile can accumulate identical dot products in different orders. | Use eight-row blocks for eligible small FP32 projections. |
 | `cpu-cascade-sum` | FP32 row sums, mean and reciprocal square root use different arithmetic from the reference path. | Preserve row-reduction and normalization rounding. |
 | `cpu-softmax-reduction` | Softmax and sigmoid depend on host exponential and reduction implementations. | Preserve the FP32 arithmetic used for reduced-precision output. |
 | `cpu-argpartition-equal-keys` | Selection breaks equal keys by original index and leaves the lower partition unordered. | Preserve the reference tie and lower-partition behavior used for routing. |
@@ -76,8 +83,8 @@ The same pinned SLEEF exponential polynomial and Boost license are retained in
 mechanism. CPU sigmoid uses the same exponential through `exp_f32.h` supplied by
 the softmax/reduction patch.
 
-The MLX 0.32.5 patch suite passes in CPU-only and Metal-enabled builds.
-With metal-cpp 27.0.1, linked arm64 consumers retain deployment targets of
-macOS 14.0, iOS 17.0, tvOS 17.0, and visionOS 1.0. The mobile checks use the
-27.2 Apple SDKs and inspect the executable's minimum OS load command. Runtime
-checks on macOS cover group-size-16 affine QMM and mixed-storage Metal GEMM.
+The native patch suite exercises CPU-only and Metal-enabled builds.
+The arm64 deployment targets are macOS 14.0, iOS 17.0, tvOS 17.0, and
+visionOS 1.0. Mobile checks inspect the executable's minimum OS load command.
+Runtime checks on macOS cover group-size-16 affine QMM and mixed-storage
+Metal GEMM.

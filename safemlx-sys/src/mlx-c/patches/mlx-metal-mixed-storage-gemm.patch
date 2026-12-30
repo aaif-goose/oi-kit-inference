@@ -100,7 +100,7 @@ index bbe1d96..79ad62e 100644
        const constant GEMMParams* params [[buffer(3)]],
        threadgroup T* As [[threadgroup(0)]],
 diff --git a/mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_fused.h b/mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_fused.h
-index 8583087..d1549ad 100644
+index 40d2f58..e76c4ad 100644
 --- a/mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_fused.h
 +++ b/mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_fused.h
 @@ -25,10 +25,11 @@ template <
@@ -229,7 +229,7 @@ index c999fdc..7ebc40d 100644
  } // namespace steel
  } // namespace mlx
 diff --git a/mlx/backend/metal/matmul.cpp b/mlx/backend/metal/matmul.cpp
-index 1e80e4c..55e988e 100644
+index f074913..52d24b8 100644
 --- a/mlx/backend/metal/matmul.cpp
 +++ b/mlx/backend/metal/matmul.cpp
 @@ -17,12 +17,31 @@
@@ -264,15 +264,15 @@ index 1e80e4c..55e988e 100644
  namespace {
  
  std::tuple<bool, int64_t, array> check_transpose(
-@@ -400,6 +419,7 @@ void steel_matmul_regular_axpby(
-         << (transpose_b ? 't' : 'n')
-         << "_" << type_to_name(a)
-         << "_" << type_to_name(out)
-+        << (a.dtype() == b.dtype() ? "" : "_storage_" + type_to_name(b))
-         << "_bm" << bm << "_bn" << bn << "_bk" << bk
-         << "_wm" << wm << "_wn" << wn; // clang-format on
+@@ -416,6 +435,7 @@ void steel_matmul_regular_axpby(
+       (transpose_b ? 't' : 'n'),
+       '_', type_to_name(a),
+       '_', type_to_name(out),
++      (a.dtype() == b.dtype() ? "" : "_storage_" + type_to_name(b)),
+       "_bm", bm, "_bn", bn, "_bk", bk,
+       "_wm", wm, "_wn", wn); // clang-format on
  
-@@ -439,6 +459,7 @@ void steel_matmul_regular_axpby(
+@@ -457,6 +477,7 @@ void steel_matmul_regular_axpby(
        /* const std::string& hash_name = */ hash_name,
        /* const metal::MTLFCList& func_consts = */ func_consts,
        /* const array& out = */ out,
@@ -280,7 +280,7 @@ index 1e80e4c..55e988e 100644
        /* bool transpose_a = */ transpose_a,
        /* bool transpose_b = */ transpose_b,
        /* int bm = */ bm,
-@@ -537,10 +558,6 @@ void steel_gemm_splitk_axpby(
+@@ -555,10 +576,6 @@ void steel_gemm_splitk_axpby(
      float beta = 0.0f) {
    using namespace mlx::steel;
  
@@ -291,7 +291,7 @@ index 1e80e4c..55e988e 100644
    int bm = M < 40 ? 16 : 32;
    int bn = N < 40 ? 16 : 32;
    int bk = 16;
-@@ -548,7 +565,7 @@ void steel_gemm_splitk_axpby(
+@@ -566,7 +583,7 @@ void steel_gemm_splitk_axpby(
  
    // As _tk grows use more partitions, as _tm * _tn grow use fewer partitions
    int split_k_partitions =
@@ -300,23 +300,23 @@ index 1e80e4c..55e988e 100644
    int split_k_partition_stride = M * N;
    int gemm_k_iterations = (K / bk) / split_k_partitions;
    int split_k_partition_size = gemm_k_iterations * bk;
-@@ -571,6 +588,7 @@ void steel_gemm_splitk_axpby(
-         << (transpose_b ? 't' : 'n')
-         << "_" << type_to_name(a)
-         << "_" << type_to_name(C_split)
-+        << (a.dtype() == b.dtype() ? "" : "_storage_" + type_to_name(b))
-         << "_bm" << bm << "_bn" << bn << "_bk" << bk
-         << "_wm" << wm << "_wn" << wn
-         << "_MN_" << (mn_aligned ? "t" : "n") << "aligned"
-@@ -583,6 +601,7 @@ void steel_gemm_splitk_axpby(
-       /* const std::string& kernel_name = */ kname.str(),
+@@ -592,6 +609,7 @@ void steel_gemm_splitk_axpby(
+       (transpose_b ? 't' : 'n'),
+       '_', type_to_name(a),
+       '_', type_to_name(C_split),
++      (a.dtype() == b.dtype() ? "" : "_storage_" + type_to_name(b)),
+       "_bm", bm, "_bn", bn, "_bk", bk,
+       "_wm", wm, "_wn", wn,
+       "_MN_", (mn_aligned ? 't' : 'n'), "aligned",
+@@ -604,6 +622,7 @@ void steel_gemm_splitk_axpby(
+       /* const std::string& kernel_name = */ kname,
        /* const array& in = */ a,
        /* const array& out = */ C_split,
 +      /* Dtype storage_b = */ b.dtype(),
        /* bool transpose_a = */ transpose_a,
        /* bool transpose_b = */ transpose_b,
        /* int bm = */ bm,
-@@ -961,16 +980,12 @@ void steel_matmul_axpby(
+@@ -999,16 +1018,12 @@ void steel_matmul_axpby(
    int _tn = (N + 16 - 1) / 16;
    int _tk = K / 16;
    int64_t matrix_size = static_cast<int64_t>(M) * N;
@@ -336,6 +336,18 @@ index 1e80e4c..55e988e 100644
      return steel_gemm_splitk_axpby<CHECK_AB>(
          /* const Stream& s = */ s,
          /* metal::Device& d = */ d,
+@@ -1696,7 +1711,11 @@ void Matmul::eval_gpu(const std::vector<array>& inputs, array& out) {
+   }
+   // The wide gemv route streams the weight matrix once per <= 5 input
+   // vectors instead of running a row-padded GEMM tile.
++  // Wide GEMV reads both inputs as the output type. Keep SIMD FP32
++  // projections on Steel for both narrow and preconverted weights so
++  // their reduction order and split-K workspace agree.
+   if (!a_transposed && b_transposed &&
++      (out.dtype() != float32 || metal::use_nax_matmul(float32)) &&
+       gemv_wide(
+           /* const Stream& s = */ s,
+           /* metal::Device& d = */ d,
 diff --git a/mlx/backend/metal/metal.h b/mlx/backend/metal/metal.h
 index 6dcef9c..522ca2e 100644
 --- a/mlx/backend/metal/metal.h

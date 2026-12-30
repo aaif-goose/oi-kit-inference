@@ -5,7 +5,7 @@
 //! backend returns a usable size-one group; collectives on that group return
 //! their input unchanged. Point-to-point operations still reject a singleton.
 //!
-//! Backend setup follows MLX 0.32:
+//! MLX reads the following backend settings.
 //!
 //! - Ring uses `MLX_RANK` and a JSON file named by `MLX_HOSTFILE`.
 //! - MPI dynamically loads Open MPI; `MLX_MPI_LIBNAME` can override its library.
@@ -209,9 +209,9 @@ impl Group {
 
     /// Split the group by `color`, optionally ordering new ranks by `key`.
     ///
-    /// A missing or negative key asks MLX to use the current group rank. Backend
-    /// support varies: MLX 0.32 supports splitting with MPI and NCCL, while its
-    /// singleton, Ring, and JACCL groups return an error.
+    /// A missing or negative key asks MLX to use the current group rank.
+    /// MPI and NCCL support splitting. Singleton, Ring, and JACCL groups
+    /// return an error.
     pub fn split(&self, color: i32, key: Option<i32>) -> Result<Self> {
         let _guard = runtime_lock::enter();
         Self::try_from_op(|res| {
