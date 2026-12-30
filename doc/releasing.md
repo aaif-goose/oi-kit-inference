@@ -25,7 +25,7 @@ patch so an already bumped version cannot hide breaking changes.
 
 ```bash
 # Install once if missing
-cargo install cargo-semver-checks --locked
+cargo install cargo-semver-checks --version 0.52.0 --locked
 cargo semver-checks -p "$PACKAGE" --baseline-version "$PUBLISHED_VERSION" --release-type patch
 ```
 

@@ -204,7 +204,7 @@ jobs:
         run: cargo run --locked --release -p safemlx --no-default-features --features cuda --example cuda_smoke
       - name: Run oi-kit-inference facade tests with CUDA enabled
         run: cargo test --locked --release -p oi-kit-inference --no-default-features --features mlx,cuda
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
       - name: Install CPU publisher references
@@ -213,7 +213,7 @@ jobs:
           source "$RUNNER_TEMP/generated-reference/bin/activate"
           bash validation/generated_checkpoints/setup.sh
           echo "$VIRTUAL_ENV/bin" >> "$GITHUB_PATH"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: cuda-reference-scores
           path: ${{ runner.temp }}/precision-reference
@@ -244,7 +244,7 @@ jobs:
             fi
           done
           exit "$status"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && steps.cuda_cases.outputs.directory != ''
         with:
           name: generated-checkpoints-linux-cuda
