@@ -189,6 +189,9 @@ pub fn shipped_sources() -> Result<Vec<&'static KernelSource>> {
     }
     for kernel in crate::array::ProjectedGatedDeltaKernel::catalogue() {
         sources.push(kernel.source()?);
+        if kernel.prepared && kernel.columns == 1 {
+            sources.push(kernel.preparation_source()?);
+        }
     }
     for kernel in crate::array::CausalConvKernel::catalogue() {
         sources.push(kernel.source()?);

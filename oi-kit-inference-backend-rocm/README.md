@@ -108,8 +108,9 @@ A projection that requests GGML block dots (`LinearArithmetic::GgmlBlockDot`,
 which Llama Q4_K_M files set) runs the same packed product on unquantized
 F32 activations; one that requests `Q8Blocks` reductions is refused with a
 typed error.
-The gated-delta recurrent scan of hybrid layers runs in one launch per call,
-for decode and prefill alike, and returns a new state array each call.
+The gated-delta recurrent scan of hybrid layers runs in one launch per
+decode step and in two per unobserved prompt chunk of several positions,
+and returns a new state array each call.
 Cold selection admits up to 1,024 keys per head on either supported wavefront
 size. Widths from 1,025 through 2,048 require a device reporting 64 lanes.
 
@@ -148,7 +149,9 @@ summation order their contract leaves open), and otherwise fall back to that com
   `project_residual_normalized`);
 - the gated-delta scan, and the scan from a mixer's projected inputs with
   their normalization, expansion, activations and scaling
-  (`projected_gated_delta_scan`);
+  (`projected_gated_delta_scan`; prompt chunks of two or more positions
+  take two launches, the first preparing each position's inputs once per
+  head, with the same values);
 - a multichannel causal depthwise convolution step with its history
   (`causal_depthwise_convolution`).
 

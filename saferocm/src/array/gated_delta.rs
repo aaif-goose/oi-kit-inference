@@ -845,6 +845,87 @@ __device__ inline void saferocm_gdp_fetch(
     in.x[0] = softplus * transition_value;
     in.beta = saferocm_gdp_round(1.0f / (1.0f + expf(-u)), g.u_type);
 }
+/* Prepared rows (STAGE 1 writes them, STAGE 2 reads them): `qk` holds for each
+   position and key head its normalized queries, then its normalized keys
+   (`keys` each); `bx` holds for each position and value head beta, then the
+   decay before its exponential (`x[0]` of the position's inputs). */
+__device__ inline long long saferocm_gdp_qk_at(const saferocm_gdp& g, long long b, long long t,
+                                              long long h)
+{
+    return ((b * g.sequence + t) * (g.heads / g.repeats) + h / g.repeats) * 2 * g.keys;
+}
+__device__ inline long long saferocm_gdp_bx_at(const saferocm_gdp& g, long long b, long long t,
+                                              long long h)
+{
+    return ((b * g.sequence + t) * g.heads + h) * 2;
+}
+#if STAGE == 1
+/* One wavefront per position and value head: the inputs `saferocm_gdp_fetch`
+   gives a wavefront scanning that head, stored as prepared rows; the query
+   and key rows by the first value head of each key head. */
+extern "C" __global__ void ENTRY(
+    float* qk, float* bx, const void* mixed, const void* update, const void* decay,
+    const void* bias, const void* transition, const float* state, saferocm_gdp g)
+{
+    const int lane = threadIdx.x % LANES;
+    const long long wave = (long long)blockIdx.x * (blockDim.x / LANES) + threadIdx.x / LANES;
+    if (wave >= g.batch * g.sequence * g.heads) {
+        return;
+    }
+    const long long h = wave % g.heads;
+    const long long t = (wave / g.heads) % g.sequence;
+    const long long b = wave / g.heads / g.sequence;
+    saferocm_gdn_token in;
+    saferocm_gdp_fetch(in, g, b, t, h, 0, lane, mixed, update, decay, bias, transition);
+    if (h % g.repeats == 0) {
+        const long long at = saferocm_gdp_qk_at(g, b, t, h);
+        _Pragma("unroll") for (int r = 0; r < HELD; ++r) {
+            const long long i = lane + (long long)r * LANES;
+            if (i < g.keys) {
+                qk[at + i] = in.q[r];
+                qk[at + g.keys + i] = in.k[r];
+            }
+        }
+    }
+    if (lane == 0) {
+        const long long at = saferocm_gdp_bx_at(g, b, t, h);
+        bx[at] = in.beta;
+        bx[at + 1] = in.x[0];
+    }
+}
+#else
+#if STAGE == 2
+/* The inputs of one position from the prepared rows, the values from `mixed`. */
+__device__ inline void saferocm_gdp_fetch_prepared(
+    saferocm_gdn_token& in, const saferocm_gdp& g, long long b, long long t, long long h,
+    long long j0, int lane, const void* mixed, const float* qk, const float* bx)
+{
+    const long long at = saferocm_gdp_qk_at(g, b, t, h);
+    _Pragma("unroll") for (int r = 0; r < HELD; ++r) {
+        const long long i = lane + (long long)r * LANES;
+        in.k[r] = 0.0f;
+        in.q[r] = 0.0f;
+        if (i < g.keys) {
+            in.q[r] = qk[at + i];
+            in.k[r] = qk[at + g.keys + i];
+        }
+    }
+    const long long vb = b * g.m[0] + t * g.m[1] + (2 * g.key_width + h * g.values) * g.m[2];
+    _Pragma("unroll") for (int c = 0; c < WIDE; ++c) {
+        in.v[c] = saferocm_gdn_load(mixed, vb + (j0 + c) * g.m[2], g.m_type);
+    }
+    const long long xb = saferocm_gdp_bx_at(g, b, t, h);
+    in.beta = bx[xb];
+    in.x[0] = bx[xb + 1];
+}
+/* With STAGE 2 `update` and `decay` are the prepared `qk` and `bx` rows. */
+#define SAFEROCM_GDP_FETCH(in, t)                                                              \
+    saferocm_gdp_fetch_prepared(in, g, b, t, h, j0, lane, mixed, (const float*)update,         \
+                                (const float*)decay)
+#else
+#define SAFEROCM_GDP_FETCH(in, t)                                                              \
+    saferocm_gdp_fetch(in, g, b, t, h, j0, lane, mixed, update, decay, bias, transition)
+#endif
 extern "C" __global__ void ENTRY(
     float* out_state, float* out, const void* mixed, const void* update, const void* decay,
     const void* bias, const void* transition, const float* state, saferocm_gdp g)
@@ -871,12 +952,11 @@ extern "C" __global__ void ENTRY(
     saferocm_gdn_token cur;
     saferocm_gdn_token next;
     if (g.sequence > 0) {
-        saferocm_gdp_fetch(cur, g, b, 0, h, j0, lane, mixed, update, decay, bias, transition);
+        SAFEROCM_GDP_FETCH(cur, 0);
     }
     for (long long t = 0; t < g.sequence; ++t) {
         if (t + 1 < g.sequence) {
-            saferocm_gdp_fetch(next, g, b, t + 1, h, j0, lane, mixed, update, decay, bias,
-                               transition);
+            SAFEROCM_GDP_FETCH(next, t + 1);
         }
         const float decay_value = saferocm_gdn_exp(cur.x[0]);
         float acc[WIDE];
@@ -924,35 +1004,43 @@ extern "C" __global__ void ENTRY(
         }
     }
 }
+#endif
 "#
 );
+
+/// Sequences of at least this many positions run the projected scan as two
+/// launches (see [`Array::projected_gated_delta_scan`]); shorter ones, decode
+/// steps among them, in one.
+pub const PROJECTED_PREPARED_ROWS: usize = 2;
 
 /// One instantiation of the projected scan kernel
 /// ([`Array::projected_gated_delta_scan`]): the wavefront size, the state
 /// entries each lane holds per column and the columns of one head a
 /// wavefront scans side by side, as for [`GatedDeltaKernel`] with one decay
-/// per head.
+/// per head, and whether it scans prepared rows (the second of two
+/// launches) or prepares each position itself (one launch).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ProjectedGatedDeltaKernel {
     pub lanes: u32,
     pub held: u32,
     pub columns: u32,
+    pub prepared: bool,
 }
 
 impl ProjectedGatedDeltaKernel {
-    /// The kernel for `keys` key elements and `values` value columns per
-    /// head on a device of wavefront size `lanes`.
+    /// The one-launch kernel for `keys` key elements and `values` value
+    /// columns per head on a device of wavefront size `lanes`.
     pub fn for_shape(lanes: u32, keys: usize, values: usize) -> Result<Self> {
         let scan = GatedDeltaKernel::for_shape(lanes, keys, false)?.with_columns_for(values);
         Ok(Self {
             lanes,
             held: scan.held,
             columns: scan.columns,
+            prepared: false,
         })
     }
 
-    /// The kernel source, instantiated once per process.
-    pub fn source(&self) -> Result<&'static KernelSource> {
+    fn instantiate(&self, stage: i64, columns: u32) -> Result<&'static KernelSource> {
         static TABLE: OnceLock<SourceTable> = OnceLock::new();
         instantiated(
             &TABLE,
@@ -962,21 +1050,37 @@ impl ProjectedGatedDeltaKernel {
                 ("LANES", TemplateArg::Int(i64::from(self.lanes))),
                 ("HELD", TemplateArg::Int(i64::from(self.held))),
                 ("VECTOR", TemplateArg::Int(0)),
-                ("WIDE", TemplateArg::Int(i64::from(self.columns))),
+                ("WIDE", TemplateArg::Int(i64::from(columns))),
+                ("STAGE", TemplateArg::Int(stage)),
             ],
         )
     }
 
-    /// Every instantiation for wavefronts of 32 and 64 lanes, for
-    /// ahead-of-time compilation.
+    /// The scan kernel source, instantiated once per process.
+    pub fn source(&self) -> Result<&'static KernelSource> {
+        self.instantiate(if self.prepared { 2 } else { 0 }, self.columns)
+    }
+
+    /// The source of the kernel that prepares the rows a prepared scan
+    /// reads (the first of the two launches; it does not depend on the
+    /// columns).
+    pub fn preparation_source(&self) -> Result<&'static KernelSource> {
+        self.instantiate(1, 1)
+    }
+
+    /// Every instantiation for wavefronts of 32 and 64 lanes, both forms,
+    /// for ahead-of-time compilation.
     pub fn catalogue() -> Vec<ProjectedGatedDeltaKernel> {
         GatedDeltaKernel::catalogue()
             .into_iter()
             .filter(|kernel| !kernel.vector_decay)
-            .map(|kernel| Self {
-                lanes: kernel.lanes,
-                held: kernel.held,
-                columns: kernel.columns,
+            .flat_map(|kernel| {
+                [false, true].map(|prepared| Self {
+                    lanes: kernel.lanes,
+                    held: kernel.held,
+                    columns: kernel.columns,
+                    prepared,
+                })
             })
             .collect()
     }
@@ -1052,11 +1156,19 @@ impl KernelValue for ProjectedGeometry {}
 
 impl Array {
     /// The gated-delta scan of [`Array::gated_delta_scan`] on a mixer's
-    /// projected inputs, with their preprocessing, in one launch; `None`
-    /// when the normalization ([`Array::l2_normalize`] or
-    /// [`Array::rms_norm`] in [`ReduceOrder::Auto`](super::ReduceOrder::Auto))
-    /// reduces a row of `key_dim` elements in more lanes than a wavefront
-    /// has.
+    /// projected inputs, with their preprocessing; `None` when the
+    /// normalization ([`Array::l2_normalize`] or [`Array::rms_norm`] in
+    /// [`ReduceOrder::Auto`](super::ReduceOrder::Auto)) reduces a row of
+    /// `key_dim` elements in more lanes than a wavefront has.
+    ///
+    /// A sequence shorter than `PROJECTED_PREPARED_ROWS` runs in one
+    /// launch, whose wavefronts each prepare every position's inputs for the
+    /// columns they scan. A longer one runs in two: the first prepares each
+    /// position's inputs once per head, with the same operations, in
+    /// parallel over the positions, into scratch rows; the second scans
+    /// them. A wavefront of the second computes on exactly the values a
+    /// wavefront of the one launch would, so both forms give the same
+    /// results.
     ///
     /// For finite values the result equals, bit for bit, this composition
     /// of separate launches (NaN results stay NaN): the query and key heads of `mixed` widened to F32 and
@@ -1240,7 +1352,6 @@ impl Array {
             norm_lanes: norm_lanes as i32,
             negative: i32::from(arithmetic == ProjectedGatedDeltaArithmetic::NegativeTransition),
         };
-        let (function, _) = device.load_kernel(kernel.source()?, &KernelCompiler::global())?;
         let offset = |array: &Array| {
             mul(
                 array.layout.offset(),
@@ -1251,21 +1362,74 @@ impl Array {
         let mut args = KernelArgs::new();
         args.buffer_at(&new_state.buffer, 0)?
             .buffer_at(&output.buffer, 0)?;
-        for input in inputs {
-            args.input_at(&input.buffer, offset(input)?)?;
+        // Kept to the end of the call: the prepared rows of a two-launch scan.
+        let mut prepared = None;
+        if sequence >= PROJECTED_PREPARED_ROWS {
+            let kernel = ProjectedGatedDeltaKernel {
+                prepared: true,
+                ..kernel
+            };
+            let op = "projected_gated_delta_scan prepared rows";
+            let rows = mul(batch, sequence, op)?;
+            let qk = Self::empty_on(stream, DType::F32, &[mul(rows, 2 * key_width, op)?])?;
+            let bx = Self::empty_on(stream, DType::F32, &[mul(rows, 2 * value_heads, op)?])?;
+            let waves = mul(rows, value_heads, op)?;
+            let prepare_block = WAVEFRONTS_PER_BLOCK
+                .min(max_threads / lanes)
+                .min(u32::try_from(waves).unwrap_or(u32::MAX));
+            let prepare_blocks = u32::try_from(waves.div_ceil(prepare_block as usize))
+                .map_err(|_| Error::Overflow("projected_gated_delta_scan grid"))?;
+            let mut prepare = KernelArgs::new();
+            prepare.buffer_at(&qk.buffer, 0)?.buffer_at(&bx.buffer, 0)?;
+            for input in inputs {
+                prepare.input_at(&input.buffer, offset(input)?)?;
+            }
+            prepare.value(0u64).value(geometry);
+            let (function, _) =
+                device.load_kernel(kernel.preparation_source()?, &KernelCompiler::global())?;
+            let config = LaunchConfig {
+                grid: [prepare_blocks, 1, 1],
+                block: [prepare_block * lanes, 1, 1],
+                shared_memory_bytes: 0,
+            };
+            // SAFETY: the kernel takes (qk, bx, mixed, update, decay, bias,
+            // transition, unused state, geometry). Wavefront `w` of the grid
+            // prepares position and value head `w < batch * sequence *
+            // value_heads` and writes only that pair's two `bx` elements and,
+            // for the first value head of a key head, that key head's `2 *
+            // key_dim` `qk` elements, inside the two fresh contiguous F32
+            // arrays sized for every pair; a wavefront past the last pair
+            // returns at once. Inputs are read as by the one-launch kernel
+            // below (for column 0 of the head). No shared memory.
+            unsafe { function.launch(stream, config, &prepare)? };
+            args.input_at(&mixed.buffer, offset(mixed)?)?
+                .input_at(&qk.buffer, 0)?
+                .input_at(&bx.buffer, 0)?
+                .input_at(&decay_bias.buffer, offset(decay_bias)?)?
+                .input_at(&transition.buffer, offset(transition)?)?;
+            prepared = Some((kernel, qk, bx));
+        } else {
+            for input in inputs {
+                args.input_at(&input.buffer, offset(input)?)?;
+            }
         }
         match state {
             Some(state) => args.input_at(&state.buffer, offset(state)?)?,
             None => args.value(0u64),
         };
         args.value(geometry);
+        let scan = prepared.as_ref().map_or(kernel, |(kernel, _, _)| *kernel);
+        let (function, _) = device.load_kernel(scan.source()?, &KernelCompiler::global())?;
         let config = LaunchConfig {
             grid: [blocks, 1, 1],
             block: [per_block * lanes, 1, 1],
             shared_memory_bytes: 0,
         };
         // SAFETY: the kernel takes (out_state, out, mixed, update, decay,
-        // bias, transition, state, geometry). Wavefront `w` of the grid
+        // bias, transition, state, geometry), and for prepared rows the
+        // `qk` and `bx` arrays the first launch writes in place of update
+        // and decay, read at the elements of the positions and heads the
+        // geometry gives. Wavefront `w` of the grid
         // owns the columns `w * wide + c < batch * value_heads * value_dim`
         // and writes only their elements of the two fresh contiguous F32
         // outputs (the state `[batch, value_heads, value_dim, key_dim]` and
@@ -1277,6 +1441,7 @@ impl Array {
         // invariant keeps inside their buffers; the state is read only when
         // present. No shared memory.
         unsafe { function.launch(stream, config, &args)? };
+        drop(prepared);
         Ok(Some((new_state.transpose(2, 3)?, output)))
     }
 }
