@@ -16,7 +16,7 @@ oi-kit-inference serve --model ggml-org/Inkling-2-Mini-GGUF --revision e8a2cecf0
 ```
 
 From this directory, install the locked SDKs with Python 3.15.3,
-Node.js 26.15.0 and npm 12.2.3, then run the clients. Set `OPENAI_BASE_URL` to select another server and
+Node.js 26.15.1 and npm 12.2.3, then run the clients. Set `OPENAI_BASE_URL` to select another server and
 `OPENAI_MODEL` to select its published model ID.
 
 ```sh
