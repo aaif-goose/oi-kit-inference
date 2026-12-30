@@ -757,9 +757,7 @@ where
         details,
     )
     .map_err(PreparedExecutionError::architecture)?;
-    visitor
-        .visit(prepared.into_binding::<B, S>())
-        .map_err(Into::into)
+    visitor.visit(prepared.into_binding::<B, S>())
 }
 
 fn prepare_composite_partition<B, S, A, G, W>(

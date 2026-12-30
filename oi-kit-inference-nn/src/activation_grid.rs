@@ -260,13 +260,11 @@ pub fn fractional_causal<T: Tensor>(
                             let begin = pos.saturating_sub(prefix);
                             for (group, bytes) in key.as_chunks::<20>().0.iter().enumerate() {
                                 let key = unpack_fractional4_group(bytes);
-                                for row in begin..count {
+                                for (row, dot) in dots[..count].iter_mut().enumerate().skip(begin) {
                                     let offset = row * width + group * 32;
-                                    let mut dot = dots[row];
                                     for (&x, &y) in queries[offset..offset + 32].iter().zip(&key) {
-                                        dot = x.mul_add(y, dot);
+                                        *dot = x.mul_add(y, *dot);
                                     }
-                                    dots[row] = dot;
                                 }
                             }
                             for row in begin..count {

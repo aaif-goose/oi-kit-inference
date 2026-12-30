@@ -246,15 +246,13 @@ fn gemma_greedy_proposals_and_verification_match_materialized_replay() {
         let (trace, physical_peak) =
             oi_kit_inference_core::cache::copy_profiling::measure_source_workspace(|| {
                 speculative_control_artifacts(
-                    target,
-                    draft,
+                    (target, draft),
                     edit,
                     Some(Default::default()),
                     oi_kit_inference_core::ResidencyPlan::FullyResident,
                     true,
-                    0.0,
+                    (0.0, 5),
                     ("cpu:0", "cpu:0"),
-                    5,
                 )
             });
         assert_eq!(trace.traffic.peak_source_workspace_bytes, physical_peak);
@@ -295,15 +293,13 @@ fn native_paged_independent_causal_pair_restores_controlled_state() {
         super::candidate_domain::install_vocabulary(&target.0);
         super::candidate_domain::install_vocabulary(&draft.0);
         speculative_control_artifacts(
-            target,
-            draft,
+            (target, draft),
             AssistantEdit::None,
             Some(compression),
             oi_kit_inference_core::ResidencyPlan::FullyResident,
             false,
-            0.8,
+            (0.8, 17),
             (device, device),
-            17,
         );
     }
 }
@@ -345,27 +341,23 @@ fn gemma_bounded_target_reads_committed_history() {
     ] {
         let (target, draft) = artifacts();
         let reference = speculative_control_artifacts(
-            target,
-            draft,
+            (target, draft),
             AssistantEdit::None,
             None,
             residency.clone(),
             true,
-            0.8,
+            (0.8, seed),
             ("cpu:0", "cpu:0"),
-            seed,
         );
         let (target, draft) = artifacts();
         let trace = speculative_control_artifacts(
-            target,
-            draft,
+            (target, draft),
             AssistantEdit::None,
             Some(Default::default()),
             residency,
             true,
-            0.8,
+            (0.8, seed),
             ("cpu:0", "cpu:0"),
-            seed,
         );
         assert!(trace.rounds.len() > 1);
         assert_direct_scan(trace.traffic);
@@ -393,15 +385,13 @@ fn gemma_attention_metal_placements() {
         for paged in [false, true] {
             let (target, draft) = artifacts();
             let trace = speculative_control_artifacts(
-                target,
-                draft,
+                (target, draft),
                 AssistantEdit::None,
                 paged.then(Default::default),
                 oi_kit_inference_core::ResidencyPlan::FullyResident,
                 true,
-                0.8,
+                (0.8, 17),
                 devices,
-                17,
             );
             println!(
                 "Gemma {devices:?} paged={paged} traffic {:?}",
@@ -636,8 +626,7 @@ fn compare_assistant_scores(dense: &AssistantTrace, paged: &AssistantTrace) {
 fn native_speculative_control(experiment: bool, paged: bool) -> AssistantTrace {
     let (target, draft) = artifacts();
     speculative_control_artifacts(
-        target,
-        draft,
+        (target, draft),
         if experiment {
             AssistantEdit::Logits
         } else {
@@ -646,9 +635,8 @@ fn native_speculative_control(experiment: bool, paged: bool) -> AssistantTrace {
         paged.then(Default::default),
         oi_kit_inference_core::ResidencyPlan::FullyResident,
         !experiment,
-        0.8,
+        (0.8, 17),
         ("cpu:0", "cpu:0"),
-        17,
     )
 }
 
@@ -715,15 +703,13 @@ impl
 }
 
 fn speculative_control_artifacts(
-    target: Fixture,
-    draft: Fixture,
+    (target, draft): (Fixture, Fixture),
     edit: AssistantEdit,
     paged: Option<oi_kit_inference_core::KvCompression>,
     residency: oi_kit_inference_core::ResidencyPlan,
     compare: bool,
-    temperature: f32,
+    (temperature, seed): (f32, u64),
     (target_device, draft_device): (&str, &str),
-    seed: u64,
 ) -> AssistantTrace {
     let split = compare
         && matches!(
@@ -1422,8 +1408,7 @@ fn compare_speculative_control(
             &target.0,
             Path::new(model),
             &prompt_ids,
-            &oracle_steps,
-            &sibling_steps,
+            (&oracle_steps, &sibling_steps),
             temperature,
             seed,
             matches!(
@@ -1566,8 +1551,7 @@ fn check_materialized_replay(
     target: &Path,
     draft: &Path,
     prompt: &[u32],
-    steps: &[serde_json::Value],
-    siblings: &[serde_json::Value],
+    (steps, siblings): (&[serde_json::Value], &[serde_json::Value]),
     temperature: f32,
     seed: u64,
     zero_sliding_values: bool,

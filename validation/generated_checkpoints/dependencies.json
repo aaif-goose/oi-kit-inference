@@ -73,6 +73,14 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-architectures/src/partitioned_execution.rs",
+      "all": true
+    },
+    {
+      "prefix": "oi-kit-inference-architectures/src/partitioned_execution/",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-architectures/src/discovery/pixtral.rs",
       "tags": ["mistral3-checkpoint", "nemotron-labs-diffusion-checkpoint"]
     },

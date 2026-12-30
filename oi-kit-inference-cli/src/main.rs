@@ -31,10 +31,10 @@ fn cli_command() -> clap::Command {
 enum CliCommand {
     /// Run a turn-based audio task or a full-duplex conversation.
     #[cfg(feature = "realtime")]
-    Audio(audio::Args),
+    Audio(Box<audio::Args>),
     /// Serve an OpenAI-compatible local chat completions API.
     #[cfg(feature = "openai-server")]
-    Serve(server::Args),
+    Serve(Box<server::Args>),
 }
 
 use std::{
@@ -1769,8 +1769,7 @@ fn temporary_trial_path(label: &str, candidate: usize, run: usize) -> PathBuf {
 fn isolated_benchmark_trial(
     model_path: &Path,
     plan: &ExecutionPlan,
-    candidate: usize,
-    run: usize,
+    (candidate, run): (usize, usize),
     tokens: usize,
     timeout_seconds: u64,
     prompt: &str,
@@ -1929,8 +1928,7 @@ fn benchmark_automatic_plans(
                 isolated_benchmark_trial(
                     model_path,
                     &plan,
-                    candidate,
-                    run,
+                    (candidate, run),
                     tokens,
                     timeout_seconds,
                     prompt,
@@ -2232,13 +2230,13 @@ fn main() -> Result<()> {
         return match CliCommand::from_arg_matches(&matches)? {
             #[cfg(feature = "openai-server")]
             CliCommand::Serve(args) => server::run(
-                args,
+                *args,
                 AutomaticCliOverrides::from_matches(
                     matches.subcommand_matches("serve").expect("matched serve"),
                 ),
             ),
             #[cfg(feature = "realtime")]
-            CliCommand::Audio(args) => audio::run(args, total_started),
+            CliCommand::Audio(args) => audio::run(*args, total_started),
         };
     }
     let overrides = AutomaticCliOverrides::from_matches(&matches);
@@ -2315,18 +2313,22 @@ struct SelectedTextPlan<S> {
     inspection: Option<TextArtifactInspection>,
 }
 
+struct TextPlanOptions<'a> {
+    device: Option<&'a DevicePlan>,
+    trial_plan: Option<ExecutionPlan>,
+    benchmark_prompt: Option<&'a str>,
+    allow_sidecar: bool,
+    device_budget_limit: Option<u64>,
+}
+
 fn select_text_plan<'a, F>(
     factory: &'a F,
     args: &mut PlanningArgs,
     automatic_overrides: &AutomaticCliOverrides,
     resolved_model: &ResolvedModel,
     draft_model_path: Option<&Path>,
-    device: Option<&DevicePlan>,
     devices: &HardwareBackendProfile,
-    trial_plan: Option<ExecutionPlan>,
-    benchmark_prompt: Option<&str>,
-    allow_sidecar: bool,
-    device_budget_limit: Option<u64>,
+    options: TextPlanOptions<'_>,
 ) -> Result<Option<SelectedTextPlan<oi_kit_inference::api::SelectedTextModel<'a, F>>>>
 where
     F: BackendInspection
@@ -2343,6 +2345,13 @@ where
         >,
     F::Backend: oi_kit_inference_core::backend::TextGenerationBackend,
 {
+    let TextPlanOptions {
+        device,
+        trial_plan,
+        benchmark_prompt,
+        allow_sidecar,
+        device_budget_limit,
+    } = options;
     let model_path = resolved_model.path.as_path();
     let retained_sidecar_selection = std::cell::RefCell::new(None);
     let original_args = args.clone();
@@ -2706,12 +2715,14 @@ where
         &automatic_overrides,
         &resolved_model,
         draft_model_path.as_deref(),
-        device.as_ref(),
         &devices,
-        trial_plan,
-        benchmark_prompt,
-        allow_sidecar,
-        device_budget_limit,
+        TextPlanOptions {
+            device: device.as_ref(),
+            trial_plan,
+            benchmark_prompt,
+            allow_sidecar,
+            device_budget_limit,
+        },
     )?
     else {
         return Ok(());

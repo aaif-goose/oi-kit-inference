@@ -851,11 +851,11 @@ fn nemotron_published_gguf(root: &Path, recipe: &str) -> Result<Fixture> {
     }
     metadata.insert(
         format!("{architecture}.feed_forward_length"),
-        V::Array(MetadataArray::Uint32(ff.into())),
+        V::Array(MetadataArray::Uint32(ff)),
     );
     metadata.insert(
         format!("{architecture}.attention.head_count_kv"),
-        V::Array(MetadataArray::Uint32(kv.into())),
+        V::Array(MetadataArray::Uint32(kv)),
     );
     metadata.insert(
         format!("{architecture}.attention.layer_norm_rms_epsilon"),

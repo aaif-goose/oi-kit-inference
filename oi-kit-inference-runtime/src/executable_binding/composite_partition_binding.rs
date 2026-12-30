@@ -240,7 +240,6 @@ where
 {
     /// Completed neutral construction output.
     type Output;
-    /// Mechanism-binding failure.
 
     /// Binds a conditional partition and its independently prepared prediction
     /// owners without reopening or redispatching either retained source.
@@ -299,7 +298,6 @@ where
 {
     /// Completed neutral construction output.
     type Output;
-    /// Mechanism-binding failure.
 
     /// Receives the exact target only after architecture-owned extension pairing.
     fn visit<A, G, W>(

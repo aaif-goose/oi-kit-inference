@@ -21,13 +21,15 @@ pub enum BlockEncoding {
     MxFp8,
 }
 
+type ProjectionRows = ([usize; 3], Vec<u8>);
+
 impl Recipe {
     /// Retain the encoded rows of a projection, including a column shard
     /// trimmed to a subrange of the enclosing fractional groups.
     pub fn projection_rows(
         &self,
         source: &dyn CheckpointSource,
-    ) -> Result<Option<([usize; 3], Vec<u8>)>, StoreError> {
+    ) -> Result<Option<ProjectionRows>, StoreError> {
         let (input, start, end) = match self {
             Self::DecodeBlocks { format, inputs } => return format.projection_rows(inputs, source),
             Self::Select {
@@ -189,7 +191,7 @@ impl BlockEncoding {
         self,
         inputs: &[Recipe],
         source: &dyn CheckpointSource,
-    ) -> Result<Option<([usize; 3], Vec<u8>)>, StoreError> {
+    ) -> Result<Option<ProjectionRows>, StoreError> {
         if !matches!(self, Self::Fractional4 | Self::NvFp4) {
             return Ok(None);
         }
@@ -411,6 +413,10 @@ impl BlockEncoding {
 
 /// Borrow a single bounded span directly. A non-contiguous partition needs
 /// one assembled operand, with only one additional leaf lease live at a time.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Keep direct lease reads allocation-free"
+)]
 enum Operand {
     Direct(CheckpointLease),
     Joined(Vec<u8>),

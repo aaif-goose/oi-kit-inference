@@ -613,8 +613,8 @@ fn generated_vocabulary() -> Vec<String> {
     ] {
         vocabulary[id] = token.into();
     }
-    for id in 3..32 {
-        vocabulary[id] = format!("<SPECIAL_{id:02}>");
+    for (id, token) in vocabulary[..32].iter_mut().enumerate().skip(3) {
+        *token = format!("<SPECIAL_{id:02}>");
     }
     let characters = (' '..='~')
         .filter(|ch| !matches!(ch, '^' | '$'))

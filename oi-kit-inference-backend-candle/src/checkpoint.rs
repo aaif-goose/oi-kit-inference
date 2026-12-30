@@ -457,8 +457,8 @@ impl RecipeExecution for CandleContext {
                 let value = unary()?;
                 let target = native_dtype(dtype)?;
                 CandleTensor::wrap(match (value.dtype(), target) {
-                    (DType::I32, DType::I64) => crate::tensor::widen_i32(&value),
-                    (DType::I64, DType::I32) => crate::tensor::narrow_i64(&value),
+                    (DType::I32, DType::I64) => crate::tensor::widen_i32(value),
+                    (DType::I64, DType::I32) => crate::tensor::narrow_i64(value),
                     _ => value.to_dtype(target),
                 })
             }

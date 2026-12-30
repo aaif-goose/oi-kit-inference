@@ -1434,15 +1434,15 @@ pub(super) fn deepseek_v4_gguf_with_name(
     metadata.extend([
         (
             "deepseek4.swiglu_clamp_exp".into(),
-            V::Array(MetadataArray::Float32(vec![10.0; compression.len()].into())),
+            V::Array(MetadataArray::Float32(vec![10.0; compression.len()])),
         ),
         (
             "deepseek4.swiglu_clamp_shexp".into(),
-            V::Array(MetadataArray::Float32(vec![10.0; compression.len()].into())),
+            V::Array(MetadataArray::Float32(vec![10.0; compression.len()])),
         ),
         (
             "deepseek4.attention.compress_ratios".into(),
-            V::Array(MetadataArray::Uint32(compression.to_vec().into())),
+            V::Array(MetadataArray::Uint32(compression.to_vec())),
         ),
         ("deepseek4.expert_weights_norm".into(), V::Bool(true)),
         (
@@ -2840,7 +2840,7 @@ pub(super) fn deepseek_draft_gguf(
             .collect::<Vec<_>>();
         meta.insert(
             "dflash.target_layers".into(),
-            V::Array(MetadataArray::Int32(layers.into())),
+            V::Array(MetadataArray::Int32(layers)),
         );
     } else {
         meta.insert(

@@ -1067,7 +1067,7 @@ fn reject_safetensors_artifact(
 
 fn reject_selection(report: &mut ModelInspectionReport, error: &PreparationSelectionError) {
     if let PreparationSelectionError::Admission(admission) = error {
-        report.reject_preparation_admission(admission.clone());
+        report.reject_preparation_admission(*admission);
         return;
     }
     let invalid = matches!(

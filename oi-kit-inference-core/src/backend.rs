@@ -2709,6 +2709,8 @@ pub trait TextOperationDriver<B: TextGenerationBackend>: BackendSession<B> + Siz
     }
 }
 
+type ScoredDraft<P> = (P, u64);
+
 /// Automatic prefix reuse through the installed session's cache operations.
 pub trait AutomaticPromptCacheSession<B: TextGenerationBackend>: BackendSession<B> + Sized {
     /// Whether a nonfinal plain-text prefill step commits an independently reusable prefix.
@@ -2719,8 +2721,8 @@ pub trait AutomaticPromptCacheSession<B: TextGenerationBackend>: BackendSession<
     /// Executes one indivisible causal prompt, retaining its scores without sampling.
     fn score_draft(
         _runtime: &mut ModelRuntime<B, Self>,
-        _input: <Self as TextOperationDriver<B>>::Prompt,
-    ) -> Result<Option<(<Self as TextOperationDriver<B>>::Prompt, u64)>, B::Error>
+        _input: Self::Prompt,
+    ) -> Result<Option<ScoredDraft<Self::Prompt>>, B::Error>
     where
         Self: TextOperationDriver<B>,
     {
@@ -3479,6 +3481,8 @@ impl oi_kit_inference_nn::ClassifiedError for UndeliveredSamplingFailure {
     }
 }
 
+type SampleInputResult<R, S, E> = Result<Option<SampleInput<R, S>>, E>;
+
 /// Numerical and completion mechanisms for sampling an admitted text submission.
 pub trait TextSamplingNative<B: TextGenerationBackend>: TextSessionNative<B> {
     /// Native cancellation behavior for an outstanding text submission.
@@ -3506,7 +3510,7 @@ pub trait TextSamplingNative<B: TextGenerationBackend>: TextSessionNative<B> {
     fn sample_input(
         output: Self::Output,
         context: &<Self::TextValues as NativeTextValues>::Context,
-    ) -> Result<Option<SampleInput<Self::ScoreRow, Self::Sample>>, B::Error>;
+    ) -> SampleInputResult<Self::ScoreRow, Self::Sample, B::Error>;
 
     /// Observes the realized collective coordinates without submitting work.
     fn sampling_group_coordinates(

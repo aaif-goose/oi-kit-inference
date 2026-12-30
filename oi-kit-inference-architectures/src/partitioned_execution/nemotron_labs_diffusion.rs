@@ -103,17 +103,15 @@ where
         .map_err(PreparedExecutionError::mechanism)?;
     let prepared = prepare_partitioned::<B, S, _, _, _, _, _>(model, selected, partition)
         .map_err(PreparedExecutionError::architecture)?;
-    visitor
-        .visit(
-            prepare_dense_partition_binding(
-                prepared,
-                source_architecture,
-                layout,
-                tasks,
-                capability_estimate,
-                effective_model_type,
-            ),
-            store,
-        )
-        .map_err(Into::into)
+    visitor.visit(
+        prepare_dense_partition_binding(
+            prepared,
+            source_architecture,
+            layout,
+            tasks,
+            capability_estimate,
+            effective_model_type,
+        ),
+        store,
+    )
 }

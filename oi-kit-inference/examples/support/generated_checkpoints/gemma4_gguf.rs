@@ -71,7 +71,7 @@ pub(super) fn unsloth(root: &Path, recipe: &str) -> Result<Fixture> {
         ),
         (
             "gemma4.attention.sliding_window_pattern".into(),
-            V::Array(MetadataArray::Bool(layout.sliding.clone().into())),
+            V::Array(MetadataArray::Bool(layout.sliding.clone())),
         ),
         (
             "gemma4.attention.head_count_kv".into(),

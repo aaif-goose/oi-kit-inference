@@ -87,7 +87,7 @@ fn reduced_sine(angle: f32, quadrant: f32) -> f32 {
         .sum(Pair(quadrant * -9.920_936e-10, 0.0));
     let square = t.square();
     let poly = 2.608_316e-6_f32
-        .mul_add(square.0, -0.000_198_106_91)
+        .mul_add(square.0, -0.000_198_106_9)
         .mul_add(square.0, 0.008_333_079);
     let tail = Pair(-0.166_666_6, 0.0).ordered_sum(Pair(poly * square.0, 0.0));
     let factor = Pair(1.0, 0.0).ordered_sum(tail.mul(square));

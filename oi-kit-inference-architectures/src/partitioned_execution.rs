@@ -3736,19 +3736,17 @@ where
     .map_err(PreparedExecutionError::mechanism)?;
     let prepared = prepare_partitioned::<B, S, _, _, _, _, _>(architecture, selected, partition)
         .map_err(PreparedExecutionError::architecture)?;
-    visitor
-        .visit(
-            prepare_dense_partition_binding(
-                prepared,
-                source_architecture,
-                layout,
-                tasks,
-                capability_estimate,
-                effective_model_type,
-            ),
-            store,
-        )
-        .map_err(Into::into)
+    visitor.visit(
+        prepare_dense_partition_binding(
+            prepared,
+            source_architecture,
+            layout,
+            tasks,
+            capability_estimate,
+            effective_model_type,
+        ),
+        store,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3889,19 +3887,17 @@ where
     .map_err(PreparedExecutionError::mechanism)?;
     let prepared = prepare_partitioned::<B, S, _, _, _, _, _>(architecture, selected, partition)
         .map_err(PreparedExecutionError::architecture)?;
-    visitor
-        .visit(
-            prepare_dense_partition_binding(
-                prepared,
-                source_architecture,
-                layout,
-                tasks,
-                capability_estimate,
-                effective_model_type,
-            ),
-            store,
-        )
-        .map_err(Into::into)
+    visitor.visit(
+        prepare_dense_partition_binding(
+            prepared,
+            source_architecture,
+            layout,
+            tasks,
+            capability_estimate,
+            effective_model_type,
+        ),
+        store,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4039,19 +4035,17 @@ where
     .map_err(PreparedExecutionError::mechanism)?;
     let prepared = prepare_partitioned::<B, S, _, _, _, _, _>(architecture, selected, partition)
         .map_err(PreparedExecutionError::architecture)?;
-    visitor
-        .visit(
-            prepare_dense_partition_binding(
-                prepared,
-                source_architecture,
-                layout,
-                tasks,
-                capability_estimate,
-                effective_model_type,
-            ),
-            store,
-        )
-        .map_err(Into::into)
+    visitor.visit(
+        prepare_dense_partition_binding(
+            prepared,
+            source_architecture,
+            layout,
+            tasks,
+            capability_estimate,
+            effective_model_type,
+        ),
+        store,
+    )
 }
 #[allow(clippy::too_many_arguments)]
 fn prepare_lfm3_partition<B, S, V>(
@@ -4183,19 +4177,17 @@ where
     .map_err(PreparedExecutionError::mechanism)?;
     let prepared = prepare_partitioned::<B, S, _, _, _, _, _>(architecture, selected, partition)
         .map_err(PreparedExecutionError::architecture)?;
-    visitor
-        .visit(
-            prepare_dense_partition_binding(
-                prepared,
-                source_architecture,
-                layout,
-                tasks,
-                capability_estimate,
-                effective_model_type,
-            ),
-            store,
-        )
-        .map_err(Into::into)
+    visitor.visit(
+        prepare_dense_partition_binding(
+            prepared,
+            source_architecture,
+            layout,
+            tasks,
+            capability_estimate,
+            effective_model_type,
+        ),
+        store,
+    )
 }
 
 fn prepare_dense_decoder_partition<B, S, C, P, V>(
@@ -4335,19 +4327,17 @@ where
     .map_err(PreparedExecutionError::mechanism)?;
     let prepared = prepare_partitioned::<B, S, _, _, _, _, _>(architecture, selected, partition)
         .map_err(PreparedExecutionError::architecture)?;
-    visitor
-        .visit(
-            prepare_dense_partition_binding(
-                prepared,
-                source_architecture,
-                layout,
-                tasks,
-                capability_estimate,
-                effective_model_type,
-            ),
-            store,
-        )
-        .map_err(Into::into)
+    visitor.visit(
+        prepare_dense_partition_binding(
+            prepared,
+            source_architecture,
+            layout,
+            tasks,
+            capability_estimate,
+            effective_model_type,
+        ),
+        store,
+    )
 }
 
 /// Returns whether the normalized architecture has an exact partition constructor.
@@ -5422,26 +5412,24 @@ where
         .map_err(PreparedExecutionError::architecture)?;
     let execution = prepare_routed_execution::<B, S, _, _, _>(&prepared, &banks)
         .map_err(PreparedExecutionError::architecture)?;
-    visitor
-        .visit(
-            AdmittedRoutedPartition {
-                prepared,
-                source_architecture: None,
-                layout,
-                provider_layout: None,
-                tasks,
-                capability_estimate,
-                effective_model_type,
-                bank_residency,
-                banks,
-                rows: None,
-                execution,
-                backend: PhantomData,
-            }
-            .into_binding(),
-            store,
-        )
-        .map_err(Into::into)
+    visitor.visit(
+        AdmittedRoutedPartition {
+            prepared,
+            source_architecture: None,
+            layout,
+            provider_layout: None,
+            tasks,
+            capability_estimate,
+            effective_model_type,
+            bank_residency,
+            banks,
+            rows: None,
+            execution,
+            backend: PhantomData,
+        }
+        .into_binding(),
+        store,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6407,25 +6395,23 @@ where
     )]);
     let execution = prepare_routed_execution::<B, S, _, _, _>(&prepared, &banks)
         .map_err(PreparedExecutionError::architecture)?;
-    visitor
-        .visit(
-            AdmittedRoutedPartition {
-                prepared,
-                source_architecture,
-                layout,
-                provider_layout: None,
-                tasks,
-                capability_estimate,
-                effective_model_type,
-                bank_residency,
-                banks,
-                rows,
-                execution,
-                backend: PhantomData,
-            },
-            store,
-        )
-        .map_err(Into::into)
+    visitor.visit(
+        AdmittedRoutedPartition {
+            prepared,
+            source_architecture,
+            layout,
+            provider_layout: None,
+            tasks,
+            capability_estimate,
+            effective_model_type,
+            bank_residency,
+            banks,
+            rows,
+            execution,
+            backend: PhantomData,
+        },
+        store,
+    )
 }
 
 trait RoutedPartitionedConfig<S>: crate::decoder::PartitionedConfig {

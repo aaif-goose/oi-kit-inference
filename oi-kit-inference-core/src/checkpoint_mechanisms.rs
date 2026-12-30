@@ -451,13 +451,15 @@ pub enum ParameterReadInput<'a> {
     ),
 }
 
+type ProjectionRows = ([usize; 3], Vec<u8>);
+
 impl ParameterReadInput<'_> {
     /// Acquire a bounded, complete block projection only for an operator
     /// explicitly constructed to consume its encoded rows.
     pub fn projection_rows(
         &self,
         layout: oi_kit_inference_nn::ParameterStorageLayout,
-    ) -> Result<Option<([usize; 3], Vec<u8>)>, oi_kit_inference_checkpoint::store::StoreError> {
+    ) -> Result<Option<ProjectionRows>, oi_kit_inference_checkpoint::store::StoreError> {
         if layout == oi_kit_inference_nn::ParameterStorageLayout::BlockProjectionRows {
             if let Self::Recipe(recipe, source) = self {
                 return recipe.projection_rows(*source);

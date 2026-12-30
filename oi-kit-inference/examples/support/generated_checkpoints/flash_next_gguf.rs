@@ -185,11 +185,11 @@ fn write_text_with_overrides(
         ),
         (
             "qwen4exp.attention.compress_ratios".into(),
-            V::Array(MetadataArray::Int32(compress.into())),
+            V::Array(MetadataArray::Int32(compress)),
         ),
         (
             "qwen4exp.attention.recurrent_layers".into(),
-            V::Array(MetadataArray::Bool(recurrent.into())),
+            V::Array(MetadataArray::Bool(recurrent)),
         ),
         (
             "qwen4exp.rope.dimension_sections".into(),
@@ -346,7 +346,7 @@ fn write_projector(root: &Path, recipe: &str) -> Result<Encoding> {
         ),
         (
             "clip.vision.is_deepstack_layers".into(),
-            V::Array(MetadataArray::Bool(vec![false; vision_blocks].into())),
+            V::Array(MetadataArray::Bool(vec![false; vision_blocks])),
         ),
         (
             "clip.vision.image_mean".into(),
@@ -670,7 +670,7 @@ pub(super) fn mtp(root: &Path, label: &str) -> Result<()> {
     }
     metadata.insert(
         get("attention.compress_ratios"),
-        V::Array(MetadataArray::Int64(ratios.into())),
+        V::Array(MetadataArray::Int64(ratios)),
     );
     metadata.insert("general.file_type".into(), V::Uint32(profile.file_type));
     let prefix = format!("blk.{layers}.");

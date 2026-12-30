@@ -102,6 +102,8 @@ impl<D> SpeculativeDraft<'_, D> {
 /// Shared terminal generation output with speculative execution statistics.
 pub type SpeculativeGenerationOutput = crate::generation::GenerationOutput<SpeculativeStats>;
 
+type TargetDecodeResult<L, C, E> = Result<Option<Submission<L, C>>, E>;
+
 /// Completed speculative requests plus aggregate fair-scheduler telemetry.
 pub struct SpeculativeGenerationBatchOutput {
     /// Per-request results in submission order.
@@ -1122,6 +1124,10 @@ pub trait SpeculativeExecutor {
     /// `committed` pins a constraint-corrected prefix when its dependent suffix
     /// needs refinement again. Implementations retain request-local randomness
     /// in `state`; neither canonical cache nor target sampling may advance.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The public refinement contract separates cache, target state and sampling inputs"
+    )]
     fn refine_block<'a>(
         &mut self,
         _cache: &Self::Cache,
@@ -1428,7 +1434,7 @@ pub trait SpeculativeExecutor {
         _tokens: &[u32],
         _cache: &mut Self::Cache,
         _context: Self::Context<'a>,
-    ) -> Result<Option<Submission<Self::Logits, Self::Completion>>, Self::Error>
+    ) -> TargetDecodeResult<Self::Logits, Self::Completion, Self::Error>
     where
         Self: 'a,
     {
@@ -4194,7 +4200,7 @@ where
             let origin = self.activation_origin(executor, false);
             let refined = with_activation_origin(executor, origin, |executor| {
                 executor.refine_block(
-                    &mut self.cache,
+                    &self.cache,
                     self.target_state.as_mut().expect("ready target seed"),
                     self.next_logits.as_ref().expect("settled causal row"),
                     pinned,
@@ -8347,7 +8353,7 @@ mod tests {
                 ..MockExecutor::default()
             };
             let mut cache = vec![4, 5];
-            let state = executor.begin_proposal(&mut cache, &0, 5, 0, ()).unwrap();
+            let state = executor.begin_proposal(&cache, &0, 5, 0, ()).unwrap();
             let pending = submit_verification_transaction(
                 &mut executor,
                 &mut cache,

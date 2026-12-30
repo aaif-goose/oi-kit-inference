@@ -93,8 +93,6 @@ fn optional_int(value: Option<i32>, default: i32) -> safemlx_sys::mlx_optional_i
     }
 }
 
-/// Helper to create a "no value" optional dtype
-
 /// Quantize the matrix `w` using `bits` bits per element.
 ///
 /// Note, every `group_size` elements in a row of `w` are quantized together. Hence, number of

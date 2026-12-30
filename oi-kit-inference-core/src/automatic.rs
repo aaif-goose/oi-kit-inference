@@ -2809,8 +2809,7 @@ impl AutomaticPlanner {
                 .and_then(|peaks| peaks.fits(device_budget, host_budget))
                 == Some(true);
         if let Some((feedback, samples, median)) = select_feedback_plan(
-            backend,
-            &inspection,
+            |plan| backend.admit_candidate(&inspection, plan),
             request,
             &hardware,
             &resources,
@@ -3164,9 +3163,8 @@ fn with_expert_cache(mut plan: ExecutionPlan, policy: &AutomaticPlannerPolicy) -
     plan
 }
 
-fn select_feedback_plan<B: AutomaticPlanningBackend<P>, P>(
-    backend: &PlanningValidation<'_, B, P>,
-    inspection: &B::Inspection,
+fn select_feedback_plan(
+    admit: impl Fn(&ExecutionPlan) -> Result<CandidateAdmission, AutomaticPlanningError>,
     request: &AutomaticPlanRequest,
     hardware: &HardwareProfile,
     resources: &ModelResourceProfile,
@@ -3219,7 +3217,7 @@ fn select_feedback_plan<B: AutomaticPlanningBackend<P>, P>(
     }
     let mut accepted = Vec::new();
     for (plan, mut rates) in groups {
-        if !backend.admit_candidate(inspection, &plan)?.supported {
+        if !admit(&plan)?.supported {
             continue;
         }
         rates.sort_by(f64::total_cmp);

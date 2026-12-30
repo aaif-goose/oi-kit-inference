@@ -111,8 +111,7 @@ pub(super) fn text(root: &Path, recipe: &str, minimum_layers: usize) -> Result<F
                 .copied()
                 .cycle()
                 .take(layers)
-                .collect::<Vec<_>>()
-                .into(),
+                .collect::<Vec<_>>(),
         ))
     };
     metadata.extend([

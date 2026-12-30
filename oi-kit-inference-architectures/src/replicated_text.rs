@@ -904,7 +904,6 @@ where
     oi_kit_inference_runtime::executable_binding::construct_replicated_text::<B, S, _, _>(
         visitor, prepared, store,
     )
-    .map_err(Into::into)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1198,7 +1197,7 @@ where
         identity,
         context,
     )?;
-    visitor.build(prepared, store).map_err(Into::into)
+    visitor.build(prepared, store)
 }
 
 /// Materializes the selected resource pair from retained declarations through one typed boundary.
@@ -1886,7 +1885,7 @@ where
                 prompt_cache_architecture_identity,
                 context,
             )?;
-            visitor.build(prepared, store).map_err(Into::into)
+            visitor.build(prepared, store)
         }
         EligibleConfig::Lfm3(declaration) => {
             let args = declaration.args();
@@ -1930,7 +1929,7 @@ where
                 prompt_cache_architecture_identity,
                 context,
             )?;
-            visitor.build(prepared, store).map_err(Into::into)
+            visitor.build(prepared, store)
         }
         EligibleConfig::NemotronH(declaration) => {
             let args = declaration.args();
@@ -1975,7 +1974,7 @@ where
                 prompt_cache_architecture_identity,
                 context,
             )?;
-            visitor.build(prepared, store).map_err(Into::into)
+            visitor.build(prepared, store)
         }
         EligibleConfig::QwenHybrid(args) => {
             let capability_estimate = crate::capability::qwen_hybrid_text(args)
@@ -2014,7 +2013,7 @@ where
                 prompt_cache_architecture_identity,
                 context,
             )?;
-            visitor.build(prepared, store).map_err(Into::into)
+            visitor.build(prepared, store)
         }
         EligibleConfig::KimiLinear(declaration) => {
             let args = declaration.args();
@@ -2063,7 +2062,7 @@ where
                 prompt_cache_architecture_identity,
                 context,
             )?;
-            visitor.build(prepared, store).map_err(Into::into)
+            visitor.build(prepared, store)
         }
         EligibleConfig::Gemma2(_, _)
         | EligibleConfig::Llama(_, _)
@@ -2511,7 +2510,6 @@ where
     oi_kit_inference_runtime::executable_binding::construct_replicated_text::<B, S, _, _>(
         visitor, prepared, store,
     )
-    .map_err(Into::into)
 }
 
 fn visit_diffusion_gemma<B, S, V>(
@@ -2580,7 +2578,6 @@ where
     oi_kit_inference_runtime::executable_binding::construct_replicated_text::<B, S, _, _>(
         visitor, prepared, store,
     )
-    .map_err(Into::into)
 }
 
 /// Dispatches one selected replicated-text architecture through its exact typed state profile.

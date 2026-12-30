@@ -82,9 +82,7 @@ impl PreparedConditionalPartition {
         V: AuthoritativeCompositePartitionVisitor<B, S, crate::SelectedRoutedBank>,
     {
         let prepared = self.prepare::<B, S>(context)?;
-        visitor
-            .visit(prepared.into_binding::<B, S>())
-            .map_err(Into::into)
+        visitor.visit(prepared.into_binding::<B, S>())
     }
 
     fn prepare<B, S>(

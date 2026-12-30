@@ -850,6 +850,10 @@ impl GroupGeometry {
         } = rows;
         let output_width = self.output;
         let sequential = self.reduction == GroupReduction::SequentialGroupOrder;
+        #[allow(
+            clippy::infallible_destructuring_match,
+            reason = "Metal builds also reduce device-resident products"
+        )]
         let outputs = match outputs {
             Products::Host(values) => values,
             #[cfg(all(feature = "metal", target_os = "macos"))]

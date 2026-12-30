@@ -353,7 +353,7 @@ fn binary16_projection_cpu(
                         *sum = binary16_mul_add(x.to_f32(), y.to_f32(), *sum);
                     }
                 }
-                if width % 8 != 0 {
+                if !width.is_multiple_of(8) {
                     for lane in &mut lanes[width % 8..] {
                         *lane += 0.;
                     }

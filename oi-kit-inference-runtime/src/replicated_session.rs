@@ -1197,6 +1197,10 @@ where
 
 /// Exact mutable-state ownership bound to one shared text session.
 #[derive(Debug, Clone, Eq, PartialEq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "The public session handoff owns state geometry inline on stateful ranks"
+)]
 pub enum SessionStateRealization {
     /// This rank owns the selected local state components and geometry.
     Stateful(SelectedStateRealization),

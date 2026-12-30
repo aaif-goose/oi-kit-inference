@@ -489,10 +489,6 @@ fn text_matches_ordinary_sampling_with_policy(
             seed: 827,
             ..Default::default()
         };
-        let trace = TraceLimits {
-            per_record_bytes: 16384,
-            total_bytes: 65536,
-        };
         let prepared = model.prepare_controlled_chat(&chat, settings).unwrap();
         let prompt = prepared.prompt_token_ids().to_vec();
         assert_eq!(prompt, [4, 2, 3, 7]);

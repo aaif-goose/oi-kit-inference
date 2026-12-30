@@ -637,11 +637,10 @@ pub(super) fn qwen3_vl_gguf(
         &vision_plan,
         |tensor| {
             use oi_kit_inference_checkpoint::schema::{GgufTypeConstraint, TensorOperation};
-            if moe && tensor.key.starts_with("v.blk.") && tensor.key.ends_with(".ffn_down.weight") {
-                GgmlType::F16
-            } else if projector_encoding == GgmlType::F16
-                && tensor.key.starts_with("v.patch_embd.weight")
-            {
+            let moe_down = moe && tensor.key.starts_with("v.blk.") && tensor.key.ends_with(".ffn_down.weight");
+            let f16_patch = projector_encoding == GgmlType::F16
+                && tensor.key.starts_with("v.patch_embd.weight");
+            if moe_down || f16_patch {
                 GgmlType::F16
             } else if tensor.encoding == GgufTypeConstraint::OperationClass(TensorOperation::Matrix)
                 && tensor.key != "v.position_embd.weight"

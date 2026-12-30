@@ -367,7 +367,6 @@ impl CacheAttentionAccumulator<CandleTensor, CandleContext> for RetainedHeadScan
         };
         let result = if let Some(start) = geometry.transient_context_start {
             retained_page_ranges(positions.clone(), geometry.prefix, start)
-                .into_iter()
                 .try_fold(0, |peak, range| {
                     scan_range(range).map(|bytes| peak.max(bytes))
                 })

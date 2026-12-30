@@ -403,7 +403,7 @@ pub(super) fn lfm3_gguf(root: &Path, encoding: super::Encoding, omni: bool) -> R
     } else {
         "LFM3-Audio"
     };
-    let attention = |layer: u32| (2..=22).contains(&layer) && layer % 2 == 0;
+    let attention = |layer: u32| (2..=22).contains(&layer) && layer.is_multiple_of(2);
     let mut vocabulary: Vec<_> = (0..128_000).map(|id| format!("<fixture_{id}>")).collect();
     for (id, token) in [
         (0, "x"),
@@ -440,7 +440,7 @@ pub(super) fn lfm3_gguf(root: &Path, encoding: super::Encoding, omni: bool) -> R
         ),
         (
             "tokenizer.ggml.token_type".into(),
-            V::Array(MetadataArray::Int32(vec![1; 128_000].into())),
+            V::Array(MetadataArray::Int32(vec![1; 128_000])),
         ),
         (
             "tokenizer.ggml.merges".into(),
@@ -455,8 +455,7 @@ pub(super) fn lfm3_gguf(root: &Path, encoding: super::Encoding, omni: bool) -> R
             V::Array(MetadataArray::Uint32(
                 (0..24)
                     .map(|layer| if attention(layer) { 4 } else { 0 })
-                    .collect::<Vec<_>>()
-                    .into(),
+                    .collect::<Vec<_>>(),
             )),
         ),
         (
@@ -464,8 +463,7 @@ pub(super) fn lfm3_gguf(root: &Path, encoding: super::Encoding, omni: bool) -> R
             V::Array(MetadataArray::Bool(
                 (0..24)
                     .map(|layer| attention(layer) && layer % 4 == 0)
-                    .collect::<Vec<_>>()
-                    .into(),
+                    .collect::<Vec<_>>(),
             )),
         ),
         (
@@ -631,7 +629,6 @@ pub(super) fn lfm3_gguf(root: &Path, encoding: super::Encoding, omni: bool) -> R
         vocabulary,
         [&backbone, &projector],
         omni,
-        encoding == AudioGgufEncoding::F16,
         storage,
     )
 }
@@ -794,7 +791,6 @@ fn execute_audio_gguf(
     vocabulary: Vec<String>,
     headers: [&oi_kit_inference_gguf::CheckpointHeader; 2],
     omni: bool,
-    compare_text: bool,
     storage: super::Encoding,
 ) -> Result<()> {
     use oi_kit_inference_gguf::{Checkpoint, GgmlType};
@@ -1103,7 +1099,7 @@ fn execute_audio_gguf(
             pcm.len(),
         );
         drop(session);
-        if compare_text {
+        if matches!(storage, super::Encoding::GgufF16) {
             compare_text_tasks(&artifact, &device, &factory)?;
         }
         Ok(())

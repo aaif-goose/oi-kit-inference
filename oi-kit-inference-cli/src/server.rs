@@ -206,12 +206,14 @@ pub(super) fn run(args: Args, overrides: AutomaticCliOverrides) -> Result<()> {
                     &overrides,
                     model,
                     draft.as_ref().map(|draft| draft.path.as_path()),
-                    device.as_ref(),
                     &devices,
-                    trial_plan.clone(),
-                    None,
-                    true,
-                    None,
+                    super::TextPlanOptions {
+                        device: device.as_ref(),
+                        trial_plan: trial_plan.clone(),
+                        benchmark_prompt: None,
+                        allow_sidecar: true,
+                        device_budget_limit: None,
+                    },
                 )?
                 else {
                     return Ok::<_, anyhow::Error>(None);

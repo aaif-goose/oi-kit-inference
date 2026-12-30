@@ -284,7 +284,7 @@ fn legacy_decoder_metadata(metadata: &Metadata) -> Result<Metadata, CheckpointEr
     )?;
     normalized.insert(
         "inkling2_loop.attention.sliding_window_pattern".into(),
-        MetadataValue::Array(MetadataArray::Bool(sliding.into())),
+        MetadataValue::Array(MetadataArray::Bool(sliding)),
     );
     Ok(normalized)
 }

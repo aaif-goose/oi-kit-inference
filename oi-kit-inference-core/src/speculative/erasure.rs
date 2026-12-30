@@ -94,6 +94,10 @@ pub trait ErasedGenerationExecutor<T: GenerationExecutorTypes, P> {
         temperature: f32,
     ) -> Result<(), GenerationError>;
     /// Ordinary complete-canvas refinement, retaining position score semantics.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The erased entry point mirrors SpeculativeExecutor::refine_block"
+    )]
     fn refine_block<'a>(
         &mut self,
         cache: &DynGenerationCache,
@@ -301,7 +305,7 @@ pub trait ErasedGenerationExecutor<T: GenerationExecutorTypes, P> {
         tokens: &[u32],
         cache: &mut DynGenerationCache,
         context: T::Context<'a>,
-    ) -> Result<Option<Submission<T::Logits, T::Completion>>, T::Error>
+    ) -> TargetDecodeResult<T::Logits, T::Completion, T::Error>
     where
         Self: 'a;
     /// Submits target verification.
@@ -776,7 +780,7 @@ where
         tokens: &[u32],
         cache: &mut DynGenerationCache,
         context: T::Context<'a>,
-    ) -> Result<Option<Submission<T::Logits, T::Completion>>, T::Error>
+    ) -> TargetDecodeResult<T::Logits, T::Completion, T::Error>
     where
         Self: 'a,
     {
@@ -1174,7 +1178,7 @@ impl<T: GenerationExecutorTypes, P> SpeculativeExecutor for DynGenerationExecuto
         tokens: &[u32],
         cache: &mut Self::Cache,
         context: Self::Context<'a>,
-    ) -> Result<Option<Submission<Self::Logits, Self::Completion>>, Self::Error>
+    ) -> TargetDecodeResult<Self::Logits, Self::Completion, Self::Error>
     where
         Self: 'a,
     {

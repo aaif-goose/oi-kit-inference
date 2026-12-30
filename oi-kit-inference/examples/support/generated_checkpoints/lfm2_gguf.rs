@@ -149,7 +149,7 @@ pub(super) fn generate(root: &Path, recipe: &str) -> Result<Fixture> {
     );
     metadata.insert(
         format!("{architecture}.attention.head_count_kv"),
-        V::Array(MetadataArray::Uint32(heads.into())),
+        V::Array(MetadataArray::Uint32(heads)),
     );
     let checkpoint = root.join("lfm2.gguf");
     fixtures::write_schema_gguf(&checkpoint, &metadata, &schema, |tensor| {

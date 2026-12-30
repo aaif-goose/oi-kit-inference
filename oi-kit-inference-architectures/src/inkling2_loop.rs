@@ -465,7 +465,7 @@ fn draft_plan_for(
         || draft.num_key_value_heads == 0
         || draft.num_attention_heads == 0
         || draft.head_dim == 0
-        || draft.head_dim % 2 != 0
+        || !draft.head_dim.is_multiple_of(2)
         || draft.block_size < 2
         || draft.block_size > draft.max_position_embeddings
         || draft.markov_rank == 0
@@ -485,7 +485,9 @@ fn draft_plan_for(
             .collect::<BTreeSet<_>>()
             .len()
             != draft.local_layer_ids.len()
-        || draft.num_attention_heads % draft.num_key_value_heads != 0
+        || !draft
+            .num_attention_heads
+            .is_multiple_of(draft.num_key_value_heads)
         || draft.q_bias
         || draft.o_bias
         || draft.markov_head_type != "rnn_hidden"
