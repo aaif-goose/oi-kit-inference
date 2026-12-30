@@ -10,7 +10,7 @@ if [ -n "$resource_dir" ]; then
   export BINDGEN_EXTRA_CLANG_ARGS="-resource-dir=$resource_dir ${BINDGEN_EXTRA_CLANG_ARGS:-}"
 fi
 cd "$crate_dir"
-out_dir="$(cargo build -p saferocm-sys --features generate-bindings --message-format=json \
+out_dir="$(cargo build --locked -p saferocm-sys --features generate-bindings --message-format=json \
   | sed -n 's/.*"package_id":"[^"]*saferocm-sys[^"]*".*"out_dir":"\([^"]*\)".*/\1/p' | tail -n 1)"
 [ -n "$out_dir" ] || { echo "could not determine OUT_DIR" >&2; exit 1; }
 for module in types hip hiprtc hipblaslt; do

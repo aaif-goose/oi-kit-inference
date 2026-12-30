@@ -23,7 +23,7 @@ targets = ["x86_64-unknown-linux-gnu"]
 generate-bindings = ["dep:bindgen"]
 
 [dependencies]
-libloading = "0.8"
+libloading = "0.9"
 
 [build-dependencies]
 bindgen = { workspace = true, optional = true }

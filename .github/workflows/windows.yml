@@ -45,7 +45,7 @@ jobs:
           Get-Command cl
       - name: Test the pure-Rust GGUF backend
         if: inputs.full
-        run: cargo test -p oi-kit-inference-gguf
+        run: cargo test --locked -p oi-kit-inference-gguf
       - name: Test the portable facade and CPU CLI
         # Unoptimized typed model construction runs on the test harness threads.
         env:
@@ -69,16 +69,16 @@ jobs:
           .\oi-kit-inference.exe --help
       - name: Build and final-link safemlx tests
         if: inputs.full
-        run: cargo test -p safemlx --lib --test events --no-run --no-default-features
+        run: cargo test --locked -p safemlx --lib --test events --no-run --no-default-features
       - name: Run Windows file-format tests, including Unicode Rust GGUF paths
         if: inputs.full
-        run: cargo test -p safemlx --lib --no-default-features ops::io::tests -- --test-threads=1
+        run: cargo test --locked -p safemlx --lib --no-default-features ops::io::tests -- --test-threads=1
       - name: Build a linked safemlx executable
         if: inputs.full
-        run: cargo build -p safemlx --example tutorial --no-default-features
+        run: cargo build --locked -p safemlx --example tutorial --no-default-features
       - name: Compile the backend-neutral integration tests
         if: inputs.full
-        run: cargo test -p safemlx-tests --no-run
+        run: cargo test --locked -p safemlx-tests --no-run
 
   cuda-msvc:
     if: inputs.full
@@ -101,10 +101,10 @@ jobs:
           if (-not ((nvcc --version) -match 'V13\.2\.86(?:,|$)')) { throw "CUDA 13.2.2 is required" }
       - name: Test the pure-Rust GGUF backend
         if: inputs.full
-        run: cargo test --release -p oi-kit-inference-gguf
+        run: cargo test --locked --release -p oi-kit-inference-gguf
       - name: Run safemlx CUDA tests
-        run: cargo test --release -p safemlx --features cuda --lib --no-default-features
+        run: cargo test --locked --release -p safemlx --features cuda --lib --no-default-features
       - name: Run CUDA device and numerical smoke test
-        run: cargo run --release -p safemlx --features cuda --example cuda_smoke --no-default-features
+        run: cargo run --locked --release -p safemlx --features cuda --example cuda_smoke --no-default-features
       - name: Run oi-kit-inference MLX integration tests with CUDA enabled
-        run: cargo test --release -p oi-kit-inference --no-default-features --features mlx,cuda
+        run: cargo test --locked --release -p oi-kit-inference --no-default-features --features mlx,cuda

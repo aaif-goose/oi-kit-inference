@@ -63,7 +63,7 @@ run_step() {
 
 cd "$repo"
 echo "building rocm_smoke (release)..."
-if ! cargo build -q --release -p saferocm --example rocm_smoke; then
+if ! cargo build --locked -q --release -p saferocm --example rocm_smoke; then
   echo "SUMMARY result=build-failed"
   exit 1
 fi
