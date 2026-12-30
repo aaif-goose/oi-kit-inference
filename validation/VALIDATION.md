@@ -960,7 +960,9 @@ executable or activate the environment first.
 
 The generated publisher uses [a CPU wheel lock](generated_checkpoints/requirements.txt)
 and [a Nanbeige overlay](generated_checkpoints/nanbeige.txt). Both require wheel
-hashes. The overlay shares the base installation except for its three pinned
+hashes. The generated publisher pins PyTorch 2.15.0 for the exact ATen revision
+checked by the Linux spectral reference and for NeMo RNNT inference on macOS.
+The overlay shares the base installation except for its three pinned
 packages. The [project](generated_checkpoints/pyproject.toml) selects the
 PyTorch CPU index for Linux torch and torchvision only. To refresh either
 lock, run its header command with uv 0.14.0 from its directory.
