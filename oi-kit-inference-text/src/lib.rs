@@ -11,6 +11,7 @@
 pub mod error;
 /// Tokenizer reconstruction from GGUF metadata.
 pub mod gguf;
+pub mod offsets;
 /// Importers for rank-ordered tiktoken vocabularies.
 pub mod tiktoken;
 /// Tokenizer wrappers and chat-template rendering utilities.

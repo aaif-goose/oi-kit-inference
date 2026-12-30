@@ -49,12 +49,12 @@ fn vision_declaration(config: &Value) -> Result<Declaration, ArtifactError> {
 
 pub(super) fn marker_id(
     processor: &Value,
-    tokenizer: &oi_kit_inference_text::tokenizer::Tokenizer,
+    token_to_id: impl Fn(&str) -> Option<u32>,
     key: &str,
 ) -> Result<i32, Error> {
     processor[key]
         .as_str()
-        .and_then(|token| tokenizer.token_to_id(token))
+        .and_then(token_to_id)
         .and_then(|id| i32::try_from(id).ok())
         .ok_or_else(|| Error::backend(format!("invalid Omni processor marker {key}")))
 }
@@ -62,13 +62,13 @@ pub(super) fn marker_id(
 pub(super) fn vision_tokens(
     config: &Value,
     processor: &Value,
-    tokenizer: &oi_kit_inference_text::tokenizer::Tokenizer,
+    token_to_id: impl Fn(&str) -> Option<u32>,
 ) -> Result<MediaTokens, Error> {
     let tokens = MediaTokens {
-        image_token_id: marker_id(processor, tokenizer, "image_token")?,
-        video_token_id: marker_id(processor, tokenizer, "video_token")?,
-        vision_start_token_id: marker_id(processor, tokenizer, "vision_start_token")?,
-        vision_end_token_id: marker_id(processor, tokenizer, "vision_end_token")?,
+        image_token_id: marker_id(processor, &token_to_id, "image_token")?,
+        video_token_id: marker_id(processor, &token_to_id, "video_token")?,
+        vision_start_token_id: marker_id(processor, &token_to_id, "vision_start_token")?,
+        vision_end_token_id: marker_id(processor, &token_to_id, "vision_end_token")?,
     };
     let vocab = config["text_config"]["vocab_size"].as_i64();
     if processor["vision_markers"] != true
@@ -179,7 +179,7 @@ impl PreparedOmni {
         let tokenizer =
             oi_kit_inference_text::tokenizer::Tokenizer::from_bytes(&speech.text_assets.tokenizer)
                 .map_err(checkpoint)?;
-        let tokens = vision_tokens(&config, &source, &tokenizer)?;
+        let tokens = vision_tokens(&config, &source, |token| tokenizer.token_to_id(token))?;
         let mut ids = [
             tokens.image_token_id,
             tokens.video_token_id,
@@ -192,8 +192,13 @@ impl PreparedOmni {
             speech.tokens.mixed_start,
         ];
         ids.sort_unstable();
-        if marker_id(&source, &tokenizer, "audio_token")? != speech.tokens.input
-            || marker_id(&source, &tokenizer, "audio_out_token")? != speech.tokens.output
+        if marker_id(&source, |token| tokenizer.token_to_id(token), "audio_token")?
+            != speech.tokens.input
+            || marker_id(
+                &source,
+                |token| tokenizer.token_to_id(token),
+                "audio_out_token",
+            )? != speech.tokens.output
             || ids.windows(2).any(|pair| pair[0] == pair[1])
         {
             return Err(checkpoint(

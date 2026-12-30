@@ -65,8 +65,9 @@ impl Sidecars {
             let document: Value = serde_json::from_slice(processor.as_deref().ok_or(
                 DecisionError::Declaration("d1 Omni processor metadata is required"),
             )?)?;
-            let tokens =
-                crate::lfm3::omni::vision_tokens(&config, &document, &preparation.tokenizer)?;
+            let tokens = crate::lfm3::omni::vision_tokens(&config, &document, |token| {
+                preparation.tokenizer.token_to_id(token)
+            })?;
             let audio = projector
                 .then(|| {
                     DecisionAudioProcessor::new(&config, &document, &preparation.tokenizer, tokens)
@@ -276,7 +277,7 @@ fn validate(
         .get("tokenizer.ggml.tokens")
         .and_then(MetadataValue::as_strings)
         .ok_or(DecisionError::Declaration("d1 GGUF tokenizer vocabulary"))?;
-    let vocabulary = oi_kit_inference_text::tokenizer::token_id_vocabulary(&preparation.tokenizer);
+    let vocabulary = preparation.tokenizer.token_id_vocabulary();
     if tokens.len() != preparation.vocab
         || vocabulary
             .iter()
