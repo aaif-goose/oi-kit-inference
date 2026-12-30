@@ -160,8 +160,8 @@ pub(in crate::qwen4_exp) fn prediction_block_entries(
 }
 
 /// Keep native blocks in tiled order when grouping would split a block.
-/// Converted weights and companions cannot supply raw blocks to a later
-/// tensor rank. In that case select the dense representation before binding.
+/// Converted weights and companions lack the raw blocks needed for tiled
+/// output, so select the dense representation before binding in that case.
 fn prepare_output_columns(
     parameters: &mut TargetParameters,
     checkpoint: &Checkpoint,

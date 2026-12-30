@@ -2,9 +2,6 @@
 
 use crate::store::{AdmittedFile, EncodedReadBatch, PayloadReads};
 
-mod decoded_view;
-pub use decoded_view::GgufDecodedView;
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,

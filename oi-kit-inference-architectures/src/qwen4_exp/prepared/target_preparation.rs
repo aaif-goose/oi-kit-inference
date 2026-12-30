@@ -295,7 +295,6 @@ impl TargetArtifactDeclaration {
                     .map_err(PreparationError::from)
                 })
                 .collect::<Result<_, _>>()?,
-            gguf_source: self.gguf_source.clone(),
         })
     }
 }

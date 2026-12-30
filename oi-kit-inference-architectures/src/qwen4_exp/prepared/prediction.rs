@@ -2,10 +2,6 @@
 use super::*;
 use crate::qwen4_exp::mtp::{PredictionLimits, PredictionSpec};
 
-#[path = "tensor_prediction.rs"]
-mod tensor;
-pub use tensor::PreparedTensorPrediction;
-
 /// Shared prediction weights and one bounded owner per depth. Token embeddings
 /// and output weights retain target identities and source provenance.
 #[derive(Clone)]

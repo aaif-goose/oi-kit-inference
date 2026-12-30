@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+Qwen4 tensor ranks are selected before binding checkpoint sources. This removes
+`PreparedTarget::tensor_partition`, `PreparedPrediction::tensor_partition` and
+`PreparedTensorPrediction`. For partitioned loads, attach any prediction head
+to the `TargetPreparationPlan` with `with_prediction` or `with_prediction_source`,
+then call `partition`, `select` and `bind`. The resulting `PreparedTargetPartition`
+exposes `tensor_target()` and `prediction_partition()`.
+
 ## 0.6.0
 
 Partitioned decoders support chunked text prefill. Processors identify when a draft can reuse the media prefix after edits to the final text. Qwen4 resumes plain text at the committed decoder position. Use runtime and codec 0.6 types for family plans and execution.

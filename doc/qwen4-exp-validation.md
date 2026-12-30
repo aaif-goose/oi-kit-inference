@@ -177,8 +177,9 @@ exercise 256-value blocks that span multiple value heads in `blk.N.ssm_out.weigh
 | `flash-next-gguf-unsloth-ud-iq3-xxs` | Q6_K |
 
 The mixer permutes channels into stored column order for these projections.
-A tensor rank that splits a native block reads a dense F32 view through the
-bound source. Weights with converted scale or bias companions use dense
+Before binding checkpoint sources, the rank plan selects dense F32 decoding
+for recurrent output projections whose column ranges split a native block.
+Weights with converted scale or bias companions use dense
 preparation when regrouping would split a stored block. The
 [Q4_K_M forecast](#q4_k_m-automatic-residency-forecast) checks residency
 for Q4_K recurrent outputs. Released whole-model FP32 parity for that file
