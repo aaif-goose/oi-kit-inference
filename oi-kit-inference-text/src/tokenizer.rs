@@ -922,22 +922,21 @@ where
 
 #[cfg(test)]
 mod tests {
+    fn template_tokenizer() -> Tokenizer {
+        Tokenizer::from_bytes(br#"{"model":{"type":"WordLevel","vocab":{},"unk_token":"<unk>"}}"#)
+            .unwrap()
+    }
+
     #[test]
     fn sparse_vocabulary_and_fingerprint_include_ids_beyond_entry_count() {
-        fn tokenizer(high: &str) -> tokenizers_legacy::Tokenizer {
-            tokenizers_legacy::Tokenizer::new(
-                tokenizers_legacy::models::wordlevel::WordLevel::builder()
-                    .vocab(
-                        [("a".to_owned(), 0), (high.to_owned(), 9)]
-                            .into_iter()
-                            .collect(),
-                    )
-                    .build()
-                    .unwrap(),
-            )
+        fn tokenizer(high: &str) -> super::TokenizerReader {
+            let config = serde_json::json!({"model": {
+                "type": "WordLevel", "vocab": {"a": 0, (high): 9}, "unk_token": "<unk>"
+            }});
+            super::TokenizerReader::from_bytes(serde_json::to_vec(&config).unwrap()).unwrap()
         }
-        let first = super::TokenizerReader::from_builder(tokenizer("b")).unwrap();
-        let second = super::TokenizerReader::from_builder(tokenizer("c")).unwrap();
+        let first = tokenizer("b");
+        let second = tokenizer("c");
         assert_eq!(first.get_vocab_size(true), 2);
         assert_eq!(
             super::token_id_vocabulary(&first)
@@ -955,14 +954,12 @@ mod tests {
     fn inconsistent_reverse_mapping_is_excluded() {
         // Duplicate Unigram spellings expose both IDs in the reverse direction,
         // while token_to_id selects only the canonical one.
-        let model = tokenizers_legacy::models::unigram::Unigram::from(
-            vec![("a".into(), 0.0), ("a".into(), -1.0)],
-            Some(0),
-            false,
+        let tokenizer = super::TokenizerReader::from_bytes(
+            br#"{"model": {
+                "type": "Unigram", "vocab": [["a",0.0],["a",-1.0]], "unk_id": 0, "byte_fallback": false
+            }}"#,
         )
         .unwrap();
-        let tokenizer =
-            super::TokenizerReader::from_builder(tokenizers_legacy::Tokenizer::new(model)).unwrap();
         let vocabulary = super::token_id_vocabulary(&tokenizer);
         let canonical = tokenizer.token_to_id("a").unwrap();
         assert_eq!(vocabulary.len(), 1);
@@ -1015,10 +1012,7 @@ mod tests {
             include_str!("../tests/fixtures/chat_templates/muse-glimmer-30b-97c77dff.jinja")
                 .strip_suffix('\n')
                 .expect("the fixture-only file terminator is documented");
-        let mut tokenizer = Tokenizer::from_bytes(
-            br#"{"model":{"type":"WordLevel","vocab":{},"unk_token":"<unk>"}}"#,
-        )
-        .unwrap();
+        let mut tokenizer = template_tokenizer();
         tokenizer.set_template_kwargs(serde_json::Map::from_iter([(
             "bos_token".into(),
             serde_json::json!(""),
@@ -1271,11 +1265,7 @@ mod tests {
 
     #[test]
     fn tokenizer_tojson_accepts_hugging_face_sort_and_separator_kwargs() {
-        let raw = tokenizers_legacy::Tokenizer::new(
-            tokenizers_legacy::models::wordlevel::WordLevel::default(),
-        );
-        let mut tokenizer =
-            super::Tokenizer::from_tokenizer(super::TokenizerReader::from_builder(raw).unwrap());
+        let mut tokenizer = template_tokenizer();
         let tools = [serde_json::json!({"zeta": 2, "alpha": 1})];
 
         let rendered = tokenizer
@@ -1326,11 +1316,7 @@ mod tests {
 
     #[test]
     fn test_tokenizer_template_kwargs_defaults_can_be_overridden() {
-        let raw = tokenizers_legacy::Tokenizer::new(
-            tokenizers_legacy::models::wordlevel::WordLevel::default(),
-        );
-        let mut tokenizer =
-            super::Tokenizer::from_tokenizer(super::TokenizerReader::from_builder(raw).unwrap());
+        let mut tokenizer = template_tokenizer();
         tokenizer.set_template_kwargs(serde_json::Map::from_iter([
             (
                 "bos_token".to_string(),

@@ -64,16 +64,6 @@ impl TokenizerReader {
         }
     }
 
-    // The rank and GGUF importers build mutable pipelines. Freeze their final
-    // configurations through the same loader used for tokenizer.json sidecars.
-    pub(crate) fn from_builder(
-        builder: tokenizers_legacy::Tokenizer,
-    ) -> Result<Self, TokenizerError> {
-        let json = builder.to_string(false)?;
-        drop(builder);
-        Self::from_bytes(json)
-    }
-
     /// Encodes a single text input.
     pub fn encode(
         &self,
