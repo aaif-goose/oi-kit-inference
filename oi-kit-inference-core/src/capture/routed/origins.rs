@@ -11,38 +11,6 @@ pub struct RoutedUnitOrigin {
     pub slot: usize,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn borrowed_origins_preserve_idle_peers_and_distinct_duplicate_positions() {
-        let origins = RoutedUnitOrigins::new(&[1, 0, 1], &[0, 0], 2).unwrap();
-        assert_eq!(origins.peer_count(), 3);
-        assert_eq!(origins.row_count(), 2);
-        assert_eq!(
-            origins.resolve(0),
-            Some(RoutedUnitOrigin {
-                source_peer: Some(0),
-                token: 0,
-                slot: 0
-            })
-        );
-        assert_eq!(
-            origins.resolve(1),
-            Some(RoutedUnitOrigin {
-                source_peer: Some(2),
-                token: 0,
-                slot: 0
-            })
-        );
-        assert_eq!(origins.resolve(2), None);
-        assert!(RoutedUnitOrigins::new(&[usize::MAX, 1], &[], 1).is_err());
-        assert!(RoutedUnitOrigins::new(&[1], &[], 1).is_err());
-        assert!(RoutedUnitOrigins::new(&[0], &[], 0).is_err());
-    }
-}
-
 /// Checked borrowed tags in peer-major exchange receive order. This is coordinate
 /// metadata, not admission, completion evidence or authority to copy native data.
 #[derive(Debug, Clone, Copy)]
@@ -103,5 +71,37 @@ impl<'a> RoutedUnitOrigins<'a> {
             start = end;
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn borrowed_origins_preserve_idle_peers_and_distinct_duplicate_positions() {
+        let origins = RoutedUnitOrigins::new(&[1, 0, 1], &[0, 0], 2).unwrap();
+        assert_eq!(origins.peer_count(), 3);
+        assert_eq!(origins.row_count(), 2);
+        assert_eq!(
+            origins.resolve(0),
+            Some(RoutedUnitOrigin {
+                source_peer: Some(0),
+                token: 0,
+                slot: 0
+            })
+        );
+        assert_eq!(
+            origins.resolve(1),
+            Some(RoutedUnitOrigin {
+                source_peer: Some(2),
+                token: 0,
+                slot: 0
+            })
+        );
+        assert_eq!(origins.resolve(2), None);
+        assert!(RoutedUnitOrigins::new(&[usize::MAX, 1], &[], 1).is_err());
+        assert!(RoutedUnitOrigins::new(&[1], &[], 1).is_err());
+        assert!(RoutedUnitOrigins::new(&[0], &[], 0).is_err());
     }
 }

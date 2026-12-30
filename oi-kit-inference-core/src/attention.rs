@@ -204,26 +204,6 @@ pub enum LayerScheduleError {
     },
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn validates_attention_schedule() {
-        let schedule = LayerSchedule::new(
-            3,
-            vec![
-                AttentionPolicy::Full,
-                AttentionPolicy::sliding(8).unwrap(),
-                AttentionPolicy::Full,
-            ],
-        )
-        .unwrap();
-        assert_eq!(schedule.fingerprint_component(), "f,s8,f");
-        assert_eq!(schedule.sliding_layer_count(), 1);
-        assert!(LayerSchedule::from_sliding_pattern(2, &[true], Some(4)).is_err());
-    }
-}
-
 /// Conservative fused attention scratch per batch item and query head.
 /// The score allowance covers all query rows. Partition storage bounds
 /// additional simultaneously live reductions across the entire invocation.
@@ -419,4 +399,24 @@ pub struct KeyBlockAttentionTiles {
     /// Retained accumulator roots, lazy reductions, cast and joined output,
     /// in bytes per output element across all completed query tiles.
     pub retained_output_bytes_per_element: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn validates_attention_schedule() {
+        let schedule = LayerSchedule::new(
+            3,
+            vec![
+                AttentionPolicy::Full,
+                AttentionPolicy::sliding(8).unwrap(),
+                AttentionPolicy::Full,
+            ],
+        )
+        .unwrap();
+        assert_eq!(schedule.fingerprint_component(), "f,s8,f");
+        assert_eq!(schedule.sliding_layer_count(), 1);
+        assert!(LayerSchedule::from_sliding_pattern(2, &[true], Some(4)).is_err());
+    }
 }

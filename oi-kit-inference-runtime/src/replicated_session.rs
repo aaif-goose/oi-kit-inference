@@ -1114,35 +1114,6 @@ fn record_successful_restoration<E>(
     Ok(())
 }
 
-#[cfg(test)]
-mod restoration_witness_tests {
-    use super::record_successful_restoration;
-
-    #[test]
-    fn failed_restore_and_stale_snapshot_do_not_prove_new_restoration() {
-        let mut generation = Some(0);
-        let before = generation;
-        assert!(record_successful_restoration(&mut generation, Err("restore failed")).is_err());
-        assert_eq!(generation, before);
-        record_successful_restoration(&mut generation, Ok::<_, ()>(())).unwrap();
-        assert_eq!(generation, Some(1));
-        let prior_restore = generation;
-        assert!(
-            record_successful_restoration(&mut generation, Err("later restore failed")).is_err()
-        );
-        assert_eq!(generation, prior_restore);
-    }
-
-    #[test]
-    fn restoration_counter_overflow_permanently_disables_the_witness() {
-        let mut generation = Some(u64::MAX);
-        record_successful_restoration(&mut generation, Ok::<_, ()>(())).unwrap();
-        assert_eq!(generation, None);
-        record_successful_restoration(&mut generation, Ok::<_, ()>(())).unwrap();
-        assert_eq!(generation, None);
-    }
-}
-
 #[derive(Default)]
 struct ReplicatedParameterMetadata {
     slots: Vec<crate::parameter_operations::PreparedParameterSlot>,
@@ -6132,4 +6103,33 @@ where
     A: LayeredArchitecture<B, M::State>,
 {
     M::BoundedPolicy::bind_bounded(storage)
+}
+
+#[cfg(test)]
+mod restoration_witness_tests {
+    use super::record_successful_restoration;
+
+    #[test]
+    fn failed_restore_and_stale_snapshot_do_not_prove_new_restoration() {
+        let mut generation = Some(0);
+        let before = generation;
+        assert!(record_successful_restoration(&mut generation, Err("restore failed")).is_err());
+        assert_eq!(generation, before);
+        record_successful_restoration(&mut generation, Ok::<_, ()>(())).unwrap();
+        assert_eq!(generation, Some(1));
+        let prior_restore = generation;
+        assert!(
+            record_successful_restoration(&mut generation, Err("later restore failed")).is_err()
+        );
+        assert_eq!(generation, prior_restore);
+    }
+
+    #[test]
+    fn restoration_counter_overflow_permanently_disables_the_witness() {
+        let mut generation = Some(u64::MAX);
+        record_successful_restoration(&mut generation, Ok::<_, ()>(())).unwrap();
+        assert_eq!(generation, None);
+        record_successful_restoration(&mut generation, Ok::<_, ()>(())).unwrap();
+        assert_eq!(generation, None);
+    }
 }

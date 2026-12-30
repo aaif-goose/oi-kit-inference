@@ -39,7 +39,12 @@ pub trait TextSnapshotBackend<
     /// No new random draw, model execution, or admission occurs here.
     fn assemble_generation_state(
         sampling: Self::SamplingState,
-        #[cfg(feature = "tensor-capture")] capture: Option<CaptureSession>,
+        #[cfg(feature = "tensor-capture")]
+        #[allow(
+            missing_docs,
+            reason = "Rust 1.101 checks this cfg parameter for method documentation"
+        )]
+        capture: Option<CaptureSession>,
     ) -> S::TextGenerationState;
     /// Absolute next prediction, including the inherited prefix.
     fn sampling_prediction(sampling: &Self::SamplingState) -> u64;

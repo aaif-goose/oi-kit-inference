@@ -297,7 +297,7 @@ impl<B: NeuralBackend> CharacterEmbedding<B> {
             local_output: spec.projection.output,
             tokens: table(spec.tokens)?,
             projection: B::linear(spec.projection, context)?,
-            continuation: spec.continuation.map(&table).transpose()?,
+            continuation: spec.continuation.map(table).transpose()?,
             special: spec.special.map(table).transpose()?,
         })
     }

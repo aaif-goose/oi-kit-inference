@@ -734,11 +734,17 @@ fn main() -> Result<()> {
     write_tensors(&tensor_path, &input_ids, &run)?;
 
     let decode_total_wall: Duration = run.decode_wall.iter().copied().sum();
-    let prefill_tokens_per_wall_second = (!run.prefill_wall.is_zero())
-        .then(|| input_ids.len() as f64 / run.prefill_wall.as_secs_f64());
-    let decode_tokens_per_wall_second = (!run.fed_token_ids.is_empty()
-        && !decode_total_wall.is_zero())
-    .then(|| run.fed_token_ids.len() as f64 / decode_total_wall.as_secs_f64());
+    let prefill_tokens_per_wall_second = if run.prefill_wall.is_zero() {
+        None
+    } else {
+        Some(input_ids.len() as f64 / run.prefill_wall.as_secs_f64())
+    };
+    let decode_tokens_per_wall_second =
+        if run.fed_token_ids.is_empty() || decode_total_wall.is_zero() {
+            None
+        } else {
+            Some(run.fed_token_ids.len() as f64 / decode_total_wall.as_secs_f64())
+        };
 
     let tensors = tensor_report(&input_ids, &run);
     // Under teacher forcing these are independent predictions conditioned on

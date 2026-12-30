@@ -28,7 +28,7 @@ impl AttentionPartition {
                 key.format.encoding(),
                 value
                     .as_ref()
-                    .map_or_else(|| implicit_value_format, |spec| spec.format.encoding()),
+                    .map_or(implicit_value_format, |spec| spec.format.encoding()),
             ),
             AttentionInputParameters::Fused { projection, .. } => {
                 let format = projection.format.encoding();

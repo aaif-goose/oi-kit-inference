@@ -6046,6 +6046,79 @@ impl SpeculativeSchedule {
     }
 }
 
+/// Generic backend mechanism needed by speculative composition.
+#[derive(Debug, Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[non_exhaustive]
+pub enum SpeculativeMechanism {
+    /// Backend-native tensor indexing, concatenation, and shape-preserving movement.
+    TensorOperations,
+    /// General neural operators needed to construct and execute the target or draft.
+    NeuralOperations,
+    /// Routed or grouped neural operators required by a selected model family.
+    GroupedNeuralOperations,
+    /// Hyper-connection and hyper-head operators required by a selected model family.
+    HyperNeuralOperations,
+    /// Checkpoint payload decoding and backend-native parameter materialization.
+    PayloadMaterialization,
+    /// Generic logits processing and probability construction.
+    LogitsProcessing,
+    /// Generic categorical or deterministic token selection.
+    Sampling,
+    /// Forkable random state and stable random substreams.
+    Randomness,
+    /// Architecture-shaped prediction or assistant state storage.
+    StateStorage,
+    /// Attention over a retained publication of committed target keys and values.
+    RetainedAttention,
+    /// Placement and residency of materialized payload and mutable speculative state.
+    StorageResidency,
+    /// Exact completion retaining submitted resources.
+    ExactCompletion,
+    /// Architecture-declared activation observation and replacement.
+    Observation,
+    /// Component timing collection and attribution.
+    Timing,
+    /// Native target and draft execution queue binding.
+    QueueBinding,
+    /// Communication required by an architecture-declared distributed realization.
+    Communication,
+    /// Exact target/draft agreement before canonical state is committed.
+    Agreement,
+    /// Publication of only canonically committed tokens and semantic events.
+    Publication,
+    /// Ordered handoff between distinct queues on one device.
+    SameDeviceHandoff,
+    /// Tensor storage can be queried from a separately opened context on the same device.
+    SameDeviceAttentionBorrow,
+    /// Shape- and dtype-preserving transfer between devices.
+    CrossDeviceTransfer,
+}
+
+/// Generic speculative mechanisms implemented by a backend.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct SpeculativeMechanismCapabilities {
+    mechanisms: std::collections::BTreeSet<SpeculativeMechanism>,
+}
+
+impl SpeculativeMechanismCapabilities {
+    /// Creates a fail-closed capability set.
+    pub fn new(mechanisms: impl IntoIterator<Item = SpeculativeMechanism>) -> Self {
+        Self {
+            mechanisms: mechanisms.into_iter().collect(),
+        }
+    }
+
+    /// Returns supported mechanisms in stable order.
+    pub const fn mechanisms(&self) -> &std::collections::BTreeSet<SpeculativeMechanism> {
+        &self.mechanisms
+    }
+
+    /// Returns whether one exact generic mechanism is supported.
+    pub fn supports(&self, mechanism: SpeculativeMechanism) -> bool {
+        self.mechanisms.contains(&mechanism)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     mod origin;
@@ -9947,78 +10020,5 @@ mod tests {
             trace.borrow().as_slice()[..4],
             ["submit", "wait", "drop_completion", "restore"]
         );
-    }
-}
-
-/// Generic backend mechanism needed by speculative composition.
-#[derive(Debug, Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
-#[non_exhaustive]
-pub enum SpeculativeMechanism {
-    /// Backend-native tensor indexing, concatenation, and shape-preserving movement.
-    TensorOperations,
-    /// General neural operators needed to construct and execute the target or draft.
-    NeuralOperations,
-    /// Routed or grouped neural operators required by a selected model family.
-    GroupedNeuralOperations,
-    /// Hyper-connection and hyper-head operators required by a selected model family.
-    HyperNeuralOperations,
-    /// Checkpoint payload decoding and backend-native parameter materialization.
-    PayloadMaterialization,
-    /// Generic logits processing and probability construction.
-    LogitsProcessing,
-    /// Generic categorical or deterministic token selection.
-    Sampling,
-    /// Forkable random state and stable random substreams.
-    Randomness,
-    /// Architecture-shaped prediction or assistant state storage.
-    StateStorage,
-    /// Attention over a retained publication of committed target keys and values.
-    RetainedAttention,
-    /// Placement and residency of materialized payload and mutable speculative state.
-    StorageResidency,
-    /// Exact completion retaining submitted resources.
-    ExactCompletion,
-    /// Architecture-declared activation observation and replacement.
-    Observation,
-    /// Component timing collection and attribution.
-    Timing,
-    /// Native target and draft execution queue binding.
-    QueueBinding,
-    /// Communication required by an architecture-declared distributed realization.
-    Communication,
-    /// Exact target/draft agreement before canonical state is committed.
-    Agreement,
-    /// Publication of only canonically committed tokens and semantic events.
-    Publication,
-    /// Ordered handoff between distinct queues on one device.
-    SameDeviceHandoff,
-    /// Tensor storage can be queried from a separately opened context on the same device.
-    SameDeviceAttentionBorrow,
-    /// Shape- and dtype-preserving transfer between devices.
-    CrossDeviceTransfer,
-}
-
-/// Generic speculative mechanisms implemented by a backend.
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub struct SpeculativeMechanismCapabilities {
-    mechanisms: std::collections::BTreeSet<SpeculativeMechanism>,
-}
-
-impl SpeculativeMechanismCapabilities {
-    /// Creates a fail-closed capability set.
-    pub fn new(mechanisms: impl IntoIterator<Item = SpeculativeMechanism>) -> Self {
-        Self {
-            mechanisms: mechanisms.into_iter().collect(),
-        }
-    }
-
-    /// Returns supported mechanisms in stable order.
-    pub const fn mechanisms(&self) -> &std::collections::BTreeSet<SpeculativeMechanism> {
-        &self.mechanisms
-    }
-
-    /// Returns whether one exact generic mechanism is supported.
-    pub fn supports(&self, mechanism: SpeculativeMechanism) -> bool {
-        self.mechanisms.contains(&mechanism)
     }
 }

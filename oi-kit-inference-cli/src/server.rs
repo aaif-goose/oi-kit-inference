@@ -1174,7 +1174,11 @@ fn log_generation(
     let generated = output.token_ids().len();
     let decode = generated.saturating_sub(1);
     let rate = |tokens: usize, duration: Duration| {
-        (tokens > 0 && !duration.is_zero()).then(|| tokens as f64 / duration.as_secs_f64())
+        if tokens == 0 || duration.is_zero() {
+            None
+        } else {
+            Some(tokens as f64 / duration.as_secs_f64())
+        }
     };
     let mut memory = factory
         .allocator_observation()

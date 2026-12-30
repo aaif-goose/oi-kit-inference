@@ -1490,10 +1490,10 @@ pub fn prepare_model_sources(
         .retained_architecture()
         .unwrap_or(plan.inspection().architecture_plan());
     let projection = complete_architecture.prediction_target_projection_ref()?;
-    let (architecture, admitted_extension) = projection.map_or_else(
-        || (complete_architecture, None),
-        |(target, extension)| (target, Some(extension)),
-    );
+    let (architecture, admitted_extension) = projection
+        .map_or((complete_architecture, None), |(target, extension)| {
+            (target, Some(extension))
+        });
     let prediction_extension = match (admitted_extension, selected_prediction_extension) {
         (Some(admitted), Some(selected)) if admitted.same_admission(selected) => {
             Some(selected.clone())

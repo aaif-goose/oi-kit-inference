@@ -54,11 +54,11 @@ pub(super) fn register(
         let input = descriptor
             .observations
             .get(&transform.input)
-            .ok_or_else(&invalid)?;
+            .ok_or_else(invalid)?;
         let point = descriptor
             .observations
             .get(&transform.output)
-            .ok_or_else(&invalid)?;
+            .ok_or_else(invalid)?;
         if input.axes.is_none() || input.axes != point.axes {
             return Err(invalid().into());
         }
@@ -68,8 +68,8 @@ pub(super) fn register(
                 let original = transform
                     .input
                     .strip_suffix(".effective")
-                    .ok_or_else(&invalid)?;
-                let point = descriptor.observations.get(original).ok_or_else(&invalid)?;
+                    .ok_or_else(invalid)?;
+                let point = descriptor.observations.get(original).ok_or_else(invalid)?;
                 if point.axes != input.axes
                     || point.position != ObservationPosition::BeforeIntervention
                 {
@@ -120,7 +120,7 @@ fn register_one(
             .observations
             .get(path)
             .and_then(|point| point.axes.as_deref())
-            .ok_or_else(&invalid)
+            .ok_or_else(invalid)
     };
     let input_axes = axes(&transform.input)?;
     let output_axes = axes(&transform.output)?;
@@ -232,7 +232,7 @@ fn register_one(
                     SymbolicDimension::Known(width) => Some(width),
                     _ => None,
                 })
-                .ok_or_else(&invalid)?;
+                .ok_or_else(invalid)?;
             // A normalization of the complete last axis requires that complete
             // axis on each invocation. Replication is independent of PP ownership.
             if input
@@ -278,7 +278,7 @@ fn register_one(
             let width = groups
                 .checked_mul(*input_width)
                 .filter(|width| *width > 0)
-                .ok_or_else(&invalid)?;
+                .ok_or_else(invalid)?;
             if *output_width == 0
                 || input_axes.len() != 3
                 || output_axes.len() != 4
@@ -301,7 +301,7 @@ fn register_one(
     let point = descriptor
         .observations
         .get(&transform.output)
-        .ok_or_else(&invalid)?;
+        .ok_or_else(invalid)?;
     if point.position
         != if transform.effective_output.is_some() {
             ObservationPosition::BeforeIntervention
@@ -348,7 +348,7 @@ pub(super) fn complete_groups(
     }
     let mut selected = Vec::with_capacity(coordinates.local_count() / width);
     for local in (0..coordinates.local_count()).step_by(width) {
-        let first = coordinates.local_to_global(local).ok_or_else(&invalid)?;
+        let first = coordinates.local_to_global(local).ok_or_else(invalid)?;
         if !first.is_multiple_of(width)
             || (0..width)
                 .any(|offset| coordinates.local_to_global(local + offset) != Some(first + offset))

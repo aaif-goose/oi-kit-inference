@@ -2463,13 +2463,7 @@ fn optional_btree_usize(
     };
     let value = value
         .to_u32_vec()
-        .and_then(|values| {
-            values
-                .as_slice()
-                .first()
-                .copied()
-                .filter(|_| values.len() == 1)
-        })
+        .and_then(|values| values.first().copied().filter(|_| values.len() == 1))
         .ok_or_else(|| invalid_metadata(key))?;
     usize::try_from(value)
         .map(Some)

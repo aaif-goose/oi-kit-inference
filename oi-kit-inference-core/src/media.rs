@@ -497,101 +497,6 @@ fn validate_bindings(
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn image(value: u8) -> Media {
-        Media::Image(RgbImage::new(vec![value; 3], 1, 1).unwrap())
-    }
-
-    #[test]
-    fn chat_composition_and_tokenization_preserve_exact_order() {
-        let request = MultimodalRequest::from_chat(
-            "before<image>middle<image>after",
-            &[
-                MediaBinding::new("<image>", image(1)),
-                MediaBinding::new("<image>", image(2)),
-            ],
-        )
-        .unwrap();
-        let tokenized = request
-            .tokenize::<std::convert::Infallible>(|text| {
-                Ok(text
-                    .as_bytes()
-                    .iter()
-                    .map(|byte| u32::from(*byte))
-                    .collect())
-            })
-            .unwrap();
-        assert_eq!(tokenized.segments().len(), 5);
-        assert!(matches!(
-            &tokenized.segments()[0],
-            TokenizedMultimodalSegment::TokenIds(ids)
-                if ids == &[98, 101, 102, 111, 114, 101]
-        ));
-        assert!(matches!(
-            &tokenized.segments()[1],
-            TokenizedMultimodalSegment::Media(Media::Image(image)) if image.pixels() == [1, 1, 1]
-        ));
-        assert!(matches!(
-            &tokenized.segments()[3],
-            TokenizedMultimodalSegment::Media(Media::Image(image)) if image.pixels() == [2, 2, 2]
-        ));
-    }
-
-    #[test]
-    fn validation_rejects_bad_media_and_placeholder_contracts() {
-        assert!(matches!(
-            RgbImage::new(vec![0; 2], 1, 1),
-            Err(MediaRequestError::InvalidRgbImage { .. })
-        ));
-        assert!(Audio::new(vec![f32::NAN], 16_000).is_err());
-        assert!(Video::new(Vec::new(), None, VideoSampling::All).is_err());
-        assert!(matches!(
-            MultimodalRequest::from_chat(
-                "<image>",
-                &[
-                    MediaBinding::new("<image>", image(1)),
-                    MediaBinding::new("<image>", image(2)),
-                ],
-            ),
-            Err(MediaRequestError::PlaceholderCount { .. })
-        ));
-    }
-
-    #[test]
-    fn semantic_fingerprint_is_stable_and_distinguishes_equal_geometry_payloads() {
-        fn request(image_value: u8, audio_value: f32) -> TokenizedMultimodalRequest {
-            MultimodalRequest::new(vec![
-                MultimodalSegment::TokenIds(vec![7, 11]),
-                MultimodalSegment::Media(Media::Image(
-                    RgbImage::new(vec![image_value; 12], 2, 2).unwrap(),
-                )),
-                MultimodalSegment::Media(Media::Audio(
-                    Audio::new(vec![audio_value; 4], 16_000).unwrap(),
-                )),
-            ])
-            .unwrap()
-            .tokenize::<std::convert::Infallible>(|_| unreachable!())
-            .unwrap()
-        }
-
-        let first = request(3, 0.25);
-        let same = request(3, 0.25);
-        let changed_image = request(4, 0.25);
-        let changed_audio = request(3, 0.5);
-
-        let fingerprint = first.semantic_content_fingerprint();
-        assert_eq!(fingerprint, same.semantic_content_fingerprint());
-        assert_eq!(fingerprint, first.semantic_content_fingerprint());
-        assert_ne!(fingerprint, changed_image.semantic_content_fingerprint());
-        assert_ne!(fingerprint, changed_audio.semantic_content_fingerprint());
-        assert_eq!(fingerprint.len(), 71);
-        assert!(fingerprint.starts_with("sha256:"));
-    }
-}
-
 /// One generic host-media or tensor operation required by neutral preparation.
 #[derive(Debug, Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[non_exhaustive]
@@ -690,5 +595,100 @@ impl MediaPrimitiveCapabilities {
     /// Largest supported native tensor dimension.
     pub const fn maximum_dimension(&self) -> u64 {
         self.maximum_dimension
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn image(value: u8) -> Media {
+        Media::Image(RgbImage::new(vec![value; 3], 1, 1).unwrap())
+    }
+
+    #[test]
+    fn chat_composition_and_tokenization_preserve_exact_order() {
+        let request = MultimodalRequest::from_chat(
+            "before<image>middle<image>after",
+            &[
+                MediaBinding::new("<image>", image(1)),
+                MediaBinding::new("<image>", image(2)),
+            ],
+        )
+        .unwrap();
+        let tokenized = request
+            .tokenize::<std::convert::Infallible>(|text| {
+                Ok(text
+                    .as_bytes()
+                    .iter()
+                    .map(|byte| u32::from(*byte))
+                    .collect())
+            })
+            .unwrap();
+        assert_eq!(tokenized.segments().len(), 5);
+        assert!(matches!(
+            &tokenized.segments()[0],
+            TokenizedMultimodalSegment::TokenIds(ids)
+                if ids == &[98, 101, 102, 111, 114, 101]
+        ));
+        assert!(matches!(
+            &tokenized.segments()[1],
+            TokenizedMultimodalSegment::Media(Media::Image(image)) if image.pixels() == [1, 1, 1]
+        ));
+        assert!(matches!(
+            &tokenized.segments()[3],
+            TokenizedMultimodalSegment::Media(Media::Image(image)) if image.pixels() == [2, 2, 2]
+        ));
+    }
+
+    #[test]
+    fn validation_rejects_bad_media_and_placeholder_contracts() {
+        assert!(matches!(
+            RgbImage::new(vec![0; 2], 1, 1),
+            Err(MediaRequestError::InvalidRgbImage { .. })
+        ));
+        assert!(Audio::new(vec![f32::NAN], 16_000).is_err());
+        assert!(Video::new(Vec::new(), None, VideoSampling::All).is_err());
+        assert!(matches!(
+            MultimodalRequest::from_chat(
+                "<image>",
+                &[
+                    MediaBinding::new("<image>", image(1)),
+                    MediaBinding::new("<image>", image(2)),
+                ],
+            ),
+            Err(MediaRequestError::PlaceholderCount { .. })
+        ));
+    }
+
+    #[test]
+    fn semantic_fingerprint_is_stable_and_distinguishes_equal_geometry_payloads() {
+        fn request(image_value: u8, audio_value: f32) -> TokenizedMultimodalRequest {
+            MultimodalRequest::new(vec![
+                MultimodalSegment::TokenIds(vec![7, 11]),
+                MultimodalSegment::Media(Media::Image(
+                    RgbImage::new(vec![image_value; 12], 2, 2).unwrap(),
+                )),
+                MultimodalSegment::Media(Media::Audio(
+                    Audio::new(vec![audio_value; 4], 16_000).unwrap(),
+                )),
+            ])
+            .unwrap()
+            .tokenize::<std::convert::Infallible>(|_| unreachable!())
+            .unwrap()
+        }
+
+        let first = request(3, 0.25);
+        let same = request(3, 0.25);
+        let changed_image = request(4, 0.25);
+        let changed_audio = request(3, 0.5);
+
+        let fingerprint = first.semantic_content_fingerprint();
+        assert_eq!(fingerprint, same.semantic_content_fingerprint());
+        assert_eq!(fingerprint, first.semantic_content_fingerprint());
+        assert_ne!(fingerprint, changed_image.semantic_content_fingerprint());
+        assert_ne!(fingerprint, changed_audio.semantic_content_fingerprint());
+        assert_eq!(fingerprint.len(), 71);
+        assert!(fingerprint.starts_with("sha256:"));
     }
 }

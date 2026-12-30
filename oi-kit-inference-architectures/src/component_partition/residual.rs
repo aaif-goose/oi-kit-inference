@@ -37,8 +37,8 @@ pub(super) fn register(
         let output = descriptor
             .observations
             .get(&cycle.output)
-            .ok_or_else(&invalid)?;
-        let axes = output.axes.as_deref().ok_or_else(&invalid)?;
+            .ok_or_else(invalid)?;
+        let axes = output.axes.as_deref().ok_or_else(invalid)?;
         let [batch, sequence, hidden] = axes else {
             return Err(invalid().into());
         };
@@ -77,14 +77,14 @@ pub(super) fn register(
             &cycle.output,
             &cycle.effective_output,
         ] {
-            let point = descriptor.observations.get(path).ok_or_else(&invalid)?;
+            let point = descriptor.observations.get(path).ok_or_else(invalid)?;
             if point.axes.as_deref() != Some(axes) {
                 return Err(invalid().into());
             }
             let original = if point.position
                 == oi_kit_inference_core::ObservationPosition::AfterIntervention
             {
-                path.strip_suffix(".effective").ok_or_else(&invalid)?
+                path.strip_suffix(".effective").ok_or_else(invalid)?
             } else {
                 path.as_str()
             };

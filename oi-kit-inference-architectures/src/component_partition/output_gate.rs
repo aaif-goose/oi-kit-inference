@@ -21,11 +21,11 @@ pub(super) fn insert_observations(
     let invalid =
         || CaptureError::Invalid(format!("invalid scalar output gate for {}", component.id));
     let point = |path: &str, position: Option<Position>| {
-        let point = descriptor.observations.get(path).ok_or_else(&invalid)?;
+        let point = descriptor.observations.get(path).ok_or_else(invalid)?;
         if position.is_some_and(|position| point.position != position) {
             return Err(invalid());
         }
-        point.axes.as_deref().ok_or_else(&invalid)
+        point.axes.as_deref().ok_or_else(invalid)
     };
     let input = point(&gate.input, None)?;
     if !descriptor

@@ -73,6 +73,18 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference-architectures/src/component_partition.rs",
+      "all": true
+    },
+    {
+      "prefix": "oi-kit-inference-architectures/src/component_partition/",
+      "all": true
+    },
+    {
+      "path": "oi-kit-inference-architectures/src/decoder/attention_partition.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-architectures/src/partitioned_execution.rs",
       "all": true
     },

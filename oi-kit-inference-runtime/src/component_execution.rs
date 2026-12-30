@@ -620,7 +620,7 @@ impl ComponentDefinition {
                         .collect::<std::collections::BTreeMap<_, _>>()
                 })
                 .get(usage.target.as_str())
-                .ok_or_else(&invalid)?;
+                .ok_or_else(invalid)?;
             let admitted = owned.owner().has_unit_consumer(group, address.index());
             if logical.trim().is_empty() || !admitted || declared.contains_key(&logical) {
                 return Err(invalid());

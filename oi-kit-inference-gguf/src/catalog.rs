@@ -1341,8 +1341,8 @@ fn shard_paths(path: &Path, split_count: usize) -> Result<Vec<PathBuf>> {
             path.display()
         ))
     };
-    let (prefix_and_no, filename_count) = stem.rsplit_once("-of-").ok_or_else(&invalid_name)?;
-    let (prefix, filename_no) = prefix_and_no.rsplit_once('-').ok_or_else(&invalid_name)?;
+    let (prefix_and_no, filename_count) = stem.rsplit_once("-of-").ok_or_else(invalid_name)?;
+    let (prefix, filename_no) = prefix_and_no.rsplit_once('-').ok_or_else(invalid_name)?;
     let valid_digits =
         |value: &str| value.len() == 5 && value.bytes().all(|byte| byte.is_ascii_digit());
     if prefix.is_empty() || !valid_digits(filename_no) || !valid_digits(filename_count) {

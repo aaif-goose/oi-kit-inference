@@ -538,7 +538,7 @@ impl ComponentPartitionLayout {
         let observation_local = |path: &str| {
             component
                 .and_then(|definition| definition.observation_invocation(path))
-                .map(&owns_invocation)
+                .map(owns_invocation)
         };
         // This inspection-only view projects declared references onto canonical
         // placement; it allocates neither parameter storage nor execution units.
@@ -764,16 +764,16 @@ impl ComponentPartitionLayout {
                     .component_transforms
                     .iter()
                     .find(|transform| transform.id == residual.transform_id)
-                    .ok_or_else(&invalid)?;
+                    .ok_or_else(invalid)?;
                 let point = descriptor
                     .observations
                     .get(&transform.input)
-                    .ok_or_else(&invalid)?;
+                    .ok_or_else(invalid)?;
                 let mut node = descriptor
                     .nodes
                     .iter()
                     .find(|node| node.id == point.node_id)
-                    .ok_or_else(&invalid)?;
+                    .ok_or_else(invalid)?;
                 // The readout declares an invocation, independently of parameter
                 // sharing. Resolve the input's containing block and prove the
                 // declared layer before registering its complete residual axes.
@@ -781,12 +781,12 @@ impl ComponentPartitionLayout {
                     if node.kind == oi_kit_inference_core::ArchitectureNodeKind::DecoderBlock {
                         break;
                     }
-                    let parent = node.parent.as_ref().ok_or_else(&invalid)?;
+                    let parent = node.parent.as_ref().ok_or_else(invalid)?;
                     node = descriptor
                         .nodes
                         .iter()
                         .find(|node| &node.id == parent)
-                        .ok_or_else(&invalid)?;
+                        .ok_or_else(invalid)?;
                 }
                 if node.kind != oi_kit_inference_core::ArchitectureNodeKind::DecoderBlock
                     || node.layer_index != Some(residual.layer_index)
@@ -805,8 +805,8 @@ impl ComponentPartitionLayout {
                     let input = transform
                         .input
                         .strip_suffix(".effective")
-                        .ok_or_else(&invalid)?;
-                    let original = descriptor.observations.get(input).ok_or_else(&invalid)?;
+                        .ok_or_else(invalid)?;
+                    let original = descriptor.observations.get(input).ok_or_else(invalid)?;
                     if original.position
                         != oi_kit_inference_core::ObservationPosition::BeforeIntervention
                         || original.axes != point.axes
