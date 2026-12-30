@@ -11,6 +11,7 @@ import dataclasses
 import logging
 import math
 import random
+import sys
 from abc import ABC, abstractmethod
 from collections import OrderedDict
 from functools import lru_cache
@@ -191,12 +192,24 @@ def rnnt(decoder_weights, joint_weights, config, frames, labels, *, score_after_
     joint.update(log_softmax=False, fuse_loss_wer=False)
     predictor = bind(lib.RNNTDecoder(**decoder), decoder_weights)
     projection = bind(lib.RNNTJoint(**joint), joint_weights)
-    prediction, state = predictor.predict(None, add_sos=True, batch_size=1)
+
+    def predict(label, **kwargs):
+        # macOS oneDNN cannot create the FP32 LSTM primitive. Limit native
+        # ATen execution to the predictor, leaving joint scoring unchanged.
+        backend = contextlib.nullcontext()
+        if sys.platform == "darwin":
+            backend = torch.backends.mkldnn.flags(
+                enabled=False, deterministic=None, allow_tf32=None, fp32_precision=None
+            )
+        with backend:
+            return predictor.predict(label, **kwargs)
+
+    prediction, state = predict(None, add_sos=True, batch_size=1)
     rows = []
     for index, frame in enumerate(frames.unbind(dim=1)):
         rows.append(projection.joint(frame[:, None], prediction[:, -1:]).flatten())
         if index < len(labels):
-            prediction, state = predictor.predict(torch.tensor([[labels[index]]]), state=state, add_sos=False)
+            prediction, state = predict(torch.tensor([[labels[index]]]), state=state, add_sos=False)
             if score_after_label:
                 # The next decision is blank, on the same acoustic frame.
                 rows.append(projection.joint(frame[:, None], prediction[:, -1:]).flatten())

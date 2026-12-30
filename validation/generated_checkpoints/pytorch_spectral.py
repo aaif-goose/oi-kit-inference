@@ -21,7 +21,7 @@ import torch
 
 @functools.cache
 def operators():
-    if torch.version.git_version != "d0f2af8b66b20da4baa50644c0cd3f887a2eae2e":
+    if torch.version.git_version != publisher_sources.PYTORCH_REVISION:
         raise RuntimeError("unexpected PyTorch revision for the spectral reference")
     caps = torch.cpu.get_capabilities()
     if not (caps.get("avx2") and caps.get("fma3")):

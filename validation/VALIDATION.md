@@ -399,7 +399,7 @@ outside the supported real factorizations use RustFFT's host planner.
   The reference uses PyTorch's non-MKL FP32 operator choices for this
   analysis. On Linux x86-64 the CPU wheel selects MKL by default. A
   [scoped CPU registration](generated_checkpoints/pytorch_spectral.py)
-  supplies the wheel's SLEEF cosine and the [pinned PocketFFT transform](https://github.com/pytorch/pytorch/blob/d0f2af8b66b20da4baa50644c0cd3f887a2eae2e/aten/src/ATen/native/mkl/SpectralOps.cpp#L276-L302)
+  supplies the wheel's SLEEF cosine and the [pinned PocketFFT transform](https://github.com/pytorch/pytorch/blob/3136e671b6655d0fc6b0ac390914ce030fdb473c/aten/src/ATen/native/mkl/SpectralOps.cpp#L276-L302)
   for that request. PyTorch constructs the window and STFT frames.
   LiquidAI runs the full encoder and code selection on the original PCM.
   The reference checks the PyTorch revision, source digest, operator
@@ -410,7 +410,10 @@ outside the supported real factorizations use RustFFT's host planner.
   frames. Full artifacts start from 6,400 PCM samples (`frontend-rnnt`).
   Compact artifacts begin at 33 mel rows (`speech-rnnt`). NeMo uses its
   streaming configuration and cached Conformer forward and sends its own
-  unprojected encoder outputs to its predictor and joint. The first four frames use
+  unprojected encoder outputs to its predictor and joint. On macOS, oneDNN
+  cannot create the FP32 LSTM primitive. Each predictor call uses PyTorch's
+  native LSTM and restores the backend settings before joint scoring.
+  The first four frames use
   labels `[1, 3, 2, 4]`, one per frame followed by blank. The fifth uses
   blank alone. All nine vocabulary rows and greedy IDs are compared.
   Both TTS runs use the same
@@ -960,8 +963,8 @@ executable or activate the environment first.
 
 The generated publisher uses [a CPU wheel lock](generated_checkpoints/requirements.txt)
 and [a Nanbeige overlay](generated_checkpoints/nanbeige.txt). Both require wheel
-hashes. The generated publisher pins PyTorch 2.15.0 for the exact ATen revision
-checked by the Linux spectral reference and for NeMo RNNT inference on macOS.
+hashes. The generated publisher pins PyTorch 2.16.0 and the Linux spectral
+reference checks its exact ATen revision.
 The overlay shares the base installation except for its three pinned
 packages. The [project](generated_checkpoints/pyproject.toml) selects the
 PyTorch CPU index for Linux torch and torchvision only. To refresh either

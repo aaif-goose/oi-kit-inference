@@ -81,7 +81,8 @@ FILES = {
     ),
 }
 
-# Non-MKL ATen fallback pinned by PyTorch d0f2af8b66b20da4baa50644c0cd3f887a2eae2e.
+# PyTorch pins this PocketFFT revision for the non-MKL ATen fallback.
+PYTORCH_REVISION = "3136e671b6655d0fc6b0ac390914ce030fdb473c"
 LINUX_X86_64 = sys.platform == "linux" and platform.machine() == "x86_64"
 if LINUX_X86_64:
     FILES["pocketfft_hdronly.h"] = (
