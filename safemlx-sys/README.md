@@ -39,6 +39,11 @@ CUDA driver API version and MLX version, including beneath `MLX_PTX_CACHE_DIR`.
 Kernel-load failures report the CUDA error name, numeric code and description
 alongside the driver JIT log, which can be empty for cubin load failures.
 
+The MLX C wrapper generators use a separate [Python wheel lock](src/mlx-c/python/requirements.txt).
+Install it in a dedicated environment with
+`python -m pip install --require-hashes --only-binary=:all: -r src/mlx-c/python/requirements.txt`
+from this directory. Ordinary Cargo builds use the checked-in wrapper.
+
 ## Backends
 
 | Target | Backend selection |
