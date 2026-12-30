@@ -364,64 +364,7 @@ pub fn select_processor_execution(
     request: &ProcessorSelectionRequest,
     capabilities: &MediaPrimitiveCapabilities,
 ) -> Result<SelectedProcessorExecution, ProcessorSelectionError> {
-    let mut issues = Vec::new();
-    for modality in request.projected_modalities.difference(&request.modalities) {
-        issues.push(format!(
-            "{} projected embeddings require the modality to be requested",
-            modality.as_str()
-        ));
-    }
-    let mut available_raw_media = request.available_raw_media
-        && request
-            .modalities
-            .iter()
-            .any(|modality| *modality != InputModality::Text);
-    for modality in &request.modalities {
-        let Some(requirement) = requirements.modality(*modality) else {
-            issues.push(format!("architecture input modality {}", modality.as_str()));
-            continue;
-        };
-        if requirement.maximum_dimension > capabilities.maximum_dimension() {
-            issues.push(format!(
-                "{} native dimension {}",
-                modality.as_str(),
-                requirement.maximum_dimension
-            ));
-        }
-        if request.prepared_tensors
-            && (!requirement.prepared_tensor
-                || !capabilities.prepared_modalities().contains(modality))
-        {
-            issues.push(format!("{} prepared tensors", modality.as_str()));
-        }
-        if request.projected_modalities.contains(modality)
-            && (!requirement.projected_embeddings
-                || !capabilities.projected_modalities().contains(modality))
-        {
-            issues.push(format!("{} projected embeddings", modality.as_str()));
-        }
-        if (request.raw_media || request.available_raw_media) && *modality != InputModality::Text {
-            let mut raw_issues = Vec::new();
-            if requirement.raw_primitives.is_empty()
-                || !capabilities.raw_modalities().contains(modality)
-            {
-                raw_issues.push(format!("{} raw media", modality.as_str()));
-            }
-            for primitive in requirement
-                .raw_primitives
-                .difference(capabilities.primitives())
-            {
-                raw_issues.push(format!("{} primitive {primitive:?}", modality.as_str()));
-            }
-            if raw_issues.is_empty() {
-                continue;
-            }
-            available_raw_media = false;
-            if request.raw_media {
-                issues.extend(raw_issues);
-            }
-        }
-    }
+    let (issues, available_raw_media) = processor_issues(requirements, request, capabilities);
     if issues.is_empty() {
         Ok(SelectedProcessorExecution {
             requirements: requirements.clone(),
@@ -432,7 +375,182 @@ pub fn select_processor_execution(
             request_budget: None,
         })
     } else {
-        Err(ProcessorSelectionError::new(issues))
+        Err(ProcessorSelectionError::new(
+            issues.into_iter().map(|issue| issue.detail),
+        ))
+    }
+}
+
+/// Origin of one processor-selection issue.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum ProcessorIssueSource {
+    /// The architecture declaration or the request itself cannot be realized.
+    Architecture,
+    /// The backend does not report a required mechanism fact.
+    Capability,
+}
+
+struct ProcessorIssue {
+    source: ProcessorIssueSource,
+    detail: String,
+}
+
+/// Collects every selection issue in stable order, together with whether
+/// optionally available raw media remains selectable.
+fn processor_issues(
+    requirements: &ProcessorExecutionRequirements,
+    request: &ProcessorSelectionRequest,
+    capabilities: &MediaPrimitiveCapabilities,
+) -> (Vec<ProcessorIssue>, bool) {
+    use ProcessorIssueSource::{Architecture, Capability};
+    let issue = |source, detail| ProcessorIssue { source, detail };
+    let mut issues = Vec::new();
+    for modality in request.projected_modalities.difference(&request.modalities) {
+        issues.push(issue(
+            Architecture,
+            format!(
+                "{} projected embeddings require the modality to be requested",
+                modality.as_str()
+            ),
+        ));
+    }
+    let mut available_raw_media = request.available_raw_media
+        && request
+            .modalities
+            .iter()
+            .any(|modality| *modality != InputModality::Text);
+    for modality in &request.modalities {
+        let Some(requirement) = requirements.modality(*modality) else {
+            issues.push(issue(
+                Architecture,
+                format!("architecture input modality {}", modality.as_str()),
+            ));
+            continue;
+        };
+        if requirement.maximum_dimension > capabilities.maximum_dimension() {
+            issues.push(issue(
+                Capability,
+                format!(
+                    "{} native dimension {}",
+                    modality.as_str(),
+                    requirement.maximum_dimension
+                ),
+            ));
+        }
+        if request.prepared_tensors
+            && (!requirement.prepared_tensor
+                || !capabilities.prepared_modalities().contains(modality))
+        {
+            issues.push(issue(
+                if requirement.prepared_tensor {
+                    Capability
+                } else {
+                    Architecture
+                },
+                format!("{} prepared tensors", modality.as_str()),
+            ));
+        }
+        if request.projected_modalities.contains(modality)
+            && (!requirement.projected_embeddings
+                || !capabilities.projected_modalities().contains(modality))
+        {
+            issues.push(issue(
+                if requirement.projected_embeddings {
+                    Capability
+                } else {
+                    Architecture
+                },
+                format!("{} projected embeddings", modality.as_str()),
+            ));
+        }
+        if (request.raw_media || request.available_raw_media) && *modality != InputModality::Text {
+            let mut raw_issues = Vec::new();
+            if requirement.raw_primitives.is_empty()
+                || !capabilities.raw_modalities().contains(modality)
+            {
+                raw_issues.push(issue(
+                    if requirement.raw_primitives.is_empty() {
+                        Architecture
+                    } else {
+                        Capability
+                    },
+                    format!("{} raw media", modality.as_str()),
+                ));
+            }
+            for primitive in requirement
+                .raw_primitives
+                .difference(capabilities.primitives())
+            {
+                raw_issues.push(issue(
+                    Capability,
+                    format!("{} primitive {primitive:?}", modality.as_str()),
+                ));
+            }
+            if raw_issues.is_empty() {
+                continue;
+            }
+            available_raw_media = false;
+            if request.raw_media {
+                issues.extend(raw_issues);
+            }
+        }
+    }
+    (issues, available_raw_media)
+}
+
+/// How a load whose media components are optional realizes its inputs.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum OptionalMediaSelection {
+    /// Select media preparation through [`select_processor_execution`].
+    Media,
+    /// Prepare only the independently usable text model.
+    TextOnly(TextOnlyReason),
+}
+
+/// Why a load with optional media components prepares text only.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum TextOnlyReason {
+    /// The caller disabled media execution.
+    Disabled,
+    /// The backend reports no mechanism for the architecture's default media
+    /// preparation.
+    MediaUnsupported,
+}
+
+/// Decides, before selection and from facts only, whether a load whose media
+/// components are optional prepares media or only its text model.
+///
+/// `architecture_default` is the processor request that ordinary loading of
+/// the architecture would select. Disabled media always selects text.
+/// Required media always selects media, so its strict selection reports its
+/// own failure. The architecture default selects text only when its request
+/// cannot be realized and every reason is a missing backend fact; a request
+/// the architecture itself cannot satisfy keeps media selection and fails.
+pub fn select_optional_media(
+    intent: &crate::MediaLoadRequest,
+    requirements: &ProcessorExecutionRequirements,
+    architecture_default: &ProcessorSelectionRequest,
+    capabilities: &MediaPrimitiveCapabilities,
+) -> OptionalMediaSelection {
+    match intent {
+        crate::MediaLoadRequest::Disabled => {
+            OptionalMediaSelection::TextOnly(TextOnlyReason::Disabled)
+        }
+        crate::MediaLoadRequest::Required(_) => OptionalMediaSelection::Media,
+        crate::MediaLoadRequest::ArchitectureDefault => {
+            let (issues, _) = processor_issues(requirements, architecture_default, capabilities);
+            if !issues.is_empty()
+                && issues
+                    .iter()
+                    .all(|issue| issue.source == ProcessorIssueSource::Capability)
+            {
+                OptionalMediaSelection::TextOnly(TextOnlyReason::MediaUnsupported)
+            } else {
+                OptionalMediaSelection::Media
+            }
+        }
     }
 }
 

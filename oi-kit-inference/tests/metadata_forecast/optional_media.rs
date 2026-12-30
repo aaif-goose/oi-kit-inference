@@ -121,6 +121,85 @@ impl PreparationMechanismProvider for MediaMechanisms {
     }
 }
 
+/// Text and image requirements, the image declaring prepared tensors or not,
+/// with the processor request ordinary loading builds for them.
+fn image_requirements(
+    prepared: bool,
+) -> (ProcessorExecutionRequirements, ProcessorSelectionRequest) {
+    use InputModality::{Image, Text};
+    let requirements = ProcessorExecutionRequirements::new([
+        ModalityProcessorRequirements::new(Text, [], true, true, 4096).unwrap(),
+        ModalityProcessorRequirements::new(
+            Image,
+            [ProcessorPrimitive::RgbNormalize],
+            prepared,
+            true,
+            1024,
+        )
+        .unwrap(),
+    ])
+    .unwrap();
+    let request = ProcessorSelectionRequest::new([Text, Image])
+        .with_prepared_tensors(true)
+        .with_projected_modalities([Text, Image])
+        .with_available_raw_media(true);
+    (requirements, request)
+}
+
+fn text_facts() -> MediaPrimitiveCapabilities {
+    let text = [InputModality::Text];
+    MediaPrimitiveCapabilities::new([], text, text, [], u64::MAX)
+}
+
+/// A default request the architecture itself cannot satisfy is never
+/// answered with text, even where the backend also lacks media facts.
+#[test]
+fn optional_media_default_keeps_architecture_issues() {
+    let select = |prepared, facts: &MediaPrimitiveCapabilities| {
+        let (requirements, request) = image_requirements(prepared);
+        select_optional_media(
+            &MediaLoadRequest::ArchitectureDefault,
+            &requirements,
+            &request,
+            facts,
+        )
+    };
+    assert_eq!(
+        select(true, &text_facts()),
+        OptionalMediaSelection::TextOnly(TextOnlyReason::MediaUnsupported)
+    );
+    assert_eq!(
+        select(true, &MediaMechanisms.processor_capabilities()),
+        OptionalMediaSelection::Media
+    );
+    // Undeclared prepared image tensors plus missing image facts.
+    assert_eq!(select(false, &text_facts()), OptionalMediaSelection::Media);
+    assert_eq!(
+        select(false, &MediaMechanisms.processor_capabilities()),
+        OptionalMediaSelection::Media
+    );
+}
+
+/// Required media always selects media, so strict selection reports its own
+/// error.
+#[test]
+fn optional_media_required_never_selects_text() {
+    let (requirements, request) = image_requirements(true);
+    let required = MediaLoadRequest::Required(
+        MediaExecutionPolicy::new(ProcessorSelectionRequest::new([InputModality::Image])).unwrap(),
+    );
+    for facts in [
+        text_facts(),
+        Mechanisms.processor_capabilities(),
+        MediaMechanisms.processor_capabilities(),
+    ] {
+        assert_eq!(
+            select_optional_media(&required, &requirements, &request, &facts),
+            OptionalMediaSelection::Media
+        );
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Layout {
     Composite,
