@@ -1,8 +1,8 @@
 diff --git a/mlx/CMakeLists.txt b/mlx/CMakeLists.txt
-index 94f9e6e..1b9633c 100644
+index f6c58d3..2fff701 100644
 --- a/mlx/CMakeLists.txt
 +++ b/mlx/CMakeLists.txt
-@@ -18,6 +18,7 @@ target_sources(
+@@ -17,6 +17,7 @@ target_sources(
            ${CMAKE_CURRENT_SOURCE_DIR}/random.cpp
            ${CMAKE_CURRENT_SOURCE_DIR}/scheduler.cpp
            ${CMAKE_CURRENT_SOURCE_DIR}/stream.cpp
@@ -11,7 +11,7 @@ index 94f9e6e..1b9633c 100644
            ${CMAKE_CURRENT_SOURCE_DIR}/transforms.cpp
            ${CMAKE_CURRENT_SOURCE_DIR}/utils.cpp
 diff --git a/mlx/allocator.h b/mlx/allocator.h
-index 06ce9e4..b25b454 100644
+index b8323bc..885ba7e 100644
 --- a/mlx/allocator.h
 +++ b/mlx/allocator.h
 @@ -3,6 +3,7 @@
@@ -34,7 +34,7 @@ index 06ce9e4..b25b454 100644
    Data(const Data& other) = delete;
    Data& operator=(const Data& other) = delete;
 diff --git a/mlx/array.cpp b/mlx/array.cpp
-index cf49a0f..e5403e7 100644
+index b390667..559ae0e 100644
 --- a/mlx/array.cpp
 +++ b/mlx/array.cpp
 @@ -5,6 +5,7 @@
@@ -45,7 +45,7 @@ index cf49a0f..e5403e7 100644
  #include "mlx/transforms.h"
  #include "mlx/transforms_impl.h"
  
-@@ -165,6 +166,7 @@ bool array::is_tracer() const {
+@@ -168,6 +169,7 @@ bool array::is_tracer() const {
  
  void array::set_data(allocator::Data data) {
    array_desc_->data = std::make_shared<Data>(std::move(data));
@@ -53,7 +53,7 @@ index cf49a0f..e5403e7 100644
    array_desc_->offset = 0;
    array_desc_->data_size = size();
    array_desc_->flags.contiguous = true;
-@@ -180,6 +182,7 @@ void array::set_data(
+@@ -183,6 +185,7 @@ void array::set_data(
      Flags flags,
      int64_t offset) {
    array_desc_->data = std::make_shared<Data>(std::move(data));
@@ -62,7 +62,7 @@ index cf49a0f..e5403e7 100644
    array_desc_->data_size = data_size;
    array_desc_->strides = std::move(strides);
 diff --git a/mlx/array.h b/mlx/array.h
-index 59ab941..0918618 100644
+index ddc0352..29cc52f 100644
 --- a/mlx/array.h
 +++ b/mlx/array.h
 @@ -2,6 +2,7 @@
@@ -102,36 +102,6 @@ index 59ab941..0918618 100644
    }
  
    /** The array's siblings. */
-diff --git a/mlx/backend/common/buffer_cache.h b/mlx/backend/common/buffer_cache.h
-index 27648b2..215e7f5 100644
---- a/mlx/backend/common/buffer_cache.h
-+++ b/mlx/backend/common/buffer_cache.h
-@@ -47,12 +47,21 @@ class BufferCache {
- 
-   void recycle_to_cache(T* buf) {
-     assert(buf);
--    // Add to cache.
--    BufferHolder* bh = new BufferHolder(buf);
--    add_at_head(bh);
-     size_t size = get_size_(buf);
-+    // Recycling occurs in buffer destructors. A cache is optional: allocation
-+    // failure must free the buffer, not throw during recovery unwinding or
-+    // leave a linked holder without its map entry.
-+    BufferHolder* bh = nullptr;
-+    try {
-+      bh = new BufferHolder(buf);
-+      buffer_pool_.emplace(size, bh);
-+    } catch (...) {
-+      delete bh;
-+      free_(buf);
-+      return;
-+    }
-+    add_at_head(bh);
-     pool_size_ += size;
--    buffer_pool_.emplace(size, bh);
-   }
- 
-   int release_cached_buffers(size_t min_bytes_to_free) {
 diff --git a/mlx/backend/no_gpu/event.cpp b/mlx/backend/no_gpu/event.cpp
 index c6df8ad..e01932f 100644
 --- a/mlx/backend/no_gpu/event.cpp
@@ -332,7 +302,7 @@ index 1b4cb63..ad0c1a2 100644
    } while (n > 0 && allocator::over_memory_limit());
  }
 diff --git a/mlx/scheduler.h b/mlx/scheduler.h
-index 3a15fbb..91f118a 100644
+index 0c41611..7481f26 100644
 --- a/mlx/scheduler.h
 +++ b/mlx/scheduler.h
 @@ -3,6 +3,7 @@
@@ -343,7 +313,7 @@ index 3a15fbb..91f118a 100644
  #include <cstdint>
  #include <deque>
  #include <exception>
-@@ -20,6 +21,8 @@
+@@ -21,6 +22,8 @@
  #include "mlx/device.h"
  #include "mlx/stream.h"
  
@@ -352,10 +322,10 @@ index 3a15fbb..91f118a 100644
  namespace mlx::core::scheduler {
  
  struct StreamProgress {
-@@ -209,7 +212,15 @@ class MLX_API Scheduler {
-     }
-   }
+@@ -212,7 +215,15 @@ class MLX_API Scheduler {
  
+   // Block the caller when too many tasks or too much memory is in flight.
+   // Commits the GPU streams in open_streams first so that tasks can finish.
 -  void wait_for_capacity(const std::set<Stream>& open_streams);
 +  void wait_for_capacity(const std::set<Stream>& open_streams,
 +                         submission::Record* recovery = nullptr);
@@ -369,7 +339,7 @@ index 3a15fbb..91f118a 100644
  
   private:
    friend Stream mlx::core::new_stream(Device d);
-@@ -252,8 +263,9 @@ inline void notify_task_completion(const Stream& stream) {
+@@ -256,8 +267,9 @@ inline void notify_task_completion(const Stream& stream) {
    scheduler().notify_task_completion(stream);
  }
  
@@ -380,7 +350,7 @@ index 3a15fbb..91f118a 100644
 +  scheduler().wait_for_capacity(open_streams, recovery);
  }
  
- inline std::shared_ptr<std::string> stream_error(const Stream& stream) {
+ // Counts as an active task until done() is called or it is destroyed, so a
 diff --git a/mlx/submission.cpp b/mlx/submission.cpp
 new file mode 100644
 index 0000000..6dc4342
@@ -1078,10 +1048,10 @@ index 0000000..e3481ec
 +
 +} // namespace mlx::core::submission
 diff --git a/mlx/transforms.cpp b/mlx/transforms.cpp
-index 105cbb8..6336f67 100644
+index 93e411f..e4c0fce 100644
 --- a/mlx/transforms.cpp
 +++ b/mlx/transforms.cpp
-@@ -19,6 +19,7 @@
+@@ -18,6 +18,7 @@
  #include "mlx/ops.h"
  #include "mlx/primitives.h"
  #include "mlx/scheduler.h"
@@ -1089,9 +1059,9 @@ index 105cbb8..6336f67 100644
  #include "mlx/transforms.h"
  #include "mlx/transforms_impl.h"
  #include "mlx/utils.h"
-@@ -135,11 +136,96 @@ int& detail::InExportTracing::counter() {
+@@ -144,11 +145,96 @@ int& detail::InBackward::counter() {
+   return counter_;
  }
- thread_local int detail::RetainGraph::tracing_counter{0};
  
 +namespace {
 +struct EvalSubmissionRecord : submission::Record {
@@ -1187,7 +1157,7 @@ index 105cbb8..6336f67 100644
  
    // Make an effort to choose a good output stream, and only create the default
    // stream when there is no other choice.
-@@ -154,21 +240,19 @@ array eval_impl(
+@@ -163,21 +249,19 @@ array eval_impl(
      return default_stream(default_device());
    }();
  
@@ -1216,7 +1186,7 @@ index 105cbb8..6336f67 100644
    {
      auto e = Event{stream};
      e.set_value(1);
-@@ -293,54 +377,71 @@ array eval_impl(
+@@ -302,54 +386,71 @@ array eval_impl(
      }
    }
  
@@ -1310,13 +1280,13 @@ index 105cbb8..6336f67 100644
 +    }
  
 -      if (arr.primitive().device() == Device::gpu) {
--        gpu::eval(arr);
+-        gpu::eval(arr, needs_fence.contains(arr.id()));
 -      } else {
 -        cpu::eval(arr);
 -      }
 +    recovery->begin_primitive();
 +    if (arr.primitive().device() == Device::gpu) {
-+      gpu::eval(arr);
++      gpu::eval(arr, needs_fence.contains(arr.id()));
 +    } else {
 +      cpu::eval(arr);
 +    }
@@ -1328,7 +1298,7 @@ index 105cbb8..6336f67 100644
  
  #ifndef NDEBUG
        // The synchronizer has no output data.
-@@ -349,66 +450,28 @@ array eval_impl(
+@@ -358,82 +459,54 @@ array eval_impl(
        }
  #endif
  
@@ -1346,27 +1316,54 @@ index 105cbb8..6336f67 100644
 -            }
 -          };
 -
--      arr.set_status(array::Status::evaluated);
 -      // TODO Maybe always want the fence coherent kernel in the same cbuf
 -      // as the other kernels?
 -      maybe_update_fence(arr);
 -      for (auto& sib : arr.siblings()) {
--        sib.set_status(array::Status::evaluated);
 -        maybe_update_fence(sib);
 -      }
 -      if (!arr.is_tracer()) {
 -        arr.detach();
--      }
++    scheduler::wait_for_capacity(open_streams, recovery);
++    auto maybe_update_fence = [&fences, &needs_fence, stream](const array& a) {
++      if (auto nf = needs_fence.find(a.id()); nf != needs_fence.end()) {
++        auto it = fences.find(stream.index);
++        if (it == fences.end()) {
++          it = fences.emplace(stream.index, Fence{stream}).first;
++        }
++        nf->second.value = it->second.update(stream, a, nf->second.cross_device);
+       }
 -    }
+-
+-    // Stop before signaling so both samples are ready on completion.
+-    if (timer) {
+-      timer->stop();
+-    }
++    };
+ 
+-    // Signal the event in its stream
+-    for (auto& s : open_streams) {
+-      if (auto e = events.find(s.index); e != events.end()) {
+-        e->second.signal(s);
+-      }
+-      if (s.device == Device::gpu) {
+-        gpu::finalize(s);
+-      }
++    // TODO Maybe always want the fence coherent kernel in the same cbuf
++    // as the other kernels?
++    maybe_update_fence(arr);
++    for (auto& sib : arr.siblings()) {
++      maybe_update_fence(sib);
+     }
 -  } catch (...) {
 -    // A primitive threw from inside its eval (e.g. argument validation in
--    // eval_gpu, or a JIT compile failure). Arrays evaluated earlier in this
--    // tape are already marked evaluated, but their kernels sit in pending
--    // command buffers that only the epilogue below would commit, and events
--    // attached during this eval would never be signaled. Left that way, a
--    // later read of an affected array returns an unwritten buffer or blocks
--    // forever. Signal the events and flush the touched streams, then let the
--    // exception propagate.
+-    // eval_gpu, or a JIT compile failure), or signaling or finalizing a stream
+-    // failed. Arrays evaluated earlier in this tape are already marked
+-    // evaluated, but their kernels sit in pending command buffers that only
+-    // the finalize step would commit, and events attached during this eval
+-    // would never be signaled. Left that way, a later read of an affected
+-    // array returns an unwritten buffer or blocks forever. Signal the events
+-    // and flush the touched streams, then let the exception propagate.
 -    for (auto& [idx, e] : events) {
 -      try {
 -        auto es = e.stream();
@@ -1374,31 +1371,29 @@ index 105cbb8..6336f67 100644
 -        open_streams.insert(es);
 -      } catch (...) {
 -      }
--    }
++    if (!arr.is_tracer()) {
++      arr.detach();
+     }
 -    // Commit GPU streams before the wait.
 -    for (auto& s : open_streams) {
 -      if (s.device == Device::gpu) {
 -        try {
 -          gpu::finalize(s);
 -        } catch (...) {
-+    scheduler::wait_for_capacity(open_streams, recovery);
-+    auto maybe_update_fence = [&fences, &needs_fence, stream](const array& a) {
-+      if (auto nf = needs_fence.find(a.id()); nf != needs_fence.end()) {
-+        auto it = fences.find(stream.index);
-+        if (it == fences.end()) {
-+          it = fences.emplace(stream.index, Fence{stream}).first;
-         }
-+        nf->second.value = it->second.update(stream, a, nf->second.cross_device);
-       }
-+    };
+-        }
+-      }
++  }
 +
-+    arr.set_status(array::Status::evaluated);
-+    // TODO Maybe always want the fence coherent kernel in the same cbuf
-+    // as the other kernels?
-+    maybe_update_fence(arr);
-+    for (auto& sib : arr.siblings()) {
-+      sib.set_status(array::Status::evaluated);
-+      maybe_update_fence(sib);
++  // Record the stop timestamp before the completion event. Consequently a
++  // completed timed token also guarantees that both samples are resolvable.
++  if (timer) {
++    timer->stop();
++  }
++
++  // Signal the event in its stream
++  for (auto& s : open_streams) {
++    if (auto e = events.find(s.index); e != events.end()) {
++      e->second.signal(s);
      }
 -    for (auto& s : open_streams) {
 -      try {
@@ -1406,15 +1401,10 @@ index 105cbb8..6336f67 100644
 -      } catch (...) {
 -        // Preserve the original exception.
 -      }
-+    if (!arr.is_tracer()) {
-+      arr.detach();
++    if (s.device == Device::gpu) {
++      gpu::finalize(s);
      }
 -    throw;
-   }
- 
-   // Record the stop timestamp before the completion event. Consequently a
-@@ -427,7 +490,16 @@ array eval_impl(
-     }
    }
  
 +  recovery->release_success_outputs();
@@ -1430,7 +1420,7 @@ index 105cbb8..6336f67 100644
  }
  
  void async_eval(std::vector<array> outputs) {
-@@ -507,6 +579,8 @@ void Completion::wait() const {
+@@ -513,6 +586,8 @@ void Completion::wait() const {
    if (event_) {
      event_->wait();
    }
@@ -1439,7 +1429,7 @@ index 105cbb8..6336f67 100644
  }
  
  void Completion::wait(Stream stream) const {
-@@ -521,11 +595,38 @@ void Completion::wait(Stream stream) const {
+@@ -527,11 +602,38 @@ void Completion::wait(Stream stream) const {
              << ".";
      throw std::invalid_argument(message.str());
    }
@@ -1480,7 +1470,7 @@ index 105cbb8..6336f67 100644
  }
  
  double Completion::elapsed_seconds() const {
-@@ -585,10 +686,14 @@ void eval(std::vector<array> outputs) {
+@@ -591,10 +693,14 @@ void eval(std::vector<array> outputs) {
      for (auto& x : outputs) {
        x.wait();
      }

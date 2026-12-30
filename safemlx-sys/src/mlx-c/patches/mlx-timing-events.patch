@@ -1,8 +1,8 @@
 diff --git a/mlx/CMakeLists.txt b/mlx/CMakeLists.txt
-index d5a0abe..94f9e6e 100644
+index c834f25..f6c58d3 100644
 --- a/mlx/CMakeLists.txt
 +++ b/mlx/CMakeLists.txt
-@@ -18,6 +18,7 @@ target_sources(
+@@ -17,6 +17,7 @@ target_sources(
            ${CMAKE_CURRENT_SOURCE_DIR}/random.cpp
            ${CMAKE_CURRENT_SOURCE_DIR}/scheduler.cpp
            ${CMAKE_CURRENT_SOURCE_DIR}/stream.cpp
@@ -11,7 +11,7 @@ index d5a0abe..94f9e6e 100644
            ${CMAKE_CURRENT_SOURCE_DIR}/utils.cpp
            ${CMAKE_CURRENT_SOURCE_DIR}/linalg.cpp
 diff --git a/mlx/backend/cuda/CMakeLists.txt b/mlx/backend/cuda/CMakeLists.txt
-index b9e93a2..df53ced 100644
+index b555c05..60a53c7 100644
 --- a/mlx/backend/cuda/CMakeLists.txt
 +++ b/mlx/backend/cuda/CMakeLists.txt
 @@ -29,6 +29,7 @@ target_sources(
@@ -139,7 +139,7 @@ index 0000000..7c80901
 +
 +} // namespace mlx::core::gpu
 diff --git a/mlx/backend/metal/CMakeLists.txt b/mlx/backend/metal/CMakeLists.txt
-index 0488b68..11be9e7 100644
+index c10e5fc..aa2983d 100644
 --- a/mlx/backend/metal/CMakeLists.txt
 +++ b/mlx/backend/metal/CMakeLists.txt
 @@ -185,6 +185,7 @@ target_sources(
@@ -151,10 +151,10 @@ index 0488b68..11be9e7 100644
            ${CMAKE_CURRENT_SOURCE_DIR}/ternary.cpp
            ${CMAKE_CURRENT_SOURCE_DIR}/unary.cpp
 diff --git a/mlx/backend/metal/device.cpp b/mlx/backend/metal/device.cpp
-index 9820959..2f0c77f 100644
+index 9950bfc..c6636d1 100644
 --- a/mlx/backend/metal/device.cpp
 +++ b/mlx/backend/metal/device.cpp
-@@ -16,6 +16,7 @@
+@@ -17,6 +17,7 @@
  
  #include "mlx/backend/common/utils.h"
  #include "mlx/backend/metal/device.h"
@@ -162,7 +162,7 @@ index 9820959..2f0c77f 100644
  #include "mlx/backend/metal/event.h"
  #include "mlx/backend/metal/metal.h"
  #include "mlx/backend/metal/utils.h"
-@@ -351,6 +352,23 @@ CommandEncoder::~CommandEncoder() {
+@@ -377,6 +378,23 @@ CommandEncoder::~CommandEncoder() {
    queue_.reset();
  }
  
@@ -186,27 +186,36 @@ index 9820959..2f0c77f 100644
  void CommandEncoder::set_buffer(
      const MTL::Buffer* buf,
      int idx,
-@@ -563,11 +581,18 @@ void CommandEncoder::commit(std::function<void()> completion) {
-   // Metal locks a command buffer's residency at commit time, so attach any
-   // sets created since the last commit first.
-   residency_sets_.attach_new_sets(queue_.get(), sets_attached_);
-+  if (timer_) {
-+    timer_->submitted();
-+  }
-   buffer_->addCompletedHandler(
-       [&error_ = error_,
-+       timer = timer_,
-        wait_events = std::move(wait_events_),
-        signal_events = std::move(signal_events_),
-        completion = std::move(completion)](MTL::CommandBuffer* cbuf) mutable {
-+        if (timer) {
-+          timer->record(cbuf);
-+        }
-         if (completion) {
-           completion();
-         }
+@@ -607,6 +625,7 @@ void CommandEncoder::commit(std::function<void()> completion) {
+   }
+   struct Done {
+     Error* error;
++    std::shared_ptr<TimerState> timer;
+     std::vector<Event> wait_events;
+     std::vector<std::tuple<Event, uint64_t>> signal_events;
+     std::function<void()> completion;
+@@ -615,8 +634,9 @@ void CommandEncoder::commit(std::function<void()> completion) {
+   // done captured, std::function keeps the handler inline.
+   auto done = std::make_shared<Done>(&error_);
+   buffer_->addCompletedHandler([done](MTL::CommandBuffer* cbuf) {
+-    auto& [error, wait_events, signal_events, completion] = *done;
++    auto& [error, timer, wait_events, signal_events, completion] = *done;
+     auto& error_ = *error;
++    if (timer) { timer->record(cbuf); }
+     if (completion) {
+       completion();
+     }
+@@ -653,6 +673,8 @@ void CommandEncoder::commit(std::function<void()> completion) {
+   done->wait_events = std::move(wait_events_);
+   done->signal_events = std::move(signal_events_);
+   done->completion = std::move(completion);
++  done->timer = timer_;
++  if (timer_) { timer_->submitted(); }
+   buffer_->commit();
+   buffer_ = std::move(next);
+   buffer_ops_ = 0;
 diff --git a/mlx/backend/metal/device.h b/mlx/backend/metal/device.h
-index c0ff6a3..60327bd 100644
+index d837043..ed9cc83 100644
 --- a/mlx/backend/metal/device.h
 +++ b/mlx/backend/metal/device.h
 @@ -21,6 +21,8 @@ using MTLFCList =
@@ -574,12 +583,12 @@ index 0000000..a9bf728
 +
 +} // namespace mlx::core
 diff --git a/mlx/transforms.cpp b/mlx/transforms.cpp
-index be3da26..105cbb8 100644
+index 3e7aec9..93e411f 100644
 --- a/mlx/transforms.cpp
 +++ b/mlx/transforms.cpp
-@@ -135,7 +135,10 @@ int& detail::InExportTracing::counter() {
+@@ -144,7 +144,10 @@ int& detail::InBackward::counter() {
+   return counter_;
  }
- thread_local int detail::RetainGraph::tracing_counter{0};
  
 -array eval_impl(std::vector<array> outputs, bool async) {
 +array eval_impl(
@@ -589,7 +598,7 @@ index be3da26..105cbb8 100644
    std::deque<array> tape;
  
    // Make an effort to choose a good output stream, and only create the default
-@@ -290,6 +293,10 @@ array eval_impl(std::vector<array> outputs, bool async) {
+@@ -299,6 +302,10 @@ array eval_impl(std::vector<array> outputs, bool async) {
      }
    }
  
@@ -600,20 +609,19 @@ index be3da26..105cbb8 100644
    std::set<Stream> open_streams;
    try {
      while (!tape.empty()) {
-@@ -404,6 +411,12 @@ array eval_impl(std::vector<array> outputs, bool async) {
-     throw;
-   }
+@@ -376,6 +383,11 @@ array eval_impl(std::vector<array> outputs, bool async) {
+       }
+     }
  
-+  // Record the stop timestamp before the completion event. Consequently a
-+  // completed timed token also guarantees that both samples are resolvable.
-+  if (timer) {
-+    timer->stop();
-+  }
++    // Stop before signaling so both samples are ready on completion.
++    if (timer) {
++      timer->stop();
++    }
 +
-   // Signal the event in its stream
-   for (auto& s : open_streams) {
-     if (auto e = events.find(s.index); e != events.end()) {
-@@ -451,6 +464,45 @@ Completion async_eval_with_completion(std::vector<array> outputs) {
+     // Signal the event in its stream
+     for (auto& s : open_streams) {
+       if (auto e = events.find(s.index); e != events.end()) {
+@@ -458,6 +470,45 @@ Completion async_eval_with_completion(std::vector<array> outputs) {
    return Completion{synchronizer.event()};
  }
  
@@ -659,7 +667,7 @@ index be3da26..105cbb8 100644
  void Completion::wait() const {
    if (event_) {
      event_->wait();
-@@ -476,6 +528,38 @@ bool Completion::is_complete() const {
+@@ -483,6 +534,38 @@ bool Completion::is_complete() const {
    return !event_ || event_->is_signaled();
  }
  

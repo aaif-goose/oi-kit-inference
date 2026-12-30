@@ -38,7 +38,7 @@ set(MLX_BUILD_PYTHON_BINDINGS OFF)
 set(MLX_BUILD_GGUF OFF)
 
 if(MLX_C_USE_SYSTEM_MLX)
-  find_package(MLX 0.32.5 EXACT REQUIRED)
+  find_package(MLX 0.33.0 EXACT REQUIRED)
 else()
   set(USE_SYSTEM_FMT OFF)
   # Keep common native builds offline and reproducible. These archives are
@@ -129,8 +129,8 @@ else()
       SOURCE_SUBDIR include EXCLUDE_FROM_ALL)
   endif()
   safemlx_declare_patched(
-    mlx mlx-v0.32.5.tar.gz
-    932473c50f96f776b60cb75914840c3e472c412558c3c9cb95c8c6fe87a93c44 ""
+    mlx mlx-v0.33.0.tar.gz
+    10301139e108dc304c8b7af7bf047608abbba7c52cd0fd49e42d1ae97e5c9c8d ""
       mlx-apple-mobile-platforms.patch
       mlx-affine-group16.patch
       mlx-completion-events.patch
@@ -140,7 +140,6 @@ else()
       mlx-cuda-jit-include-dirs.patch
       mlx-cuda-jit-cutlass-include.patch
       mlx-cuda-affine-group16.patch
-      mlx-cuda-grouped-gemm-wide-offsets.patch
       mlx-cuda-qmm-jit-packed-offset.patch
       mlx-cuda-qmm-jit-shared-memory.patch
       mlx-cuda-jit-cache.patch

@@ -1,4 +1,5 @@
 diff --git a/mlx/backend/cpu/copy.h b/mlx/backend/cpu/copy.h
+index 0072913..fa7c28d 100644
 --- a/mlx/backend/cpu/copy.h
 +++ b/mlx/backend/cpu/copy.h
 @@ -17,7 +17,7 @@ void copy_cpu_inplace(
@@ -11,12 +12,13 @@ diff --git a/mlx/backend/cpu/copy.h b/mlx/backend/cpu/copy.h
      array& dst,
      const Shape& data_shape,
 diff --git a/mlx/transforms_impl.h b/mlx/transforms_impl.h
+index cf52748..f85dccb 100644
 --- a/mlx/transforms_impl.h
 +++ b/mlx/transforms_impl.h
 @@ -45,7 +45,7 @@ struct InTracing {
  
   private:
-   static thread_local int grad_counter;
+   static int& grad_counter();
 -  static std::vector<std::pair<char, char>>& trace_stack();
 +  static MLX_API std::vector<std::pair<char, char>>& trace_stack();
  };

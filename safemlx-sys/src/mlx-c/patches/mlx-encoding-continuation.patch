@@ -1,27 +1,27 @@
 diff --git a/mlx/backend/cuda/eval.cpp b/mlx/backend/cuda/eval.cpp
-index 9577620..0d69467 100644
+index 4f8a789..d8cb4a6 100644
 --- a/mlx/backend/cuda/eval.cpp
 +++ b/mlx/backend/cuda/eval.cpp
-@@ -67,7 +67,9 @@ void new_thread_unsafe_stream(Stream s) {
+@@ -69,7 +69,9 @@ void new_thread_unsafe_stream(Stream s) {
    }
  }
  
--void eval(array& arr) {
+-void eval(array& arr, bool needs_fence) {
 +uint64_t encoding_commit_deferrals() noexcept { return 0; }
 +
-+void eval(array& arr, bool) {
++void eval(array& arr, bool, bool) {
    nvtx3::scoped_range r("gpu::eval");
    // Ensure CUDA context is active on this thread. Required when MLX is called
    // from threads that have not yet established a CUDA context (e.g. thread
 diff --git a/mlx/backend/gpu/eval.h b/mlx/backend/gpu/eval.h
-index e482b9a..31caaeb 100644
+index eb7eb93..fcbb7fc 100644
 --- a/mlx/backend/gpu/eval.h
 +++ b/mlx/backend/gpu/eval.h
 @@ -27,7 +27,16 @@ void progress_submission_stream(const SubmissionToken&) noexcept;
  void init();
  void new_stream(Stream s);
  void new_thread_unsafe_stream(Stream s);
--void eval(array& arr);
+-void eval(array& arr, bool needs_fence);
 +// Optional per-invocation hint. The array's producer remains a separately
 +// scheduled operation and owns its original effect and completion.
 +class EncodingContinuation {
@@ -30,16 +30,16 @@ index e482b9a..31caaeb 100644
 +  virtual ~EncodingContinuation() = default;
 +};
 +
-+void eval(array& arr, bool defer_commit = false);
++void eval(array& arr, bool needs_fence, bool defer_commit = false);
 +MLX_API uint64_t encoding_commit_deferrals() noexcept;
  void finalize(Stream s);
  void synchronize(Stream s);
  void clear_streams();
 diff --git a/mlx/backend/metal/device.cpp b/mlx/backend/metal/device.cpp
-index 57670e3..877dfea 100644
+index 7df9504..506fcde 100644
 --- a/mlx/backend/metal/device.cpp
 +++ b/mlx/backend/metal/device.cpp
-@@ -641,6 +641,15 @@ bool CommandEncoder::needs_commit() const {
+@@ -664,6 +664,15 @@ bool CommandEncoder::needs_commit() const {
    return (buffer_ops_ > max_ops) || ((buffer_sizes_ >> 20) > max_mb);
  }
  
@@ -56,7 +56,7 @@ index 57670e3..877dfea 100644
    submission_state_->check_admission();
    if (!receipt_->active) {
 diff --git a/mlx/backend/metal/device.h b/mlx/backend/metal/device.h
-index de6ca91..36dcf94 100644
+index e88386c..bf3e479 100644
 --- a/mlx/backend/metal/device.h
 +++ b/mlx/backend/metal/device.h
 @@ -106,6 +106,7 @@ class MLX_API CommandEncoder {
@@ -68,26 +68,26 @@ index de6ca91..36dcf94 100644
    void synchronize();
  #ifndef NDEBUG
 diff --git a/mlx/backend/metal/eval.cpp b/mlx/backend/metal/eval.cpp
-index 70d45da..f1a87f9 100644
+index 58c2dee..24ae1e1 100644
 --- a/mlx/backend/metal/eval.cpp
 +++ b/mlx/backend/metal/eval.cpp
 @@ -54,7 +54,12 @@ void new_thread_unsafe_stream(Stream s) {
    }
  }
  
--void eval(array& arr) {
+-void eval(array& arr, bool needs_fence) {
 +namespace {
 +thread_local uint64_t commit_deferrals = 0;
 +}
 +uint64_t encoding_commit_deferrals() noexcept { return commit_deferrals; }
 +
-+void eval(array& arr, bool defer_commit) {
++void eval(array& arr, bool needs_fence, bool defer_commit) {
    auto pool = metal::new_scoped_memory_pool();
    auto s = arr.primitive().stream();
    auto& encoder = metal::get_command_encoder(s);
-@@ -89,7 +94,10 @@ void eval(array& arr) {
-   encoder.verify_graph(arr.primitive().name(), arr.inputs(), outputs);
- #endif
+@@ -107,7 +112,10 @@ void eval(array& arr, bool needs_fence) {
+     }
+   }
  
 -  if (encoder.needs_commit()) {
 +  const bool ready_to_commit = encoder.needs_commit();
@@ -98,25 +98,25 @@ index 70d45da..f1a87f9 100644
      auto counted = std::make_shared<std::atomic<bool>>(false);
      encoder.add_completed_handler(
 diff --git a/mlx/backend/no_gpu/eval.cpp b/mlx/backend/no_gpu/eval.cpp
-index 4062b39..926778d 100644
+index 39b4aa9..0e9f697 100644
 --- a/mlx/backend/no_gpu/eval.cpp
 +++ b/mlx/backend/no_gpu/eval.cpp
 @@ -28,7 +28,9 @@ void new_thread_unsafe_stream(Stream) {
        "[new_thread_unsafe_stream] Cannot make gpu stream without gpu backend.");
  }
  
--void eval(array&) {
+-void eval(array&, bool) {
 +uint64_t encoding_commit_deferrals() noexcept { return 0; }
 +
-+void eval(array&, bool) {
++void eval(array&, bool, bool) {
    throw std::runtime_error("[gpu::eval] GPU backend is not available");
  }
  
 diff --git a/mlx/transforms.cpp b/mlx/transforms.cpp
-index 3d6e0eb..17bf280 100644
+index 1c2df95..de2119e 100644
 --- a/mlx/transforms.cpp
 +++ b/mlx/transforms.cpp
-@@ -388,6 +388,41 @@ array eval_impl(
+@@ -397,6 +397,41 @@ array eval_impl(
    }
    recovery->reserve_outputs(output_count);
  
@@ -158,12 +158,15 @@ index 3d6e0eb..17bf280 100644
    std::set<Stream> open_streams;
    if (timer) {
      recovery->prepare_stream(timer->stream());
-@@ -433,7 +468,7 @@ array eval_impl(
+@@ -442,7 +477,10 @@ array eval_impl(
  
      recovery->begin_primitive();
      if (arr.primitive().device() == Device::gpu) {
--      gpu::eval(arr);
-+      gpu::eval(arr, !defer_commit.empty() && defer_commit[tape.size()]);
+-      gpu::eval(arr, needs_fence.contains(arr.id()));
++      gpu::eval(
++          arr,
++          needs_fence.contains(arr.id()),
++          !defer_commit.empty() && defer_commit[tape.size()]);
      } else {
        cpu::eval(arr);
      }

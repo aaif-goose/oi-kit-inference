@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index ecabcb7..4316530 100644
+index de21179..f586227 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -71,8 +71,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
@@ -47,10 +47,10 @@ index 6493653..96b3dda 100644
      __TV_OS_VERSION_MIN_REQUIRED >= 180000
  #define MLX_SIMD_LIBRARY_VERSION 6
 diff --git a/mlx/backend/cpu/unary_ops.h b/mlx/backend/cpu/unary_ops.h
-index 1f49bb7..6698fb0 100644
+index 89f99ba..2d23b6b 100644
 --- a/mlx/backend/cpu/unary_ops.h
 +++ b/mlx/backend/cpu/unary_ops.h
-@@ -184,7 +184,13 @@ struct FromFP8 {
+@@ -196,7 +196,13 @@ struct FromFP8 {
      auto sign_bit = Simd<uint16_t, N>((x >> 7) & 1) << 15;
      auto u = (v << 7) | (((v + 1) >> 7) << 14) | sign_bit;
      Simd<float, N> out;
@@ -66,7 +66,7 @@ index 1f49bb7..6698fb0 100644
        out = converted * 256.0;
      } else {
 diff --git a/mlx/backend/metal/CMakeLists.txt b/mlx/backend/metal/CMakeLists.txt
-index cccaad8..195a44c 100644
+index 191849c..795114c 100644
 --- a/mlx/backend/metal/CMakeLists.txt
 +++ b/mlx/backend/metal/CMakeLists.txt
 @@ -1,3 +1,35 @@
@@ -118,30 +118,25 @@ index cccaad8..195a44c 100644
    add_custom_target(${SRC_NAME} DEPENDS jit/${SRC_NAME}.cpp)
    add_dependencies(mlx ${SRC_NAME})
 diff --git a/mlx/backend/metal/device.cpp b/mlx/backend/metal/device.cpp
-index 100b74a..9820959 100644
+index 354c29d..9950bfc 100644
 --- a/mlx/backend/metal/device.cpp
 +++ b/mlx/backend/metal/device.cpp
-@@ -21,18 +21,6 @@
- #include "mlx/backend/metal/utils.h"
- #include "mlx/utils.h"
+@@ -33,13 +33,6 @@ struct less<NS::SharedPtr<T>> {
+   }
+ };
  
--namespace std {
--
--// Required for putting the pointer in unordered_set.
--template <class T>
+-template <typename T>
 -struct hash<NS::SharedPtr<T>> {
 -  size_t operator()(const NS::SharedPtr<T>& p) const {
 -    return std::hash<T*>{}(p.get());
 -  }
 -};
 -
--} // namespace std
--
- namespace mlx::core::metal {
+ } // namespace std
  
- namespace {
+ namespace mlx::core::metal {
 diff --git a/mlx/backend/metal/fence.cpp b/mlx/backend/metal/fence.cpp
-index 3c133e5..d4c442d 100644
+index b371434..5949174 100644
 --- a/mlx/backend/metal/fence.cpp
 +++ b/mlx/backend/metal/fence.cpp
 @@ -14,7 +14,7 @@ struct FenceImpl {
@@ -220,7 +215,7 @@ index 1b1d9cf..b2bf859 100644
    fi
  fi
 diff --git a/mlx/backend/metal/resident.cpp b/mlx/backend/metal/resident.cpp
-index 01a1b6f..bc01310 100644
+index 8585ca7..a23a61f 100644
 --- a/mlx/backend/metal/resident.cpp
 +++ b/mlx/backend/metal/resident.cpp
 @@ -18,7 +18,7 @@ ResidencySets::ResidencySets(MTL::Device* d) {
@@ -232,7 +227,7 @@ index 01a1b6f..bc01310 100644
      device_ = d;
      enabled_ = true;
      // Per-set residency-set size, as a percentage of the device's recommended
-@@ -83,7 +83,7 @@ ResidencySets::~ResidencySets() {
+@@ -99,7 +99,7 @@ ResidencySets::~ResidencySets() {
  
  bool ResidencySets::add_set_locked(std::string* error_out) {
    NS::SharedPtr<MTL::ResidencySet> set;

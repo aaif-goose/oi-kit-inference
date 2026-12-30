@@ -10,31 +10,6 @@ index 0b4654b..558bce7 100644
  
  #include <fmt/format.h>
  
-diff --git a/mlx/backend/cpu/encoder.h b/mlx/backend/cpu/encoder.h
-index eb45d64..ec08899 100644
---- a/mlx/backend/cpu/encoder.h
-+++ b/mlx/backend/cpu/encoder.h
-@@ -46,10 +46,16 @@ struct MLX_API CommandEncoder {
-     auto task = std::bind(std::forward<F>(f), std::forward<Args>(args)...);
-     if (num_ops_ == 0) {
-       scheduler::notify_new_task(stream_);
--      scheduler::enqueue(stream_, std::move(task));
--      // Notify completion separately as |task| may throw exception.
--      scheduler::enqueue(
--          stream_, [s = stream_] { scheduler::notify_task_completion(s); });
-+      auto task_wrap = [s = stream_, task = std::move(task)]() mutable {
-+        try {
-+          task();
-+        } catch (...) {
-+          scheduler::notify_task_completion(s);
-+          throw;
-+        }
-+        scheduler::notify_task_completion(s);
-+      };
-+      scheduler::enqueue(stream_, std::move(task_wrap));
-     } else {
-       scheduler::enqueue(stream_, std::move(task));
-     }
 diff --git a/mlx/backend/cuda/event.cu b/mlx/backend/cuda/event.cu
 index aef5096..a992f82 100644
 --- a/mlx/backend/cuda/event.cu
@@ -743,10 +718,10 @@ index ee7e740..1af5156 100644
  
  // Leak the scheduler singleton on all platforms. During static destruction,
 diff --git a/mlx/scheduler.h b/mlx/scheduler.h
-index 5c1a71b..04758a1 100644
+index 98ebcc4..4e17a78 100644
 --- a/mlx/scheduler.h
 +++ b/mlx/scheduler.h
-@@ -3,20 +3,68 @@
+@@ -3,9 +3,12 @@
  #pragma once
  
  #include <atomic>
@@ -757,8 +732,9 @@ index 5c1a71b..04758a1 100644
 +#include <string>
 +#include <thread>
  #include <unordered_map>
+ #include <utility>
  
- #include "mlx/api.h"
+@@ -13,11 +16,56 @@
  #include "mlx/backend/gpu/eval.h"
  #include "mlx/device.h"
  #include "mlx/stream.h"
@@ -817,7 +793,7 @@ index 5c1a71b..04758a1 100644
  
  class MLX_API Scheduler {
   public:
-@@ -30,9 +78,10 @@ class MLX_API Scheduler {
+@@ -31,9 +79,10 @@ class MLX_API Scheduler {
    Scheduler& operator=(Scheduler&&) = delete;
  
    void enqueue(Stream s, std::function<void()> task);
@@ -829,14 +805,14 @@ index 5c1a71b..04758a1 100644
 +
 +  std::shared_ptr<std::string> take_stream_error(const Stream& stream);
  
-   void notify_new_task(const Stream& stream) {
-     n_active_tasks_.fetch_add(1);
-@@ -50,34 +99,18 @@ class MLX_API Scheduler {
-  private:
-   friend Stream mlx::core::new_stream(Device d);
+   // Block the caller when too many tasks or too much memory is in flight.
+   // Commits the GPU streams in open_streams first so that tasks can finish.
+@@ -52,34 +101,19 @@ class MLX_API Scheduler {
+     n_active_tasks_.notify_all();
+   }
  
 -  StreamThread& get_thread(Stream s);
--
+ 
    std::atomic<int> n_active_tasks_{0};
    std::unordered_map<int, std::unique_ptr<StreamThread>> threads_;
    std::shared_mutex threads_mtx_;
@@ -869,10 +845,10 @@ index 5c1a71b..04758a1 100644
 +  scheduler().enqueue(stream, std::forward<F>(f));
  }
  
- inline void notify_new_task(const Stream& stream) {
-@@ -92,4 +125,12 @@ inline void wait_for_capacity(const std::set<Stream>& open_streams) {
-   scheduler().wait_for_capacity(open_streams);
- }
+ inline void wait_for_capacity(const std::set<Stream>& open_streams) {
+@@ -110,4 +144,12 @@ class ActiveTask {
+   bool done_{false};
+ };
  
 +inline std::shared_ptr<std::string> stream_error(const Stream& stream) {
 +  return scheduler().stream_error(stream);
@@ -884,10 +860,10 @@ index 5c1a71b..04758a1 100644
 +
  } // namespace mlx::core::scheduler
 diff --git a/mlx/transforms.cpp b/mlx/transforms.cpp
-index d5d1ef5..be3da26 100644
+index cb8d06a..3e7aec9 100644
 --- a/mlx/transforms.cpp
 +++ b/mlx/transforms.cpp
-@@ -13,6 +13,7 @@
+@@ -12,6 +12,7 @@
  
  #include "mlx/backend/cpu/eval.h"
  #include "mlx/backend/gpu/eval.h"
@@ -895,7 +871,7 @@ index d5d1ef5..be3da26 100644
  #include "mlx/fence.h"
  #include "mlx/memory.h"
  #include "mlx/ops.h"
-@@ -143,6 +144,8 @@ array eval_impl(std::vector<array> outputs, bool async) {
+@@ -152,6 +153,8 @@ array eval_impl(std::vector<array> outputs, bool async) {
      for (auto& o : outputs) {
        if (o.status() == array::Status::unscheduled && o.has_primitive()) {
          return o.primitive().stream();
@@ -904,7 +880,7 @@ index d5d1ef5..be3da26 100644
        }
      }
      return default_stream(default_device());
-@@ -428,6 +431,65 @@ void async_eval(std::vector<array> outputs) {
+@@ -435,6 +438,65 @@ void async_eval(std::vector<array> outputs) {
    eval_impl(std::move(outputs), true);
  }
  
@@ -998,7 +974,7 @@ index 1848be7..896ff59 100644
  void async_eval(Arrays&&... outputs) {
    async_eval(std::vector<array>{std::forward<Arrays>(outputs)...});
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 7005b11..6f57d2e 100644
+index 50c6b3f..e513ce8 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -40,6 +40,7 @@ target_sources(

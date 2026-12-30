@@ -1,5 +1,5 @@
 diff --git a/mlx/allocator.h b/mlx/allocator.h
-index b25b454..f590484 100644
+index 885ba7e..134511f 100644
 --- a/mlx/allocator.h
 +++ b/mlx/allocator.h
 @@ -23,7 +23,7 @@ class Data;
@@ -21,7 +21,7 @@ index b25b454..f590484 100644
  
  inline Data malloc(size_t size) {
 diff --git a/mlx/backend/cuda/allocator.cpp b/mlx/backend/cuda/allocator.cpp
-index 6ad01b0..ce80371 100644
+index 65578d8..14f08d9 100644
 --- a/mlx/backend/cuda/allocator.cpp
 +++ b/mlx/backend/cuda/allocator.cpp
 @@ -185,7 +185,8 @@ CudaAllocator::CudaAllocator()
@@ -64,7 +64,7 @@ index 6ad01b0..ce80371 100644
        buf = scalar_pool_.malloc();
      }
      lock.unlock();
-@@ -509,10 +516,10 @@ CudaAllocator& allocator() {
+@@ -543,10 +550,10 @@ CudaAllocator& allocator() {
    return *allocator_;
  }
  
@@ -78,7 +78,7 @@ index 6ad01b0..ce80371 100644
  
  } // namespace cu
 diff --git a/mlx/backend/cuda/allocator.h b/mlx/backend/cuda/allocator.h
-index b11f224..30edf5f 100644
+index 4c1fcbb..a84f9db 100644
 --- a/mlx/backend/cuda/allocator.h
 +++ b/mlx/backend/cuda/allocator.h
 @@ -51,7 +51,8 @@ class SmallSizePool {
@@ -91,7 +91,7 @@ index b11f224..30edf5f 100644
    void free(Buffer buffer) override;
    size_t size(Buffer buffer) const override;
    Buffer malloc_host_transfer(
-@@ -107,6 +108,6 @@ class CudaAllocator : public allocator::Allocator {
+@@ -113,6 +114,6 @@ class CudaAllocator : public allocator::Allocator {
  
  CudaAllocator& allocator();
  
@@ -100,10 +100,10 @@ index b11f224..30edf5f 100644
  
  } // namespace mlx::core::cu
 diff --git a/mlx/backend/cuda/device.cpp b/mlx/backend/cuda/device.cpp
-index 49c0f06..bb984e2 100644
+index 0acf52b..3a47817 100644
 --- a/mlx/backend/cuda/device.cpp
 +++ b/mlx/backend/cuda/device.cpp
-@@ -53,6 +53,10 @@ Device::Device(int device) : device_(device) {
+@@ -54,6 +54,10 @@ Device::Device(int device) : device_(device) {
        &host_native_atomic_, cudaDevAttrHostNativeAtomicSupported, device_));
    CHECK_CUDA_ERROR(cudaDeviceGetAttribute(
        &managed_memory_, cudaDevAttrManagedMemory, device_));
@@ -113,9 +113,9 @@ index 49c0f06..bb984e2 100644
 +      &host_page_tables_, cudaDevAttrPageableMemoryAccessUsesHostPageTables, device_));
    CHECK_CUDA_ERROR(cudaDeviceGetAttribute(
        &memory_pools_, cudaDevAttrMemoryPoolsSupported, device_));
- }
+   CHECK_CUDA_ERROR(cudaDeviceGetAttribute(
 diff --git a/mlx/backend/cuda/device.h b/mlx/backend/cuda/device.h
-index d0c5f14..33ccc2d 100644
+index f7bca02..aaa023c 100644
 --- a/mlx/backend/cuda/device.h
 +++ b/mlx/backend/cuda/device.h
 @@ -226,6 +226,9 @@ class MLX_API Device {
@@ -128,10 +128,10 @@ index d0c5f14..33ccc2d 100644
    bool memory_pools() const {
      return memory_pools_ == 1;
    }
-@@ -238,6 +241,8 @@ class MLX_API Device {
-   int host_native_atomic_;
+@@ -243,6 +246,8 @@ class MLX_API Device {
    int managed_memory_;
    int memory_pools_;
+   int max_shared_memory_per_block_optin_;
 +  int integrated_;
 +  int host_page_tables_;
    std::string device_name_;
@@ -243,7 +243,7 @@ index 97f3dbb..381dc76 100644
    copy_gpu_inplace(input, output, CopyType::Vector, stream);
  }
 diff --git a/mlx/backend/no_gpu/primitives.cpp b/mlx/backend/no_gpu/primitives.cpp
-index a64f910..4f96133 100644
+index 1aa11be..b03ab12 100644
 --- a/mlx/backend/no_gpu/primitives.cpp
 +++ b/mlx/backend/no_gpu/primitives.cpp
 @@ -101,6 +101,7 @@ NO_GPU(Conjugate)
@@ -309,10 +309,10 @@ index df1859b..f191167 100644
  MLX_API HostTransfer copy_to_host(
      array source,
 diff --git a/mlx/primitives.h b/mlx/primitives.h
-index a6433eb..c4b77b5 100644
+index 6579ad3..5840a30 100644
 --- a/mlx/primitives.h
 +++ b/mlx/primitives.h
-@@ -805,6 +805,13 @@ class Copy : public UnaryPrimitive {
+@@ -814,6 +814,13 @@ class Copy : public UnaryPrimitive {
    void eval(const std::vector<array>& inputs, array& out);
  };
  

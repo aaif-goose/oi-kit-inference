@@ -1,8 +1,8 @@
 diff --git a/mlx/backend/common/custom_kernel.cpp b/mlx/backend/common/custom_kernel.cpp
-index 8d80ce1..a018855 100644
+index 397fb6b..c4c2aa5 100644
 --- a/mlx/backend/common/custom_kernel.cpp
 +++ b/mlx/backend/common/custom_kernel.cpp
-@@ -331,7 +331,7 @@ CustomKernelFunction metal_kernel(
+@@ -335,7 +335,7 @@ CustomKernelFunction metal_kernel(
        kernel_name += get_type_string(dtype);
      }
  
@@ -11,7 +11,7 @@ index 8d80ce1..a018855 100644
        std::string kernel_source = write_signature(
            kernel_name,
            header,
-@@ -361,7 +361,7 @@ CustomKernelFunction metal_kernel(
+@@ -365,7 +365,7 @@ CustomKernelFunction metal_kernel(
      if (verbose) {
        std::cout << "Generated source code for `" << name << "`:" << std::endl
                  << "```" << std::endl
@@ -20,7 +20,7 @@ index 8d80ce1..a018855 100644
                  << "```" << std::endl;
      }
  
-@@ -370,9 +370,7 @@ CustomKernelFunction metal_kernel(
+@@ -374,9 +374,7 @@ CustomKernelFunction metal_kernel(
          std::move(output_dtypes),
          std::make_shared<CustomKernel>(
              s,
@@ -80,7 +80,7 @@ index da60575..7178f59 100644
  
  } // namespace mlx::core::fast
 diff --git a/mlx/backend/cuda/custom_kernel.cpp b/mlx/backend/cuda/custom_kernel.cpp
-index c7c5658..f35c842 100644
+index 6d9a9d4..7a97123 100644
 --- a/mlx/backend/cuda/custom_kernel.cpp
 +++ b/mlx/backend/cuda/custom_kernel.cpp
 @@ -181,7 +181,7 @@ CustomKernelFunction cuda_kernel(
@@ -112,7 +112,7 @@ index c7c5658..f35c842 100644
              grid,
              threadgroup,
              shape_infos,
-@@ -293,14 +291,14 @@ void CustomKernel::eval_gpu(
+@@ -293,8 +291,8 @@ void CustomKernel::eval_gpu(
  
    // Compile the custom kernel
    std::string kernel_name =
@@ -120,15 +120,17 @@ index c7c5658..f35c842 100644
 -  std::string module_name = fmt::format("{}_{:x}", name_, source_hash_);
 +      (is_precompiled_) ? program_->name : "mlx::core::cu::" + program_->name;
 +  std::string module_name = fmt::format("{}_{:x}", program_->name, program_->hash);
-   cu::JitModule& mod = cu::get_jit_module(
-       encoder.device(),
+   bool use_disk_cache =
+       !is_precompiled_ && config::get("MLX_CUDA_CACHE_CUSTOM_KERNELS", false);
+   if (use_disk_cache) {
+@@ -305,7 +303,7 @@ void CustomKernel::eval_gpu(
        module_name,
        [&]() {
          return std::make_tuple(
 -            is_precompiled_, source_, std::vector{kernel_name});
 +            is_precompiled_, program_->source, std::vector{kernel_name});
        },
-       false);
+       use_disk_cache);
  
 diff --git a/mlx/backend/metal/custom_kernel.cpp b/mlx/backend/metal/custom_kernel.cpp
 index 33c3347..83dfcec 100644
@@ -149,10 +151,10 @@ index 33c3347..83dfcec 100644
    compute_encoder.set_compute_pipeline_state(kernel);
    int index = 0;
 diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
-index 70bc07b..8e26172 100644
+index 7ed604c..c4530e5 100644
 --- a/mlx/fast_primitives.h
 +++ b/mlx/fast_primitives.h
-@@ -520,10 +520,26 @@ class CustomKernel : public Primitive {
+@@ -530,10 +530,26 @@ class CustomKernel : public Primitive {
        bool is_precompiled,
        int shared_memory,
        CompileOptions::Data compile_options = {})
@@ -182,7 +184,7 @@ index 70bc07b..8e26172 100644
          grid_(grid),
          threadgroup_(threadgroup),
          shape_infos_(std::move(shape_infos)),
-@@ -548,9 +564,9 @@ class CustomKernel : public Primitive {
+@@ -558,9 +574,9 @@ class CustomKernel : public Primitive {
    DEFINE_NAME(CustomKernel);
    auto state() const {
      return std::make_tuple(
@@ -195,7 +197,7 @@ index 70bc07b..8e26172 100644
          grid_,
          threadgroup_,
          shape_infos_,
-@@ -563,9 +579,7 @@ class CustomKernel : public Primitive {
+@@ -573,9 +589,7 @@ class CustomKernel : public Primitive {
    }
  
   private:

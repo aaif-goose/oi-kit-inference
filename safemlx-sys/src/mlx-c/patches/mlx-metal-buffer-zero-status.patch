@@ -1,5 +1,5 @@
 diff --git a/mlx/allocator.h b/mlx/allocator.h
-index 5fb7973..d11364c 100644
+index 1075d37..6c8649e 100644
 --- a/mlx/allocator.h
 +++ b/mlx/allocator.h
 @@ -66,6 +66,11 @@ class MLX_API Allocator {
@@ -34,10 +34,10 @@ index 5fb7973..d11364c 100644
    return Data(allocator().malloc(size));
  }
 diff --git a/mlx/backend/metal/allocator.cpp b/mlx/backend/metal/allocator.cpp
-index a8e7b5e..4431585 100644
+index bdbd1ff..b81ea9f 100644
 --- a/mlx/backend/metal/allocator.cpp
 +++ b/mlx/backend/metal/allocator.cpp
-@@ -138,7 +138,12 @@ Buffer MetalAllocator::malloc_exact(size_t size) {
+@@ -141,7 +141,12 @@ Buffer MetalAllocator::malloc_exact(size_t size) {
    return allocate(size, true);
  }
  
@@ -51,7 +51,7 @@ index a8e7b5e..4431585 100644
    // Metal doesn't like empty buffers
    if (size == 0) {
      return Buffer{nullptr};
-@@ -189,6 +194,11 @@ Buffer MetalAllocator::allocate(size_t size, bool exact) {
+@@ -192,6 +197,11 @@ Buffer MetalAllocator::allocate(size_t size, bool exact) {
      }
      if (!buf) {
        buf = device_->newBuffer(size, resource_options);
@@ -64,10 +64,10 @@ index a8e7b5e..4431585 100644
      if (!buf) {
        std::ostringstream msg;
 diff --git a/mlx/backend/metal/allocator.h b/mlx/backend/metal/allocator.h
-index a7712d2..a944f2a 100644
+index 0267583..76a02d0 100644
 --- a/mlx/backend/metal/allocator.h
 +++ b/mlx/backend/metal/allocator.h
-@@ -20,6 +20,7 @@ class MetalAllocator : public allocator::Allocator {
+@@ -21,6 +21,7 @@ class MetalAllocator : public allocator::Allocator {
   public:
    virtual Buffer malloc(size_t size) override;
    Buffer malloc_exact(size_t size) override;
@@ -81,6 +81,6 @@ index a7712d2..a944f2a 100644
   private:
 -  Buffer allocate(size_t size, bool exact);
 +  Buffer allocate(size_t size, bool exact, bool* zeroed = nullptr);
-   MTL::Device* device_;
  
    // The size of allocations which go on the heap until it is full. This size
+   // is chosen because it is the actual minimum size of a buffer allocated from
