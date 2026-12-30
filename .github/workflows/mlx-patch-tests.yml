@@ -27,8 +27,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install MLX CPU build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libblas-dev liblapack-dev liblapacke-dev
+          sudo sh validation/container/install-ubuntu-packages.sh libblas-dev liblapack-dev liblapacke-dev
           python3 -m pip install --user --require-hashes --only-binary=:all: -r validation/container/cmake.txt
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Build and run the patched MLX tests

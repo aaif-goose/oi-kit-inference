@@ -31,10 +31,9 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: ./.github/actions/install-build-tools
       - name: Install host audio dependencies for API checks
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libasound2-dev meson ninja-build
+        run: sudo sh validation/container/install-ubuntu-packages.sh libasound2-dev
       - uses: release-plz/action@657f8e1af14ddd2a742c9aa156dcf4074329f273 # v0.5.150
         with:
           command: release-pr

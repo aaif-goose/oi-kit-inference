@@ -19,19 +19,18 @@ runs:
       if: inputs.placement == 'mlx-cpu'
       shell: bash
       run: |
-        sudo apt-get update
-        sudo apt-get install -y libopenblas-pthread-dev liblapacke-dev
+        sudo sh validation/container/install-ubuntu-packages.sh libopenblas-pthread-dev liblapacke-dev
         # Keep BLAS workers from competing with parallel checkpoint cases.
         echo "OPENBLAS_NUM_THREADS=1" >> "$GITHUB_ENV"
-        python3 -m pip install --user "cmake>=3.25" ninja
+        python3 -m pip install --user --require-hashes --only-binary=:all: -r validation/container/cmake.txt -r .github/requirements/meson-ninja.txt
         echo "$HOME/.local/bin" >> "$GITHUB_PATH"
         rustup component add llvm-tools-preview
-    - name: Install MLX Metal build tools
+    - uses: ./.github/actions/install-build-tools
+      if: inputs.placement == 'mlx-metal'
+    - name: Install LLVM tools
       if: inputs.placement == 'mlx-metal'
       shell: bash
-      run: |
-        brew install meson ninja pkg-config
-        rustup component add llvm-tools-preview
+      run: rustup component add llvm-tools-preview
     - name: Install the Metal toolchain
       if: endsWith(inputs.placement, '-metal')
       shell: bash

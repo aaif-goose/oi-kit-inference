@@ -25,6 +25,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install the repository Rust toolchain
         run: rustup toolchain install
+      - uses: ./.github/actions/install-build-tools
       - name: Install Rust target
         run: rustup target add "${{ matrix.target }}"
       - name: Install Metal toolchain when required

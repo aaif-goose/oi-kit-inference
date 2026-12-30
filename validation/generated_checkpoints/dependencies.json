@@ -968,6 +968,26 @@
       "all": true
     },
     {
+      "path": "rust-toolchain.toml",
+      "all": true
+    },
+    {
+      "path": ".github/actions/install-build-tools/action.yml",
+      "all": true
+    },
+    {
+      "path": ".github/requirements/meson-ninja.txt",
+      "all": true
+    },
+    {
+      "path": "validation/container/cmake.txt",
+      "all": true
+    },
+    {
+      "path": "validation/container/install-ubuntu-packages.sh",
+      "all": true
+    },
+    {
       "path": ".github/actions/build-generated-checkpoint/action.yml",
       "all": true
     },

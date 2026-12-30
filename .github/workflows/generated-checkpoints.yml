@@ -188,14 +188,12 @@ jobs:
         run: |
           chmod +x "$RUNNER_TEMP/generated_checkpoint"
           if [[ "$BACKEND" == mlx && "$DEVICE" == cpu:* ]]; then
-            sudo apt-get update
-            sudo apt-get install -y libopenblas-pthread-dev liblapacke-dev
+            sudo sh validation/container/install-ubuntu-packages.sh libopenblas-pthread-dev liblapacke-dev
           fi
       - name: Install CPU publisher references
         run: |
           if [[ $(uname -sm) == 'Linux x86_64' ]] && ! command -v clang++ >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y clang
+            sudo sh validation/container/install-ubuntu-packages.sh clang
           fi
           python3 -m venv "$RUNNER_TEMP/generated-reference"
           source "$RUNNER_TEMP/generated-reference/bin/activate"

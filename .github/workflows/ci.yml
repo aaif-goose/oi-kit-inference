@@ -104,9 +104,9 @@ jobs:
           persist-credentials: false
       - name: Verify the release tip has one parent
         run: test "$(git show -s --format=%P HEAD | wc -w)" -eq 1
+      - uses: ./.github/actions/install-build-tools
       - name: Install native build tools
         run: |
-          brew install meson ninja pkg-config
           rustup component add llvm-tools-preview
           xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
       - name: Build the release archives

@@ -77,14 +77,12 @@ jobs:
         run: |
           rustc --edition 2021 --test safemlx-sys/build_support.rs -o /tmp/safemlx-build-support-tests
           /tmp/safemlx-build-support-tests
-      - name: Install system audio build tools
+      - uses: ./.github/actions/install-build-tools
         if: matrix.suite != 'portable'
-        run: brew install meson ninja pkg-config
       - name: Install portable host audio build tools
         if: matrix.suite == 'portable'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libasound2-dev libclang-dev pkg-config
+          sudo sh validation/container/install-ubuntu-packages.sh libasound2-dev libclang-dev pkg-config
           python3 -m pip install --user --require-hashes --only-binary=:all: -r .github/requirements/meson-ninja.txt
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Install Metal toolchain when required

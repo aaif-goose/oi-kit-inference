@@ -38,6 +38,7 @@ jobs:
           popd
           call "%VSPATH%\VC\Auxiliary\Build\vcvarsall.bat" x64
           >>%GITHUB_ENV% set
+      - uses: ./.github/actions/install-build-tools
       - name: Show native tool versions
         run: |
           cmake --version
