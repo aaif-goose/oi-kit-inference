@@ -1,11 +1,11 @@
 //! Released-checkpoint acceptance of ROCm prompt chunking: the same token
 //! prefix scored in one prompt pass, in chunks of 9, 8 and 1, and with its
 //! last tokens fed as cached one-token steps must give score rows within the
-//! limits declared per class of model file in `criterion` (derived in
-//! `doc/rocm-validation.md`), every schedule pair over the prompt rows and
-//! the forced cached continuation. Greedy agreement between the schedules
-//! and the top-two margins of rows whose argmax differs are reported, not
-//! gated.
+//! limits declared per class of model file and declared state width in
+//! `criterion` (derived in `doc/rocm-validation.md`), every schedule pair
+//! over the prompt rows and the forced cached continuation. Greedy
+//! agreement between the schedules and the top-two margins of rows whose
+//! argmax differs are reported, not gated.
 //!
 //! Run on a GPU with `ROCM_PATH` naming the SDK, for example
 //! `OI_KIT_INFERENCE_ROCM_BF16_CHECKPOINT=/models/SmolLM2-135M-Instruct
@@ -84,21 +84,38 @@ enum Limit {
     },
 }
 
-/// The declared limit of one class under one arithmetic; any row pair
+/// The declared limit of one class under one arithmetic, given the width
+/// in bytes of the floating state the loaded model declares; any row pair
 /// beyond it fails the test. `doc/rocm-validation.md` derives each limit
-/// and records the measured margins. BF16 takes the repository's per-row
-/// BF16 limits.
-fn criterion(class: FileClass, arithmetic: Arithmetic) -> Limit {
+/// and records the measured margins. A BF16 file whose model keeps 16-bit
+/// state takes the repository's per-row BF16 limits; one whose model
+/// declares F32 state (F32 lookups: residual stream and key/value cache in
+/// F32 over the stored BF16 weights) computes in F32 and takes the F32
+/// limit.
+fn criterion(class: FileClass, state_bytes: u8, arithmetic: Arithmetic) -> Limit {
     match (class, arithmetic) {
         (FileClass::F32SafeTensors | FileClass::PackedGguf, Arithmetic::Exact) => {
             Limit::MaxAbs(5e-4)
         }
+        (FileClass::Bf16SafeTensors, Arithmetic::Exact) if state_bytes == 4 => Limit::MaxAbs(5e-4),
         (FileClass::Bf16SafeTensors, Arithmetic::Exact) => Limit::Bf16 {
             relative_l2: 0.02,
             cosine: 0.999,
             top5_overlap: 4,
         },
     }
+}
+
+/// Bytes per floating-state scalar the loaded model declares, from its
+/// runtime-state estimate.
+fn state_bytes(model: &RocmModel) -> u8 {
+    let input = model.count_token_ids(&[0]).unwrap();
+    model
+        .estimate_runtime_state(input, 1, 1)
+        .unwrap()
+        .assumptions
+        .floating_state_dtype_bytes
+        .get()
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -487,8 +504,9 @@ fn accept(variable: &'static str, expected: FileClass) {
     let class = file_class(&path);
     assert_eq!(class, expected, "{variable} names a file of another class");
     for arithmetic in ARITHMETICS {
-        let limit = criterion(class, arithmetic);
         let mut model = open(&path, arithmetic);
+        let state = state_bytes(&model);
+        let limit = criterion(class, state, arithmetic);
         let passage = model.encode(PASSAGE, false).unwrap();
         assert!(
             passage.len() >= PREFIX + CONTINUATION,
@@ -498,8 +516,9 @@ fn accept(variable: &'static str, expected: FileClass) {
         let prefix = &passage[..PREFIX];
         let continuation = &passage[PREFIX..PREFIX + CONTINUATION];
         eprintln!(
-            "rocm chunk boundaries: file={path:?} class={class:?} arithmetic={arithmetic:?} \
-             limit={limit:?} prefix={prefix:?} continuation={continuation:?}"
+            "rocm chunk boundaries: file={path:?} class={class:?} state_bytes={state} \
+             arithmetic={arithmetic:?} limit={limit:?} prefix={prefix:?} \
+             continuation={continuation:?}"
         );
         let mut runs = Vec::new();
         for schedule in SCHEDULES {
