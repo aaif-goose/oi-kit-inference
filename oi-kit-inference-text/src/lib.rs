@@ -7,6 +7,8 @@
 
 #![warn(missing_docs)]
 
+mod config;
+
 /// Error types returned by tokenizer and template operations.
 pub mod error;
 /// Tokenizer reconstruction from GGUF metadata.
