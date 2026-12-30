@@ -38,7 +38,7 @@ use oi_kit_inference_nn::{
     Tensor,
 };
 use saferocm::{
-    array::{DecodeAttentionParams, PromptAttentionParams},
+    array::{DecodeAttentionParams, PromptAttentionParams, ReduceOrder},
     Array, BinaryOp, DType, Scalar,
 };
 
@@ -68,6 +68,13 @@ pub(crate) const INPUT_SCORE_WORKSPACE:
         // uses a maximum per >=32-key tile, a sum per chunk, two statistics
         // per row and one counter per KV head. The second score slot and
         // two partition slots together bound those scalars.
+        // Forecasts charge this bound for `Fused` arithmetic without a
+        // softcap also where F32 rows take the composed path. There, at
+        // most two score-sized F32 arrays are live at once: the scores and
+        // the masked scores (a causal mask is written in place), which the
+        // probabilities then replace in place; with sinks, the masked and
+        // the joined scores, the joined scores then replaced by their
+        // probabilities.
         fused: Some(oi_kit_inference_core::attention::FusedAttentionWorkspace {
             score_bytes: 8,
             keys_per_partition: std::num::NonZeroU32::new(saferocm::array::KEY_CHUNK as u32)
@@ -153,6 +160,33 @@ fn hide(scores: &Array, visible: &Array, context: &RocmContext) -> Result<Array,
         .broadcast_to(scores.shape())
         .and_then(|visible| visible.where_select(stream, scores, &hidden))
         .map_err(&fail)
+}
+
+/// [`hide`] for causal `[b, h, s, t]` scores, whose row `i` sees key `j` when
+/// `j <= t - s + i`, written in place: only the last `s` columns can be
+/// hidden from a row, so `-inf` is written into that block where the `[s, s]`
+/// `diagonal` visibility is false and every other element keeps its bits.
+fn hide_causal(scores: &mut Array, diagonal: &Array, context: &RocmContext) -> Result<(), Error> {
+    let stream = context.stream();
+    let fail = native(context, "attention mask");
+    let (rows, keys) = (scores.shape()[2], scores.shape()[3]);
+    let hidden =
+        Array::full(stream, scores.dtype(), &[], Scalar::from(f64::NEG_INFINITY)).map_err(&fail)?;
+    let kept = scores.narrow(3, keys - rows, rows).map_err(&fail)?;
+    let mut block = kept.clone();
+    diagonal
+        .where_into(stream, &kept, &hidden, &mut block)
+        .map_err(&fail)?;
+    Ok(())
+}
+
+/// The softmax of `scores` over the key axis, written over `scores`: the
+/// launches of [`Array::softmax`] with the output in place, where the element
+/// pass reads and writes each element in one thread.
+fn normalized(scores: Array, stream: &saferocm::Stream) -> saferocm::Result<Array> {
+    let mut probabilities = scores.clone();
+    scores.softmax_into(stream, 3, false, ReduceOrder::Auto, &mut probabilities)?;
+    Ok(probabilities)
 }
 
 /// The decode attention kernel's mask and sinks for this call, if it is in
@@ -346,21 +380,39 @@ pub(crate) fn attention_with_window(
     let v = values.cast_dtype(work, context)?;
     let key_t = k.array().transpose(2, 3).map_err(&fail)?;
     let score_shape = dims(&[batch, key_heads, group * query_len, key_len]);
-    let mut scores = Array::empty_on(context.stream(), work, &score_shape).map_err(&fail)?;
-    context
-        .gemm()
-        .array_matmul_into(stream, q.array(), &key_t, &mut scores, scale, 0.0)
-        .map_err(&fail)?;
     let flat = dims(&[batch, heads, query_len, key_len]);
-    let mut scores = scores.reshape(&flat).map_err(&fail)?;
+    // Only the reshaped view may own the product: a second handle would keep
+    // the unmasked scores alive beside the masked scores and the
+    // probabilities, one score-sized buffer more than the bound allows.
+    let mut scores = {
+        let mut product = Array::empty_on(context.stream(), work, &score_shape).map_err(&fail)?;
+        context
+            .gemm()
+            .array_matmul_into(stream, q.array(), &key_t, &mut product, scale, 0.0)
+            .map_err(&fail)?;
+        product.reshape(&flat).map_err(&fail)?
+    };
     if let Some(cap) = adjustments.softcap {
         let wide = RocmTensor::from_array(scores.clone())?.cast_dtype(DType::F32, context)?;
         let capped =
             oi_kit_inference_nn::arithmetic::softcap_attention_scores(&wide, cap, context)?;
         scores = capped.cast_dtype(work, context)?.array().clone();
     }
+    let causal_tag = CausalTag {
+        sequence: query_len,
+        offset: key_len - query_len,
+        max_past: None,
+    };
     match adjustments.mask {
         AttentionMask::None => {}
+        AttentionMask::Tensor(mask) if query_len > 1 && mask.causal() == Some(causal_tag) => {
+            let array = mask.array();
+            let axis = array.shape().len() - 1;
+            let diagonal = array
+                .narrow(axis, causal_tag.offset as usize, query_len as usize)
+                .map_err(&fail)?;
+            hide_causal(&mut scores, &diagonal, context)?;
+        }
         AttentionMask::Tensor(mask) if matches!(mask.dtype(), DType::Bool | DType::U8) => {
             let visible = match mask.dtype() {
                 DType::Bool => mask.array().clone(),
@@ -384,9 +436,9 @@ pub(crate) fn attention_with_window(
                 return Err(invalid("causal attention has more queries than keys"));
             }
             if query_len > 1 {
-                let geometry = CausalMaskGeometry::new(query_len, key_len - query_len, None)?;
-                let visible = causal_visibility(geometry, None, context)?;
-                scores = hide(&scores, &visible, context)?;
+                let geometry = CausalMaskGeometry::new(query_len, 0, None)?;
+                let diagonal = causal_visibility(geometry, None, context)?;
+                hide_causal(&mut scores, &diagonal, context)?;
             }
         }
     }
@@ -404,12 +456,16 @@ pub(crate) fn attention_with_window(
                 .reshape(&[1, heads as usize, 1, 1])
                 .and_then(|sink| sink.broadcast_to(&dims(&[batch, heads, query_len, 1])))
                 .map_err(&fail)?;
-            Array::concatenate(stream, &[&scores, &sink], 3)
-                .and_then(|joined| joined.softmax(stream, 3))
+            let joined = Array::concatenate(stream, &[&scores, &sink], 3).map_err(&fail)?;
+            // The joined scores replace the masked scores, which would
+            // otherwise stay live beside the joined scores and their
+            // probabilities.
+            drop(scores);
+            normalized(joined, stream)
                 .and_then(|probabilities| probabilities.narrow(3, 0, key_len as usize))
                 .map_err(&fail)?
         }
-        None => scores.softmax(stream, 3).map_err(&fail)?,
+        None => normalized(scores, stream).map_err(&fail)?,
     };
     let probabilities = probabilities
         .reshape(&score_shape)
