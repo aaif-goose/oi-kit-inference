@@ -32,6 +32,18 @@ const WORKSPACE_LIMIT: usize = 32 << 20;
 /// Plans cached per stream before the cache is cleared.
 const PLAN_CACHE_ENTRIES: usize = 4096;
 
+/// The first `hipblasLtGetVersion` (major * 100000 + minor * 100 + patch)
+/// whose heuristic ranks F32 candidates. hipBLASLt 1.4 (SDK 7.14) ranks
+/// F16 and BF16 candidates on gfx1201 but has no ranking for F32: it lists
+/// every F32 solution that supports a problem, in an order that differs
+/// between processes, so its first candidate would give the same product
+/// different bits in different processes.
+const RANKED_F32_HEURISTIC_VERSION: i32 = 100500;
+
+/// Candidates requested when the heuristic does not rank them (four F32
+/// solutions per layout with hipBLASLt 1.4 on gfx1201).
+const UNRANKED_CANDIDATES: usize = 64;
+
 /// Which implementation ran a GEMM.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GemmPath {
@@ -231,6 +243,10 @@ pub(crate) struct BlasHandle {
     ordinal: i32,
     raw: Mutex<usize>,
     plans: Mutex<HashMap<PlanKey, PlanEntry>>,
+    /// Whether the heuristic lists F32 candidates without ranking them
+    /// (see [`RANKED_F32_HEURISTIC_VERSION`]); false when the version is
+    /// unknown.
+    unranked_f32: bool,
 }
 
 /// The device memory hipBLASLt 1.4 and 1.5 allocate when creating a
@@ -282,10 +298,15 @@ impl BlasHandle {
         let mut raw = std::ptr::null_mut();
         // SAFETY: valid out-pointer with the device selected.
         blas_check(unsafe { lt.hipblasLtCreate(&mut raw) }, "hipblasLtCreate")?;
+        let mut version = 0;
+        // SAFETY: a live handle and a valid out-pointer.
+        let status = unsafe { lt.hipblasLtGetVersion(raw, &mut version) };
         Ok(Self {
             ordinal: device.ordinal(),
             raw: Mutex::new(raw as usize),
             plans: Mutex::new(HashMap::new()),
+            unranked_f32: status == sys::HIPBLAS_STATUS_SUCCESS
+                && version < RANKED_F32_HEURISTIC_VERSION,
         })
     }
 }
@@ -426,13 +447,19 @@ fn set_desc<T>(
     )
 }
 
-/// Creates the descriptors for `key` and asks the heuristic for one
-/// algorithm. `Ok(Err(reason))` means hipBLASLt has no algorithm.
+/// Creates the descriptors for `key` and picks its algorithm: the
+/// heuristic's first candidate, or for an F32 product when the heuristic
+/// lists F32 candidates unranked (`unranked_f32`), the candidate of the
+/// lowest solution index among those the heuristic returns, which does not
+/// depend on the order it lists them in. `Ok(Err(reason))` means hipBLASLt
+/// has no algorithm.
 fn create_plan(
     lt: &sys::HipBlasLt,
     raw_handle: sys::hipblasLtHandle_t,
     key: &PlanKey,
+    unranked_f32: bool,
 ) -> Result<PlanEntry> {
+    let by_index = unranked_f32 && key.dtype == DType::F32;
     let batch = i32::try_from(key.batch).map_err(|_| Error::Overflow("GEMM batch"))?;
     let layouts = [
         layout(lt, key.dtype, key.shapes[0], batch, key.strides[0])?,
@@ -498,9 +525,10 @@ fn create_plan(
         },
         "hipblasLtMatmulPreferenceSetAttribute",
     )?;
-    let mut heuristic = sys::hipblasLtMatmulHeuristicResult_t::default();
+    let requested = if by_index { UNRANKED_CANDIDATES } else { 1 };
+    let mut candidates = vec![sys::hipblasLtMatmulHeuristicResult_t::default(); requested];
     let mut returned = 0;
-    // SAFETY: live descriptors and handle; one result slot.
+    // SAFETY: live descriptors and handle; `requested` result slots.
     let status = unsafe {
         lt.hipblasLtMatmulAlgoGetHeuristic(
             raw_handle,
@@ -510,8 +538,8 @@ fn create_plan(
             layouts[2].0,
             layouts[2].0,
             preference.0,
-            1,
-            &mut heuristic,
+            requested as i32,
+            candidates.as_mut_ptr(),
             &mut returned,
         )
     };
@@ -525,6 +553,28 @@ fn create_plan(
         )));
     }
     blas_check(status, "hipblasLtMatmulAlgoGetHeuristic")?;
+    let returned = usize::try_from(returned).unwrap_or(0).min(candidates.len());
+    // The solution index of a candidate, read as
+    // `hipblaslt_ext::getIndexFromAlgo` reads it: the `int` at the start of
+    // the opaque algorithm. It identifies a solution of one library build
+    // for one architecture.
+    let index = |candidate: &sys::hipblasLtMatmulHeuristicResult_t| {
+        i32::from_ne_bytes([
+            candidate.algo.data[0],
+            candidate.algo.data[1],
+            candidate.algo.data[2],
+            candidate.algo.data[3],
+        ])
+    };
+    let chosen = if by_index {
+        (0..returned)
+            .filter(|&i| candidates[i].state == sys::HIPBLAS_STATUS_SUCCESS)
+            .min_by_key(|&i| index(&candidates[i]))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let heuristic = candidates[chosen];
     Ok(Ok(Arc::new(Plan {
         desc,
         layouts,
@@ -742,7 +792,7 @@ impl Gemm {
         let entry = match cached {
             Some(entry) => entry,
             None => {
-                let entry = create_plan(lt, raw_handle, &key)?;
+                let entry = create_plan(lt, raw_handle, &key, handle.unranked_f32)?;
                 let mut plans = lock(&handle.plans);
                 if plans.len() >= PLAN_CACHE_ENTRIES {
                     plans.clear();

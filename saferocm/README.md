@@ -1186,14 +1186,26 @@ hipBLASLt's results are not bit-reproducible across device
 architectures, library versions, problem shapes (including the number of
 rows and the batch count) or operand layouts: it picks the algorithm, and
 with it the summation order and split-K, per device and problem, and
-does not document the order. Under `GemmPolicy::Auto` every product with
-more than one row and more than one column runs there when hipBLASLt is
-available and has an algorithm for it; `MatrixVectorOrder` keeps every row
-in the matrix-vector kernel's order instead. hipBLASLt 1.5
-(ROCm 10.x) offers `HIPBLASLT_MATMUL_DESC_UNIFORM_SUMMATION_ORDER_EXT` to
-fix the summation order across problem sizes, which would make results
-independent of, for example, the number of rows in a batch, though not
-of the device; it does not exist in ROCm 7.14, so it is not used.
+does not document the order. The plan takes the heuristic's first
+candidate, except for F32 products with hipBLASLt 1.4: it ranks F16 and
+BF16 candidates on gfx1201 but lists the F32 ones unranked, in an order
+that differs between processes, so there the plan takes the candidate with
+the lowest solution index among those the heuristic returns. That choice
+does not depend on the order in which the library lists the candidates;
+a solution index identifies a kernel of one library build for one
+architecture. hipBLASLt does not promise that a product gets the same
+algorithm, or the same bits, in every process (for hipBLASLt 1.5 the plan
+takes the ranked first candidate, and the documentation promises only
+candidates in order of estimated compute time), so results are not
+guaranteed to be bit-identical across processes. Under
+`GemmPolicy::Auto` every product with more than one row and more than
+one column runs there when hipBLASLt is available and has an algorithm
+for it; `MatrixVectorOrder` keeps every row in the matrix-vector
+kernel's order instead. hipBLASLt 1.5 (ROCm 10.x) offers
+`HIPBLASLT_MATMUL_DESC_UNIFORM_SUMMATION_ORDER_EXT` to fix the summation
+order across problem sizes, which would make results independent of, for
+example, the number of rows in a batch, though not of the device; it
+does not exist in ROCm 7.14, so it is not used.
 
 ## Thread safety
 

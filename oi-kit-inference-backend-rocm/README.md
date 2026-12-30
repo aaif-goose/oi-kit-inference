@@ -218,7 +218,12 @@ share a launch. The limits:
   hipBLASLt, whose summation order is not documented and depends on the
   device architecture, the library version and the problem shape,
   including the number of rows. Prompt processing of F32 models runs
-  there.
+  there. With hipBLASLt 1.4, which lists the F32 candidates in an order
+  that differs between processes, the plan takes the F32 candidate of the
+  lowest solution index, so its choice does not depend on that order.
+  hipBLASLt does not promise the same algorithm or the same result in
+  every process, so these products are not guaranteed to be
+  bit-identical across processes.
 - Rows of different classes sum differently: one-row products and
   one-query attention (decode steps) against many-row products and the
   composed attention (prompt chunks), and packed products of 1 to 8 rows
