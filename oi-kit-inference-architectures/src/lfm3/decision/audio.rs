@@ -4,7 +4,7 @@ use oi_kit_inference_checkpoint::{
     recipe::RecipeDtype, store::SharedCheckpointSource, validation::ResolvedCheckpointPlan,
 };
 use oi_kit_inference_nn::Error;
-use oi_kit_inference_text::tokenizer::Tokenizer;
+use oi_kit_inference_text::offsets::OffsetTokenizer;
 use serde_json::Value;
 
 use crate::lfm3::{
@@ -72,10 +72,14 @@ impl DecisionAudioProcessor {
     pub(super) fn new(
         config: &Value,
         processor: &Value,
-        tokenizer: &Tokenizer,
+        tokenizer: &OffsetTokenizer,
         visual: MediaTokens,
     ) -> Result<Self, Error> {
-        let audio_token = marker_id(processor, tokenizer, "audio_token")?;
+        let audio_token = marker_id(
+            processor,
+            |token| tokenizer.token_to_id(token),
+            "audio_token",
+        )?;
         if processor["audio_markers"] != true
             || config["audio_token_id"] != audio_token
             || !config["text_config"]["vocab_size"]

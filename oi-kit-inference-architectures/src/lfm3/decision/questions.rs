@@ -484,7 +484,7 @@ impl TextChoicePreparation {
             if let Some(&last) = ids.last() {
                 let text = self
                     .tokenizer
-                    .decode(&[last], false)
+                    .decode(&[last])
                     .map_err(|error| DecisionError::Tokenizer(error.to_string()))?;
                 if text.trim_end().ends_with(':') {
                     suffix = candidate;
@@ -493,7 +493,7 @@ impl TextChoicePreparation {
         }
         let encoded = self
             .tokenizer
-            .encode(suffix.as_str(), false)
+            .encode(suffix.as_str())
             .map_err(|error| DecisionError::Tokenizer(error.to_string()))?;
         let offsets = encoded.get_offsets();
         let ids = encoded.get_ids();
@@ -509,7 +509,7 @@ impl TextChoicePreparation {
                 ))?;
                 let decoded = self
                     .tokenizer
-                    .decode(&ids[index..index + 1], false)
+                    .decode(&ids[index..index + 1])
                     .map_err(|error| DecisionError::Tokenizer(error.to_string()))?;
                 if matches.next().is_some()
                     || !suffix
@@ -551,7 +551,7 @@ impl TextChoicePreparation {
     pub(super) fn encode(&self, text: &str) -> Result<Vec<u32>, DecisionError> {
         let encoded = self
             .tokenizer
-            .encode(text, false)
+            .encode(text)
             .map_err(|error| DecisionError::Tokenizer(error.to_string()))?;
         self.admit_ids(encoded.get_ids())
     }

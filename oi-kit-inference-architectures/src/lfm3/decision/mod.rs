@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, ops::Range, path::Path, sync::Arc};
 use oi_kit_inference_core::decision::{
     ChoiceAnswer, ChoiceQuestion, DecisionAnswer, DecisionQuestion,
 };
-use oi_kit_inference_text::tokenizer::Tokenizer;
+use oi_kit_inference_text::offsets::OffsetTokenizer;
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -175,7 +175,7 @@ impl PreparedTextChoiceModel {
             Some(super::omni::vision_tokens(
                 &config,
                 &serde_json::from_slice(&bytes)?,
-                &preparation.tokenizer,
+                |token| preparation.tokenizer.token_to_id(token),
             )?)
         } else {
             None
@@ -309,7 +309,7 @@ pub fn is_d1_config(config: &Value) -> bool {
 
 /// Retained tokenizer, question-set policy and calibration for d1.
 pub struct TextChoicePreparation {
-    tokenizer: Tokenizer,
+    tokenizer: OffsetTokenizer,
     special_tokens: aho_corasick::AhoCorasick,
     bos: String,
     context: usize,
@@ -390,7 +390,7 @@ impl TextChoicePreparation {
             .ok_or(DecisionError::Declaration("text context length"))?;
         let vocab = number(&config["text_config"]["vocab_size"])
             .ok_or(DecisionError::Declaration("vocabulary size"))?;
-        let tokenizer = Tokenizer::from_bytes(tokenizer)
+        let tokenizer = OffsetTokenizer::from_bytes(tokenizer)
             .map_err(|error| DecisionError::Tokenizer(error.to_string()))?;
         let tokenizer_config: Value = serde_json::from_slice(tokenizer_config)?;
         let bos_id = if config["model_type"] == "lfm3_omni" {
@@ -407,16 +407,14 @@ impl TextChoicePreparation {
             })
             .ok_or(DecisionError::Declaration("BOS token identity"))?
             .to_owned();
-        let added = tokenizer.get_added_tokens_decoder();
-        let special_tokens = aho_corasick::AhoCorasick::builder()
-            .match_kind(aho_corasick::MatchKind::LeftmostLongest)
-            .build(added.values().filter_map(|token| {
-                (token.special
-                    && token.content.chars().nth(1).is_some()
-                    && !token.content.contains(ESCAPE_MARKER))
-                .then_some(token.content.as_str())
-            }))
-            .map_err(|error| DecisionError::Tokenizer(error.to_string()))?;
+
+        let special_tokens =
+            aho_corasick::AhoCorasick::builder()
+                .match_kind(aho_corasick::MatchKind::LeftmostLongest)
+                .build(tokenizer.special_tokens().filter(|token| {
+                    token.chars().nth(1).is_some() && !token.contains(ESCAPE_MARKER)
+                }))
+                .map_err(|error| DecisionError::Tokenizer(error.to_string()))?;
         let calibration_sha256 = Sha256::digest(calibration).into();
         let calibration: Calibration = serde_json::from_slice(calibration)?;
         if std::iter::once(&calibration.default)
@@ -699,7 +697,7 @@ impl TextChoicePreparation {
     fn decode_visual_ids(&self, ids: &[i32]) -> Result<String, DecisionError> {
         let ids = ids.iter().map(|&id| id as u32).collect::<Vec<_>>();
         self.tokenizer
-            .decode(&ids, false)
+            .decode(&ids)
             .map_err(|error| DecisionError::Tokenizer(error.to_string()))
     }
 
@@ -782,7 +780,7 @@ impl TextChoicePreparation {
                 tokens = if let Some(source) = source {
                     let encoded = self
                         .tokenizer
-                        .encode(prompt.as_str(), false)
+                        .encode(prompt.as_str())
                         .map_err(|error| DecisionError::Tokenizer(error.to_string()))?;
                     let positions =
                         pointer::StatePositions::new(source, &prompt, encoded.get_offsets());
