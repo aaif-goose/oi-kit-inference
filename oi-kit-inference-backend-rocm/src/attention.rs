@@ -68,6 +68,12 @@ pub(crate) const INPUT_SCORE_WORKSPACE:
         // uses a maximum per >=32-key tile, a sum per chunk, two statistics
         // per row and one counter per KV head. The second score slot and
         // two partition slots together bound those scalars.
+        // Forecasts charge this bound for `Fused` arithmetic without a
+        // softcap also where F32 rows take the composed path. There, at
+        // most two score-sized F32 arrays are live at once: the scores and
+        // the masked scores, then the masked scores and the probabilities;
+        // with sinks, the masked and the joined scores, then the joined
+        // scores and their probabilities.
         fused: Some(oi_kit_inference_core::attention::FusedAttentionWorkspace {
             score_bytes: 8,
             keys_per_partition: std::num::NonZeroU32::new(saferocm::array::KEY_CHUNK as u32)
@@ -346,13 +352,18 @@ pub(crate) fn attention_with_window(
     let v = values.cast_dtype(work, context)?;
     let key_t = k.array().transpose(2, 3).map_err(&fail)?;
     let score_shape = dims(&[batch, key_heads, group * query_len, key_len]);
-    let mut scores = Array::empty_on(context.stream(), work, &score_shape).map_err(&fail)?;
-    context
-        .gemm()
-        .array_matmul_into(stream, q.array(), &key_t, &mut scores, scale, 0.0)
-        .map_err(&fail)?;
     let flat = dims(&[batch, heads, query_len, key_len]);
-    let mut scores = scores.reshape(&flat).map_err(&fail)?;
+    // Only the reshaped view may own the product: a second handle would keep
+    // the unmasked scores alive beside the masked scores and the
+    // probabilities, one score-sized buffer more than the bound allows.
+    let mut scores = {
+        let mut product = Array::empty_on(context.stream(), work, &score_shape).map_err(&fail)?;
+        context
+            .gemm()
+            .array_matmul_into(stream, q.array(), &key_t, &mut product, scale, 0.0)
+            .map_err(&fail)?;
+        product.reshape(&flat).map_err(&fail)?
+    };
     if let Some(cap) = adjustments.softcap {
         let wide = RocmTensor::from_array(scores.clone())?.cast_dtype(DType::F32, context)?;
         let capped =
@@ -404,8 +415,13 @@ pub(crate) fn attention_with_window(
                 .reshape(&[1, heads as usize, 1, 1])
                 .and_then(|sink| sink.broadcast_to(&dims(&[batch, heads, query_len, 1])))
                 .map_err(&fail)?;
-            Array::concatenate(stream, &[&scores, &sink], 3)
-                .and_then(|joined| joined.softmax(stream, 3))
+            let joined = Array::concatenate(stream, &[&scores, &sink], 3).map_err(&fail)?;
+            // The joined scores replace the masked scores, which would
+            // otherwise stay live beside the joined scores and their
+            // probabilities.
+            drop(scores);
+            joined
+                .softmax(stream, 3)
                 .and_then(|probabilities| probabilities.narrow(3, 0, key_len as usize))
                 .map_err(&fail)?
         }
