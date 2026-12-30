@@ -166,8 +166,7 @@ pub(super) fn output_model_for_request(
     } else {
         vec![7, 11, 17]
     };
-    let mut value: serde_json::Value =
-        serde_json::from_str(&probe.tokenizer().to_string(false).unwrap()).unwrap();
+    let mut value: serde_json::Value = serde_json::to_value(unicode_tokenizer(None, 64)).unwrap();
     let vocab = value["model"]["vocab"].as_object_mut().unwrap();
     vocab
         .retain(|token, id| token != "<|im_end|>" && !ids.contains(&(id.as_u64().unwrap() as u32)));
@@ -185,7 +184,7 @@ pub(super) fn output_model_for_request(
             fixture_prepared_model(Default::default()),
         )
         .unwrap(),
-        ChatTokenizer::from_tokenizer(tokenizer),
+        ChatTokenizer::from_bytes(tokenizer.to_string(false).unwrap()).unwrap(),
         LoadedTextModelConfig {
             model_family: ModelKind::Qwen2,
             effective_model_type: "qwen2".into(),

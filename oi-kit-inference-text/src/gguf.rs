@@ -2,9 +2,10 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::tokenizer::TokenizerReader;
 use oi_kit_inference_gguf::{MetadataStrings, MetadataValue as GgufMetadataValue};
 use serde_json::{Map, Value};
-use tokenizers::{
+use tokenizers_legacy::{
     decoders::{
         byte_fallback::ByteFallback, fuse::Fuse, sequence::Sequence as DecoderSequence,
         strip::Strip,
@@ -30,7 +31,7 @@ use crate::error::Error;
 /// Portable tokenizer reconstructed from GGUF metadata.
 pub struct GgufTokenizer {
     /// Executable Hugging Face tokenizer reconstructed from the metadata.
-    pub tokenizer: Tokenizer,
+    pub tokenizer: TokenizerReader,
     /// Template variables derived from named GGUF special-token IDs.
     pub template_kwargs: Map<String, Value>,
 }
@@ -46,7 +47,7 @@ pub fn from_metadata(
         .get("tokenizer.huggingface.json")
         .and_then(GgufMetadataValue::as_str)
     {
-        let tokenizer = Tokenizer::from_bytes(json.as_bytes())?;
+        let tokenizer = TokenizerReader::from_bytes(json.as_bytes())?;
         return Ok(Some(GgufTokenizer {
             tokenizer,
             template_kwargs: special_token_kwargs(metadata)?,
@@ -93,7 +94,7 @@ pub fn from_metadata(
     configure_post_processor(&mut tokenizer, tokens, metadata)?;
 
     Ok(Some(GgufTokenizer {
-        tokenizer,
+        tokenizer: TokenizerReader::from_builder(tokenizer)?,
         template_kwargs: special_token_kwargs(metadata)?,
     }))
 }
@@ -450,7 +451,7 @@ fn parse_merges(values: &MetadataStrings) -> Result<Vec<(String, String)>, Error
 
 /// Reconstruct a byte-fallback SentencePiece BPE with a leading metaspace.
 /// The native and GGUF layouts share scored merge construction and decoding.
-pub fn from_sentencepiece_bpe(bytes: &[u8]) -> Result<Tokenizer, Error> {
+pub fn from_sentencepiece_bpe(bytes: &[u8]) -> Result<TokenizerReader, Error> {
     use sentencepiece_rs::{ModelType, PieceType, SentencePieceModel};
     let model =
         SentencePieceModel::from_slice(bytes).map_err(|e| tokenizer_error(e.to_string()))?;
@@ -482,7 +483,7 @@ pub fn from_sentencepiece_bpe(bytes: &[u8]) -> Result<Tokenizer, Error> {
             .filter(|p| p.kind == PieceType::UserDefined)
             .map(|p| AddedToken::from(p.piece.clone(), false).normalized(false)),
     )?;
-    Ok(tokenizer)
+    Ok(TokenizerReader::from_builder(tokenizer)?)
 }
 fn derive_merges(tokens: &MetadataStrings, scores: &[f32]) -> Result<Vec<(String, String)>, Error> {
     let token_scores = tokens
@@ -797,7 +798,7 @@ mod tests {
 
     #[test]
     fn phi4_preserves_three_digit_and_whitespace_boundaries() {
-        use tokenizers::PreTokenizer;
+        use tokenizers_legacy::PreTokenizer;
         let metadata = HashMap::from([
             (
                 "general.architecture".into(),
@@ -810,7 +811,7 @@ mod tests {
         ]);
         let tokenizer = build_gpt(&["x"].into(), &metadata).unwrap();
         let input = "it's 1234567\n  A";
-        let mut pretokenized = tokenizers::PreTokenizedString::from(input);
+        let mut pretokenized = tokenizers_legacy::PreTokenizedString::from(input);
         tokenizer
             .get_pre_tokenizer()
             .unwrap()
@@ -818,8 +819,8 @@ mod tests {
             .unwrap();
         let pieces = pretokenized
             .get_splits(
-                tokenizers::OffsetReferential::Original,
-                tokenizers::OffsetType::Byte,
+                tokenizers_legacy::OffsetReferential::Original,
+                tokenizers_legacy::OffsetType::Byte,
             )
             .into_iter()
             .map(|(_, (start, end), _)| &input[start..end])
@@ -864,7 +865,7 @@ mod tests {
 
     #[test]
     fn k2_horizon_preserves_joined_words_marks_and_three_digit_boundaries() {
-        use tokenizers::PreTokenizer;
+        use tokenizers_legacy::PreTokenizer;
         let metadata = HashMap::from([
             (
                 "tokenizer.ggml.pre".into(),
@@ -877,7 +878,7 @@ mod tests {
         ]);
         let tokenizer = build_gpt(&["x"].into(), &metadata).unwrap();
         let input = "a\u{301}b x\u{200c}y\u{200d}z 1234567";
-        let mut pretokenized = tokenizers::PreTokenizedString::from(input);
+        let mut pretokenized = tokenizers_legacy::PreTokenizedString::from(input);
         tokenizer
             .get_pre_tokenizer()
             .unwrap()
@@ -885,8 +886,8 @@ mod tests {
             .unwrap();
         let offsets = pretokenized
             .get_splits(
-                tokenizers::OffsetReferential::Original,
-                tokenizers::OffsetType::Byte,
+                tokenizers_legacy::OffsetReferential::Original,
+                tokenizers_legacy::OffsetType::Byte,
             )
             .into_iter()
             .map(|(_, offset, _)| offset)
@@ -1007,7 +1008,11 @@ mod tests {
                 GgufMetadataValue::Array(GgufMetadataArray::String([].into())),
             ),
         ]);
-        let tokenizer = from_metadata(&metadata).unwrap().unwrap().tokenizer;
+        let tokenizer = build_gpt(
+            metadata["tokenizer.ggml.tokens"].as_strings().unwrap(),
+            &metadata,
+        )
+        .unwrap();
         let serialized = tokenizer.to_string(false).unwrap();
         assert!(serialized.contains(r"\\p{N}{1,3}"));
         assert!(serialized.contains("ByteLevel"));
@@ -1071,7 +1076,11 @@ mod tests {
                     GgufMetadataValue::Array(GgufMetadataArray::String([].into())),
                 ),
             ]);
-            let tokenizer = from_metadata(&metadata).unwrap().unwrap().tokenizer;
+            let tokenizer = build_gpt(
+                metadata["tokenizer.ggml.tokens"].as_strings().unwrap(),
+                &metadata,
+            )
+            .unwrap();
             let serialized = tokenizer.to_string(false).unwrap();
             assert!(serialized.contains(r"\\p{M}"));
             assert!(serialized.contains(r"\\p{N}{1,3}"));

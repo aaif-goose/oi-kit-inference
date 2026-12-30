@@ -1,20 +1,21 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::read_to_string,
-    ops::{Deref, DerefMut},
+    ops::Deref,
     path::Path,
     str::FromStr,
-    sync::{Arc, OnceLock},
+    sync::Arc,
 };
 
 use minijinja::{value::Serde, Environment, Template};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use tokenizers::Encoding;
 
 use crate::error::Error;
 
 mod json;
+mod reader;
+pub use reader::{Encoding, TokenByteDecoder, TokenizerError, TokenizerReader};
 
 pub use json::write_python_json;
 
@@ -25,7 +26,7 @@ const TOOL_USE_CHAT_TEMPLATE_NAME: &str = "tool_use";
 /// The number of entries is not the ID extent: tokenizers may contain holes.
 /// Ambiguous aliases use the tokenizer's canonical reverse spelling; IDs whose
 /// reverse spelling encodes to a different ID are excluded.
-pub fn token_id_vocabulary(tokenizer: &tokenizers::Tokenizer) -> BTreeMap<u32, String> {
+pub fn token_id_vocabulary(tokenizer: &TokenizerReader) -> BTreeMap<u32, String> {
     let size = tokenizer.get_vocab_size(true);
     let mut entries = Vec::with_capacity(size);
     visit_canonical_tokens(tokenizer, size, |id, token| entries.push((id, token)));
@@ -33,12 +34,12 @@ pub fn token_id_vocabulary(tokenizer: &tokenizers::Tokenizer) -> BTreeMap<u32, S
 }
 
 /// Computes a stable fingerprint of the complete token-id vocabulary mapping.
-pub fn vocabulary_fingerprint(tokenizer: &tokenizers::Tokenizer) -> [u8; 32] {
+pub fn vocabulary_fingerprint(tokenizer: &TokenizerReader) -> [u8; 32] {
     fingerprint_with_domain(tokenizer).0
 }
 
 /// Fingerprints the canonical mapping and marks each valid ID in its generation domain.
-pub fn vocabulary_fingerprint_and_mask(tokenizer: &tokenizers::Tokenizer) -> ([u8; 32], Vec<bool>) {
+pub fn vocabulary_fingerprint_and_mask(tokenizer: &TokenizerReader) -> ([u8; 32], Vec<bool>) {
     let (digest, domain) = fingerprint_with_domain(tokenizer);
     let extent = domain
         .tail
@@ -58,7 +59,7 @@ struct CanonicalDomain {
 }
 
 fn visit_canonical_tokens(
-    tokenizer: &tokenizers::Tokenizer,
+    tokenizer: &TokenizerReader,
     size: usize,
     mut visit: impl FnMut(u32, String),
 ) -> CanonicalDomain {
@@ -78,8 +79,8 @@ fn visit_canonical_tokens(
         // After the first hole, forward IDs can be arbitrarily far apart.
         tail.extend(
             tokenizer
-                .get_vocab(true)
-                .into_values()
+                .vocabulary()
+                .map(|(_, id)| id)
                 .filter(|&id| id as usize >= prefix),
         );
         tail.sort_unstable();
@@ -89,7 +90,7 @@ fn visit_canonical_tokens(
     CanonicalDomain { prefix, tail }
 }
 
-fn fingerprint_with_domain(tokenizer: &tokenizers::Tokenizer) -> ([u8; 32], CanonicalDomain) {
+fn fingerprint_with_domain(tokenizer: &TokenizerReader) -> ([u8; 32], CanonicalDomain) {
     let size = tokenizer.get_vocab_size(true);
     let mut hasher = vocabulary_hasher(size);
     let domain = visit_canonical_tokens(tokenizer, size, |id, token| {
@@ -218,48 +219,11 @@ impl ModelChatTemplate {
     }
 }
 
-/// Wrapper around [`tokenizers::Tokenizer`] and [`minijinja::Environment`]
-/// providing more utilities.
+/// An immutable tokenizer reader paired with a configurable chat-template environment.
 pub struct Tokenizer {
     inner: Arc<TokenizerReader>,
     env: Environment<'static>,
     template_kwargs: serde_json::Map<String, serde_json::Value>,
-}
-
-/// Immutable tokenization configuration and its lazily computed vocabulary bounds.
-#[derive(Clone)]
-pub struct TokenizerReader {
-    tokenizer: Arc<tokenizers::Tokenizer>,
-    bounds: OnceLock<Option<(u32, usize)>>,
-}
-
-impl Deref for TokenizerReader {
-    type Target = tokenizers::Tokenizer;
-
-    fn deref(&self) -> &Self::Target {
-        &self.tokenizer
-    }
-}
-
-impl TokenizerReader {
-    fn vocabulary_bounds(&self) -> Option<(u32, usize)> {
-        *self.bounds.get_or_init(|| {
-            self.get_vocab(true)
-                .into_iter()
-                .map(|(token, id)| (id, token.len()))
-                .reduce(|(id, len), (next_id, next_len)| (id.max(next_id), len.max(next_len)))
-        })
-    }
-
-    /// Largest ID in the forward vocabulary, including added tokens and aliases.
-    pub fn max_token_id(&self) -> Option<u32> {
-        self.vocabulary_bounds().map(|(id, _)| id)
-    }
-
-    /// Longest vocabulary spelling in bytes, including added tokens and aliases.
-    pub fn max_token_bytes(&self) -> Option<usize> {
-        self.vocabulary_bounds().map(|(_, len)| len)
-    }
 }
 
 struct TemplateKwargs<'defaults, 'overrides> {
@@ -283,16 +247,16 @@ struct TemplateContext<'a, M> {
 }
 
 impl FromStr for Tokenizer {
-    type Err = tokenizers::Error;
+    type Err = TokenizerError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        tokenizers::Tokenizer::from_str(s).map(Self::from_tokenizer)
+        Self::from_bytes(s)
     }
 }
 
 impl Tokenizer {
     /// Wraps a Hugging Face tokenizer with chat-template support.
-    pub fn from_tokenizer(tokenizer: tokenizers::Tokenizer) -> Self {
+    pub fn from_tokenizer(tokenizer: TokenizerReader) -> Self {
         let mut env = Environment::new();
         // Match the Jinja environment used by Transformers chat templates.
         env.set_syntax(
@@ -303,19 +267,10 @@ impl Tokenizer {
                 .expect("default delimiters are valid"),
         );
         Self {
-            inner: Arc::new(TokenizerReader {
-                tokenizer: Arc::new(tokenizer),
-                bounds: OnceLock::new(),
-            }),
+            inner: Arc::new(tokenizer),
             env,
             template_kwargs: serde_json::Map::new(),
         }
-    }
-
-    /// Shares the current tokenization configuration with an independent reader.
-    /// Mutating the underlying tokenizer detaches it from existing readers.
-    pub fn shared_tokenizer(&self) -> Arc<tokenizers::Tokenizer> {
-        Arc::clone(&self.inner.tokenizer)
     }
 
     /// Shares tokenization and vocabulary bounds with an independent reader.
@@ -344,13 +299,13 @@ impl Tokenizer {
     }
 
     /// Loads and wraps a tokenizer from a `tokenizer.json` file.
-    pub fn from_file(file: impl AsRef<Path>) -> tokenizers::Result<Self> {
-        tokenizers::Tokenizer::from_file(file).map(Self::from_tokenizer)
+    pub fn from_file(file: impl AsRef<Path>) -> Result<Self, TokenizerError> {
+        TokenizerReader::from_file(file).map(Self::from_tokenizer)
     }
 
     /// Loads and wraps a tokenizer from serialized `tokenizer.json` bytes.
-    pub fn from_bytes(bytes: impl AsRef<[u8]>) -> tokenizers::Result<Self> {
-        tokenizers::Tokenizer::from_bytes(bytes).map(Self::from_tokenizer)
+    pub fn from_bytes(bytes: impl AsRef<[u8]>) -> Result<Self, TokenizerError> {
+        TokenizerReader::from_bytes(bytes).map(Self::from_tokenizer)
     }
 
     /// Renders a batch of structured conversations with a model chat template.
@@ -395,9 +350,7 @@ impl Tokenizer {
             args,
             Some(template_kwargs),
         )?;
-        inner
-            .encode_batch(rendered_chats, false)
-            .map_err(Into::into)
+        inner.encode_batch(rendered_chats).map_err(Into::into)
     }
 
     /// Renders conversations already represented as JSON message arrays.
@@ -493,18 +446,10 @@ fn python_dict(
 }
 
 impl Deref for Tokenizer {
-    type Target = tokenizers::Tokenizer;
+    type Target = TokenizerReader;
 
     fn deref(&self) -> &Self::Target {
         &self.inner
-    }
-}
-
-impl DerefMut for Tokenizer {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        let reader = Arc::make_mut(&mut self.inner);
-        reader.bounds.take();
-        Arc::make_mut(&mut reader.tokenizer)
     }
 }
 
@@ -979,9 +924,9 @@ where
 mod tests {
     #[test]
     fn sparse_vocabulary_and_fingerprint_include_ids_beyond_entry_count() {
-        fn tokenizer(high: &str) -> tokenizers::Tokenizer {
-            tokenizers::Tokenizer::new(
-                tokenizers::models::wordlevel::WordLevel::builder()
+        fn tokenizer(high: &str) -> tokenizers_legacy::Tokenizer {
+            tokenizers_legacy::Tokenizer::new(
+                tokenizers_legacy::models::wordlevel::WordLevel::builder()
                     .vocab(
                         [("a".to_owned(), 0), (high.to_owned(), 9)]
                             .into_iter()
@@ -991,8 +936,8 @@ mod tests {
                     .unwrap(),
             )
         }
-        let first = tokenizer("b");
-        let second = tokenizer("c");
+        let first = super::TokenizerReader::from_builder(tokenizer("b")).unwrap();
+        let second = super::TokenizerReader::from_builder(tokenizer("c")).unwrap();
         assert_eq!(first.get_vocab_size(true), 2);
         assert_eq!(
             super::token_id_vocabulary(&first)
@@ -1010,13 +955,14 @@ mod tests {
     fn inconsistent_reverse_mapping_is_excluded() {
         // Duplicate Unigram spellings expose both IDs in the reverse direction,
         // while token_to_id selects only the canonical one.
-        let model = tokenizers::models::unigram::Unigram::from(
+        let model = tokenizers_legacy::models::unigram::Unigram::from(
             vec![("a".into(), 0.0), ("a".into(), -1.0)],
             Some(0),
             false,
         )
         .unwrap();
-        let tokenizer = tokenizers::Tokenizer::new(model);
+        let tokenizer =
+            super::TokenizerReader::from_builder(tokenizers_legacy::Tokenizer::new(model)).unwrap();
         let vocabulary = super::token_id_vocabulary(&tokenizer);
         let canonical = tokenizer.token_to_id("a").unwrap();
         assert_eq!(vocabulary.len(), 1);
@@ -1069,9 +1015,10 @@ mod tests {
             include_str!("../tests/fixtures/chat_templates/muse-glimmer-30b-97c77dff.jinja")
                 .strip_suffix('\n')
                 .expect("the fixture-only file terminator is documented");
-        let mut tokenizer = Tokenizer::from_tokenizer(tokenizers::Tokenizer::new(
-            tokenizers::models::wordlevel::WordLevel::default(),
-        ));
+        let mut tokenizer = Tokenizer::from_bytes(
+            br#"{"model":{"type":"WordLevel","vocab":{},"unk_token":"<unk>"}}"#,
+        )
+        .unwrap();
         tokenizer.set_template_kwargs(serde_json::Map::from_iter([(
             "bos_token".into(),
             serde_json::json!(""),
@@ -1324,8 +1271,11 @@ mod tests {
 
     #[test]
     fn tokenizer_tojson_accepts_hugging_face_sort_and_separator_kwargs() {
-        let raw = tokenizers::Tokenizer::new(tokenizers::models::wordlevel::WordLevel::default());
-        let mut tokenizer = super::Tokenizer::from_tokenizer(raw);
+        let raw = tokenizers_legacy::Tokenizer::new(
+            tokenizers_legacy::models::wordlevel::WordLevel::default(),
+        );
+        let mut tokenizer =
+            super::Tokenizer::from_tokenizer(super::TokenizerReader::from_builder(raw).unwrap());
         let tools = [serde_json::json!({"zeta": 2, "alpha": 1})];
 
         let rendered = tokenizer
@@ -1376,8 +1326,11 @@ mod tests {
 
     #[test]
     fn test_tokenizer_template_kwargs_defaults_can_be_overridden() {
-        let raw = tokenizers::Tokenizer::new(tokenizers::models::wordlevel::WordLevel::default());
-        let mut tokenizer = super::Tokenizer::from_tokenizer(raw);
+        let raw = tokenizers_legacy::Tokenizer::new(
+            tokenizers_legacy::models::wordlevel::WordLevel::default(),
+        );
+        let mut tokenizer =
+            super::Tokenizer::from_tokenizer(super::TokenizerReader::from_builder(raw).unwrap());
         tokenizer.set_template_kwargs(serde_json::Map::from_iter([
             (
                 "bos_token".to_string(),

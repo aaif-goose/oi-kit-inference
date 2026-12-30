@@ -1180,16 +1180,9 @@ pub(crate) fn resolve_structural_tokens(
                 "required structural token {spelling:?} is declared more than once"
             ));
         }
-        let token_id = tokenizer
-            .get_added_vocabulary()
-            .get_vocab()
-            .get(spelling)
-            .copied()
-            .ok_or_else(|| {
-                format!(
-                    "required structural token {spelling:?} is not registered as an added token"
-                )
-            })?;
+        let token_id = tokenizer.added_token_id(spelling).ok_or_else(|| {
+            format!("required structural token {spelling:?} is not registered as an added token")
+        })?;
         if tokenizer.token_to_id(spelling) != Some(token_id) {
             return Err(format!(
                 "required structural token {spelling:?} does not resolve to its added-token ID {token_id}"
@@ -1317,7 +1310,7 @@ mod tests {
         raw.add_special_tokens([AddedToken::from("left right", true).normalized(false)])
             .unwrap();
         raw.set_encode_special_tokens(true);
-        let tokenizer = ChatTokenizer::from_tokenizer(raw);
+        let tokenizer = ChatTokenizer::from_bytes(raw.to_string(false).unwrap()).unwrap();
 
         let error = resolve_structural_tokens(&tokenizer, &["left right".to_owned()]).unwrap_err();
 
@@ -1330,7 +1323,7 @@ mod tests {
         let mut raw = Tokenizer::new(WordLevel::default());
         raw.add_tokens([AddedToken::from("<frame>", false).normalized(false)])
             .unwrap();
-        let tokenizer = ChatTokenizer::from_tokenizer(raw);
+        let tokenizer = ChatTokenizer::from_bytes(raw.to_string(false).unwrap()).unwrap();
 
         assert_eq!(
             resolve_structural_tokens(&tokenizer, &["<frame>".to_owned()]).unwrap(),

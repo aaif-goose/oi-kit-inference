@@ -12,10 +12,25 @@ crate directly when integrating the tokenizer or template layer into another
 runtime. It does not depend on a concrete backend or native accelerator
 runtime.
 
-The portable pure-Rust `fancy-regex` tokenizer engine is always available, so
-`--no-default-features` is a valid configuration. Default features additionally
-enable Oniguruma (which the tokenizer selects when both engines are present)
-and the fast SentencePiece-compatible path.
+## Tokenization
+
+`tokenizer::TokenizerReader` loads Hugging Face tokenizer JSON from a file or
+bytes. Its vocabulary is immutable. Use `encode(text, add_special_tokens)`
+and `Encoding::get_ids` for model input, and `decode(ids, skip_special_tokens)`
+for output. Configure custom tokenizers before exporting their JSON.
+`tokenizer::Tokenizer::from_tokenizer(reader)` adds chat templates and
+`Tokenizer::reader()` shares the configuration and vocabulary bounds.
+
+Inference uses Tokenizers 1.x. GGUF, SentencePiece and rank-based importers
+construct their pipelines with the private 0.23 builders and pass the
+resulting configuration to the inference reader. For applications that need
+source byte ranges, `offsets::OffsetTokenizer` uses the 0.23 engine to compute
+IDs and offsets together from a version 1 tokenizer JSON document.
+
+The pure-Rust `fancy-regex` engine is available with `--no-default-features`.
+The default `onig` and `esaxx_fast` features apply to the 0.23 dependency.
+
+## Chat templates
 
 Chat rendering preserves JSON object insertion order. Its `tojson` filter uses
 Hugging Face's Python JSON defaults, including spaces after commas and colons,

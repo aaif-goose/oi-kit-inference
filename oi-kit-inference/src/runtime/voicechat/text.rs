@@ -7,7 +7,7 @@ use oi_kit_inference_architectures::voicechat::{
     host::{PreparedHostConditioning, TextControls},
 };
 use oi_kit_inference_core::BackendFailure;
-use oi_kit_inference_text::tokenizer::Tokenizer;
+use oi_kit_inference_text::tokenizer::{Tokenizer, TokenizerError, TokenizerReader};
 
 /// Host text whose ASCII and capacity requirements are being checked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,9 +94,9 @@ pub enum VoiceChatTextError {
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
-struct TokenizerFailure(#[source] tokenizers::Error);
+struct TokenizerFailure(#[source] TokenizerError);
 
-fn tokenizer_failure(error: tokenizers::Error) -> VoiceChatTextError {
+fn tokenizer_failure(error: TokenizerError) -> VoiceChatTextError {
     VoiceChatTextError::Tokenizer(
         BackendFailure::from_error(TokenizerFailure(error))
             .with_operation("VoiceChat text preparation"),
@@ -148,18 +148,18 @@ impl PreparedVoiceChatToolResponse {
     }
 }
 
-/// Host preparation over an owned copy of the exact retained tokenizer.
+/// Host preparation over the shared immutable tokenizer.
 ///
-/// Padding and truncation are disabled on this copy. Bounds produce errors
+/// Each encoding disables padding and truncation. Bounds produce errors
 /// instead of silently modifying text. No artifact or network access occurs.
 pub struct VoiceChatTextPreparation {
-    tokenizer: Tokenizer,
+    tokenizer: std::sync::Arc<TokenizerReader>,
     controls: TextControls,
     limits: VoiceChatTextLimits,
 }
 
 impl VoiceChatTextPreparation {
-    /// Clones admitted host tokenization and validates explicit input limits.
+    /// Shares admitted host tokenization and validates explicit input limits.
     pub fn new(
         host: &PreparedHostConditioning,
         limits: VoiceChatTextLimits,
@@ -207,11 +207,8 @@ impl VoiceChatTextPreparation {
                 return Err(VoiceChatTextError::Control(name));
             }
         }
-        let mut tokenizer = Tokenizer::from_tokenizer((**tokenizer).clone());
-        tokenizer.with_truncation(None).map_err(tokenizer_failure)?;
-        tokenizer.with_padding(None);
         Ok(Self {
-            tokenizer,
+            tokenizer: tokenizer.reader(),
             controls,
             limits,
         })
@@ -222,7 +219,7 @@ impl VoiceChatTextPreparation {
         self.controls
     }
 
-    pub(crate) fn tokenizer(&self) -> &Tokenizer {
+    pub(crate) fn tokenizer(&self) -> &std::sync::Arc<TokenizerReader> {
         &self.tokenizer
     }
 
@@ -312,7 +309,7 @@ impl VoiceChatTextPreparation {
     fn encode(&self, text: &str, kind: VoiceChatTextKind) -> Result<Vec<i32>, VoiceChatTextError> {
         let encoding = self
             .tokenizer
-            .encode(text, false)
+            .encode_unpadded(text)
             .map_err(tokenizer_failure)?;
         let ids = encoding.get_ids();
         if ids.len() > self.limits.max_tokens {

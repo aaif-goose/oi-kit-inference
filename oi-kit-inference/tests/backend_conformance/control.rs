@@ -574,16 +574,14 @@ fn controlled_facade_closes_broken_consumers_and_fences_panics_and_transport_fai
 #[cfg(feature = "tensor-capture")]
 #[test]
 fn controlled_choices_use_sparse_tokenizer_ids_instead_of_entry_count() {
-    let base = unicode_model(None);
-    let mut value: serde_json::Value =
-        serde_json::from_str(&base.tokenizer().to_string(false).unwrap()).unwrap();
+    let mut value: serde_json::Value = serde_json::to_value(unicode_tokenizer(None, 64)).unwrap();
     // Leave IDs 2 and 3 unmapped, preserving the high mapped IDs and EOS.
     let vocabulary = value["model"]["vocab"].as_object_mut().unwrap();
     vocabulary.remove("ordinary_1");
     vocabulary.remove("ordinary_2");
     // Keep the special token's explicit ID when the tokenizer is reconstructed.
     vocabulary.insert("<|im_end|>".into(), serde_json::json!(65));
-    let tokenizer = Tokenizer::from_bytes(serde_json::to_vec(&value).unwrap()).unwrap();
+    let tokenizer = ChatTokenizer::from_bytes(serde_json::to_vec(&value).unwrap()).unwrap();
     assert!(tokenizer.get_vocab_size(true) < 65);
     let eos = tokenizer.token_to_id("<|im_end|>").unwrap();
     let mut model = LoadedModel::from_runtime(
@@ -592,7 +590,7 @@ fn controlled_choices_use_sparse_tokenizer_ids_instead_of_entry_count() {
             fixture_prepared_model(Default::default()),
         )
         .unwrap(),
-        ChatTokenizer::from_tokenizer(tokenizer),
+        tokenizer,
         LoadedTextModelConfig {
             model_family: ModelKind::Qwen2,
             effective_model_type: "qwen2".into(),

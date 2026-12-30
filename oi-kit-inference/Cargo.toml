@@ -354,8 +354,8 @@ metal = [
     "oi-kit-inference-backend-mlx?/metal",
 ]
 cuda = ["oi-kit-inference-backend-mlx?/cuda"]
-esaxx_fast = ["tokenizers/esaxx_fast", "oi-kit-inference-text/esaxx_fast"]
-onig = ["tokenizers/onig", "oi-kit-inference-text/onig"]
+esaxx_fast = ["oi-kit-inference-text/esaxx_fast"]
+onig = ["oi-kit-inference-text/onig"]
 nccl = ["cuda", "distributed", "oi-kit-inference-backend-mlx?/nccl"]
 image = ["oi-kit-inference-architectures/image", "oi-kit-inference-backend-mlx?/image", "oi-kit-inference-backend-candle?/image", "oi-kit-inference-backend-rocm?/image"]
 audio = ["oi-kit-inference-architectures/audio", "oi-kit-inference-backend-mlx?/audio", "oi-kit-inference-backend-candle?/audio", "oi-kit-inference-backend-rocm?/audio"]
@@ -380,7 +380,6 @@ oi-kit-inference-media = { workspace = true, default-features = false }
 
 # External dependencies
 serde = { version = "1", features = ["derive"] }
-tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
 thiserror = "2"
 serde_json = "1"
 sha2.workspace = true
@@ -390,6 +389,7 @@ jsonschema = { version = "0.68", default-features = false }
 anyhow = "1"
 
 [dev-dependencies]
+tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
 libm = "0.2"
 same-file = "1"
 oi-kit-inference-runtime = { workspace = true, features = ["refinement-conformance"] }

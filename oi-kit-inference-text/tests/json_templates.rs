@@ -71,9 +71,8 @@ fn standard_helpers_are_shared_by_rendering_and_kwarg_discovery() {
 }
 
 fn tokenizer() -> Tokenizer {
-    Tokenizer::from_tokenizer(tokenizers::Tokenizer::new(
-        tokenizers::models::wordlevel::WordLevel::default(),
-    ))
+    Tokenizer::from_bytes(br#"{"model":{"type":"WordLevel","vocab":{},"unk_token":"<unk>"}}"#)
+        .unwrap()
 }
 
 #[test]

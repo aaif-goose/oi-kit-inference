@@ -8,10 +8,10 @@ use crate::error::Error;
 ///
 /// The offset-capable engine reads Hugging Face version 1 tokenizer files.
 /// Decoding token spellings cannot recover offsets across normalization.
-pub struct OffsetTokenizer(tokenizers::Tokenizer);
+pub struct OffsetTokenizer(tokenizers_legacy::Tokenizer);
 
 /// Token IDs paired with half-open byte ranges in the original UTF-8 input.
-pub struct OffsetEncoding(tokenizers::Encoding);
+pub struct OffsetEncoding(tokenizers_legacy::Encoding);
 
 impl OffsetEncoding {
     /// Token IDs in input order.
@@ -28,7 +28,7 @@ impl OffsetEncoding {
 impl OffsetTokenizer {
     /// Loads a tokenizer from JSON.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
-        Ok(Self(tokenizers::Tokenizer::from_bytes(bytes)?))
+        Ok(Self(tokenizers_legacy::Tokenizer::from_bytes(bytes)?))
     }
 
     /// Encodes text without inserting special tokens.

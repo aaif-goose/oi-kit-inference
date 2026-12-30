@@ -526,7 +526,7 @@ fn intervened_facade_keeps_outcomes_cancellation_failure_and_consumer_lifetimes(
             fixture_prepared_model(Default::default()),
         )
         .unwrap(),
-        ChatTokenizer::from_tokenizer(tokenizer),
+        ChatTokenizer::from_bytes(tokenizer.to_string(false).unwrap()).unwrap(),
         LoadedTextModelConfig {
             model_family: ModelKind::Qwen2,
             effective_model_type: "qwen2".into(),

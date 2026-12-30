@@ -506,7 +506,9 @@ impl VoiceChatToolChannel {
                         .map_err(|error| {
                             #[derive(Debug, thiserror::Error)]
                             #[error("{0}")]
-                            struct Decode(#[source] tokenizers::Error);
+                            struct Decode(
+                                #[source] oi_kit_inference_text::tokenizer::TokenizerError,
+                            );
                             VoiceChatToolError::Decode(BackendFailure::from_error(Decode(error)))
                         })?;
                     if decoded.len() > self.limits.max_payload_bytes {

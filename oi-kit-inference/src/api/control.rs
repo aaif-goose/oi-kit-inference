@@ -412,7 +412,7 @@ pub struct ControlledGenerationSession<
 > {
     driver: TextGenerationDriver<'a, B, S>,
     state: ManagedTextContinuation<B, ControlConstraints, S>,
-    vocabulary: std::sync::Arc<tokenizers::Tokenizer>,
+    vocabulary: std::sync::Arc<oi_kit_inference_text::tokenizer::TokenizerReader>,
     tokenizer_identity: [u8; 32],
     snapshot_budget: Option<oi_kit_inference_runtime::execution_control::SnapshotBudget>,
     branch_growth_known: bool,
@@ -1138,7 +1138,7 @@ impl<B: TextGenerationBackend, S: oi_kit_inference_core::TextExecutionSession<B>
             let decoder = PreparedChatTokenDecoder {
                 decoder: self.text_decoder(true),
             };
-            let vocabulary = self.tokenizer.shared_tokenizer();
+            let vocabulary = self.tokenizer.reader();
             let domain = oi_kit_inference_core::sampling::TokenDomain::new(
                 self.token_validity
                     .allowed_mask()

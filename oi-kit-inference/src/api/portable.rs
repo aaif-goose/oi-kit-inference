@@ -414,31 +414,8 @@ impl TextDecoder {
     /// the maximum full decode once per decision is conservative for incremental
     /// lookbehind and avoids assuming prefix-stable tokenizer cleanup.
     pub(crate) fn continuation_storage_bounds(&self, max_tokens: u64) -> Option<(u64, u64)> {
-        use tokenizers::decoders::DecoderWrapper as D;
-        fn decoded_bound(decoder: &D, bytes: u64, count: u64) -> Option<u64> {
-            match decoder {
-                D::Sequence(sequence) => sequence
-                    .get_decoders()
-                    .iter()
-                    .try_fold(bytes, |bytes, decoder| decoded_bound(decoder, bytes, count)),
-                D::ByteLevel(_) | D::ByteFallback(_) => bytes.checked_mul(3),
-                D::BPE(bpe) if bpe.suffix.is_empty() => bytes.checked_mul(2)?.checked_add(count),
-                D::BPE(_) | D::Metaspace(_) | D::Fuse(_) | D::Strip(_) => Some(bytes),
-                D::WordPiece(_) => bytes.checked_add(count),
-                D::CTC(_) => bytes.checked_mul(2)?.checked_add(count),
-                D::Replace(replace) => bytes.checked_add(
-                    bytes
-                        .checked_add(count)?
-                        .checked_mul(replace.content.len() as u64)?,
-                ),
-            }
-        }
-        let token_bytes = self.tokenizer.max_token_bytes()? as u64;
-        let raw = token_bytes.checked_mul(max_tokens)?;
-        let decoded = match self.tokenizer.get_decoder() {
-            Some(decoder) => decoded_bound(decoder, raw, max_tokens)?,
-            None => raw.checked_add(max_tokens)?,
-        };
+        let raw = (self.tokenizer.max_token_bytes()? as u64).checked_mul(max_tokens)?;
+        let decoded = self.tokenizer.decoded_byte_bound(max_tokens)?;
         let storage = max_tokens.checked_mul(4)?.checked_add(decoded)?;
         // Include tokenizer-confirmed structural spellings in the same bound.
         let emitted = decoded.checked_mul(max_tokens)?.checked_add(raw)?;
@@ -461,15 +438,29 @@ impl TextDecoder {
     }
     /// Decodes one token, returning text only when the token completes a chunk.
     pub fn step(&mut self, id: u32) -> Result<Option<String>, TextDecoderError> {
-        tokenizers::tokenizer::step_decode_stream(
-            &self.tokenizer,
-            vec![id],
-            self.skip_special_tokens,
-            &mut self.ids,
-            &mut self.prefix,
-            &mut self.prefix_index,
-        )
-        .map_err(TextDecoderError::Tokenizer)
+        // Keep a complete lookbehind window so snapshots and forks retain
+        // exactly the same decoder context, including unfinished UTF-8.
+        if self.prefix.is_empty() && !self.ids.is_empty() {
+            let previous = self.decode_window()?;
+            if !previous.ends_with(char::REPLACEMENT_CHARACTER) {
+                self.prefix = previous;
+                self.prefix_index = self.ids.len();
+            }
+        }
+        self.ids.push(id);
+        let decoded = self.decode_window()?;
+        if decoded.len() <= self.prefix.len() || decoded.ends_with(char::REPLACEMENT_CHARACTER) {
+            return Ok(None);
+        }
+        let suffix = decoded.strip_prefix(&self.prefix).ok_or_else(|| {
+            TextDecoderError::Tokenizer(
+                format!("decoding token {id} changed the streamed prefix").into(),
+            )
+        })?;
+        self.ids.drain(..self.prefix_index);
+        self.prefix = self.decode_window()?;
+        self.prefix_index = self.ids.len();
+        Ok(Some(suffix.to_owned()))
     }
 }
 

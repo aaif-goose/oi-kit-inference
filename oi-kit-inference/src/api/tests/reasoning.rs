@@ -21,7 +21,7 @@ fn tokenizer(added: Option<bool>) -> ChatTokenizer {
         ])
         .unwrap();
     }
-    ChatTokenizer::from_tokenizer(raw)
+    super::chat_tokenizer(raw)
 }
 
 fn request() -> ChatTemplateRequest {

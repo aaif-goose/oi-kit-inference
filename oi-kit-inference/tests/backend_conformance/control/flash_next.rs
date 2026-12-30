@@ -64,7 +64,7 @@ fn model(first: Option<u32>, pieces: &[&str]) -> LoadedModel<MockBackend, MockSe
     runtime.session_mut().invocation_limit = NonZeroUsize::new(VOCABULARY as usize);
     LoadedModel::from_runtime(
         runtime,
-        ChatTokenizer::from_tokenizer(tokenizer),
+        ChatTokenizer::from_bytes(tokenizer.to_string(false).unwrap()).unwrap(),
         LoadedTextModelConfig {
             model_family: ModelKind::Qwen4Exp,
             effective_model_type: "qwen4_exp".into(),
