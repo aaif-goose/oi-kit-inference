@@ -1253,29 +1253,7 @@ mod tests {
     }
 
     fn activation_tokenizer(markers: &[&str], special: bool) -> super::ChatTokenizer {
-        use tokenizers::{decoders::byte_level::ByteLevel, models::bpe::BPE, AddedToken};
-
-        let vocabulary = (b'!'..=b'~')
-            .map(|byte| (byte as char).to_string())
-            .chain(["Ġ".to_owned()])
-            .enumerate()
-            .map(|(id, spelling)| (spelling, id as u32))
-            .collect::<tokenizers::models::bpe::Vocab>();
-        let model = BPE::builder()
-            .vocab_and_merges(vocabulary, Vec::new())
-            .build()
-            .unwrap();
-        let mut tokenizer = tokenizers::Tokenizer::new(model);
-        tokenizer.with_pre_tokenizer(Some(ByteLevel::new(false, false, false)));
-        tokenizer.with_decoder(Some(ByteLevel::default()));
-        tokenizer
-            .add_tokens(
-                markers
-                    .iter()
-                    .map(|&marker| AddedToken::from(marker, special).normalized(false)),
-            )
-            .unwrap();
-        super::ChatTokenizer::from_bytes(tokenizer.to_string(false).unwrap()).unwrap()
+        super::ChatTokenizer::from_bytes(crate::tool_tokenizer::byte_bpe(markers, special)).unwrap()
     }
 
     #[test]

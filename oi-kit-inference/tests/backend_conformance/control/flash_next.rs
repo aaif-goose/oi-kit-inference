@@ -28,7 +28,7 @@ fn request(thinking: bool) -> ChatTemplateRequest {
 fn model(first: Option<u32>, pieces: &[&str]) -> LoadedModel<MockBackend, MockSession> {
     let mut vocabulary = std::iter::once(("[UNK]".to_owned(), 0))
         .chain((1..VOCABULARY).map(|i| (format!("ordinary_{i}"), i)))
-        .collect::<std::collections::HashMap<_, _>>();
+        .collect::<std::collections::BTreeMap<_, _>>();
     let eos = first.map_or(VOCABULARY - 1, |id| id + pieces.len() as u32);
     vocabulary.retain(|_, id| *id != eos && !first.is_some_and(|first| *id >= first && *id < eos));
     if let Some(first) = first {
@@ -39,22 +39,16 @@ fn model(first: Option<u32>, pieces: &[&str]) -> LoadedModel<MockBackend, MockSe
         }
     }
     vocabulary.insert("<|im_end|>".into(), eos);
-    let words = WordLevel::builder()
-        .vocab(vocabulary.into_iter().collect())
-        .unk_token("[UNK]".into())
-        .build()
-        .unwrap();
-    let mut tokenizer = Tokenizer::new(words);
-    tokenizer.with_pre_tokenizer(Some(Whitespace));
-    tokenizer.with_decoder(Some(ByteLevel::default()));
-    tokenizer
-        .add_special_tokens([AddedToken::from("<|im_end|>", true).normalized(false)])
-        .unwrap();
+    let mut tokenizer = tokenizer_fixture::chat_words(vocabulary);
     // A one-token opener round trips exactly through historical rendering.
     if pieces.first() == Some(&"<tool_call>") {
-        tokenizer
-            .add_tokens([AddedToken::from("<tool_call>", false)])
-            .unwrap();
+        let mut opener =
+            tokenizer_fixture::added_token(first.unwrap_or(VOCABULARY), "<tool_call>", false);
+        opener["normalized"] = true.into();
+        tokenizer["added_tokens"]
+            .as_array_mut()
+            .unwrap()
+            .push(opener);
     }
     let mut runtime = ModelRuntime::install::<MockSession>(
         MockBackend,
@@ -64,7 +58,7 @@ fn model(first: Option<u32>, pieces: &[&str]) -> LoadedModel<MockBackend, MockSe
     runtime.session_mut().invocation_limit = NonZeroUsize::new(VOCABULARY as usize);
     LoadedModel::from_runtime(
         runtime,
-        ChatTokenizer::from_bytes(tokenizer.to_string(false).unwrap()).unwrap(),
+        ChatTokenizer::from_bytes(serde_json::to_vec(&tokenizer).unwrap()).unwrap(),
         LoadedTextModelConfig {
             model_family: ModelKind::Qwen4Exp,
             effective_model_type: "qwen4_exp".into(),

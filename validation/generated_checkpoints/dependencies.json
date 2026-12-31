@@ -1122,6 +1122,10 @@
       "all": true
     },
     {
+      "path": "oi-kit-inference/src/lib.rs",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference/examples/generated_checkpoint.rs",
       "all": true
     },

@@ -166,25 +166,22 @@ pub(super) fn output_model_for_request(
     } else {
         vec![7, 11, 17]
     };
-    let mut value: serde_json::Value = serde_json::to_value(unicode_tokenizer(None, 64)).unwrap();
+    let mut value = unicode_tokenizer(None, 64);
     let vocab = value["model"]["vocab"].as_object_mut().unwrap();
     vocab
         .retain(|token, id| token != "<|im_end|>" && !ids.contains(&(id.as_u64().unwrap() as u32)));
     for (id, token) in ids.iter().zip([pieces[0], pieces[1], "<|im_end|>"]) {
         vocab.insert(token.into(), serde_json::json!(id));
     }
-    value["added_tokens"] = serde_json::json!([]);
-    let mut tokenizer = Tokenizer::from_bytes(serde_json::to_vec(&value).unwrap()).unwrap();
-    tokenizer
-        .add_special_tokens([AddedToken::from("<|im_end|>", true).normalized(false)])
-        .unwrap();
+    value["added_tokens"] =
+        serde_json::json!([tokenizer_fixture::added_token(ids[2], "<|im_end|>", true)]);
     let model = LoadedModel::from_runtime(
         ModelRuntime::install::<MockSession>(
             MockBackend,
             fixture_prepared_model(Default::default()),
         )
         .unwrap(),
-        ChatTokenizer::from_bytes(tokenizer.to_string(false).unwrap()).unwrap(),
+        ChatTokenizer::from_bytes(serde_json::to_vec(&value).unwrap()).unwrap(),
         LoadedTextModelConfig {
             model_family: ModelKind::Qwen2,
             effective_model_type: "qwen2".into(),

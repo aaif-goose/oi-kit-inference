@@ -5,6 +5,7 @@ use crate::api::metadata::{
 use crate::api::request::prepare_chat_from_parts;
 use crate::api::tokenizer::{load_chat_template, load_tokenizer_template_kwargs};
 use crate::api::{chat_template_kwargs, load_tokenizer, TextModelError};
+use crate::tokenizer_fixture::added_token;
 use crate::{
     runtime::chat::constraints::ConstraintCompiler,
     runtime::chat::{
@@ -26,7 +27,6 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
-use tokenizers::{models::wordlevel::WordLevel, AddedToken, Tokenizer};
 
 mod ifm;
 mod reasoning;
@@ -92,8 +92,24 @@ const INKLING_MINI_FIXTURE: &str =
 const MUSE_GLIMMER_FIXTURE_WITH_TERMINATOR: &str =
     include_str!("../../tests/fixtures/chat_templates/muse-glimmer-30b-97c77dff.jinja");
 
-fn chat_tokenizer(raw: Tokenizer) -> ChatTokenizer {
-    ChatTokenizer::from_bytes(serde_json::to_vec(&raw).unwrap()).unwrap()
+fn word_tokenizer(added: Vec<serde_json::Value>) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "model": {"type": "WordLevel", "vocab": {}, "unk_token": "<unk>"},
+        "added_tokens": added,
+    }))
+    .unwrap()
+}
+
+fn chat_tokenizer(preceding: usize, ordinary: &[&str], special: &[&str]) -> ChatTokenizer {
+    let mut added = (0..preceding)
+        .map(|id| added_token(id as u32, &format!("ordinary_{id}"), false))
+        .collect::<Vec<_>>();
+    for (tokens, is_special) in [(ordinary, false), (special, true)] {
+        for token in tokens {
+            added.push(added_token(added.len() as u32, token, is_special));
+        }
+    }
+    ChatTokenizer::from_bytes(word_tokenizer(added)).unwrap()
 }
 
 fn temp_model_dir(config: &str) -> std::path::PathBuf {
@@ -110,42 +126,16 @@ fn temp_model_dir(config: &str) -> std::path::PathBuf {
     ));
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("config.json"), config).unwrap();
-    Tokenizer::new(WordLevel::default())
-        .save(dir.join("tokenizer.json"), false)
-        .unwrap();
+    fs::write(dir.join("tokenizer.json"), word_tokenizer(vec![])).unwrap();
     dir
 }
 
 fn synthetic_chat_tokenizer(preceding_tokens: usize) -> ChatTokenizer {
-    let mut raw = Tokenizer::new(WordLevel::default());
-    let ordinary = (0..preceding_tokens)
-        .map(|index| AddedToken::from(format!("ordinary_{index}"), false))
-        .collect::<Vec<_>>();
-    raw.add_tokens(ordinary).unwrap();
-    assert_eq!(
-        raw.add_special_tokens([
-            AddedToken::from(SYNTHETIC_STRUCTURAL_TOKEN, true).normalized(false)
-        ])
-        .unwrap(),
-        1
-    );
-    chat_tokenizer(raw)
+    chat_tokenizer(preceding_tokens, &[], &[SYNTHETIC_STRUCTURAL_TOKEN])
 }
 
 fn production_chat_tokenizer(preceding_tokens: usize) -> ChatTokenizer {
-    let mut raw = Tokenizer::new(WordLevel::default());
-    raw.add_tokens(
-        (0..preceding_tokens)
-            .map(|index| AddedToken::from(format!("ordinary_{index}"), false))
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    assert_eq!(
-        raw.add_special_tokens([AddedToken::from("<|im_end|>", true).normalized(false)])
-            .unwrap(),
-        1
-    );
-    let mut tokenizer = chat_tokenizer(raw);
+    let mut tokenizer = chat_tokenizer(preceding_tokens, &[], &["<|im_end|>"]);
     tokenizer.set_template_kwargs(serde_json::Map::from_iter([
         ("bos_token".into(), json!("<|begin_of_text|>")),
         ("add_vision_id".into(), json!(false)),
@@ -154,22 +144,7 @@ fn production_chat_tokenizer(preceding_tokens: usize) -> ChatTokenizer {
 }
 
 fn mistral_chat_tokenizer(preceding_tokens: usize) -> ChatTokenizer {
-    let mut raw = Tokenizer::new(WordLevel::default());
-    raw.add_tokens(
-        (0..preceding_tokens)
-            .map(|index| AddedToken::from(format!("ordinary_{index}"), false))
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    assert_eq!(
-        raw.add_special_tokens([
-            AddedToken::from("[TOOL_CALLS]", true).normalized(false),
-            AddedToken::from("</s>", true).normalized(false),
-        ])
-        .unwrap(),
-        2
-    );
-    let mut tokenizer = chat_tokenizer(raw);
+    let mut tokenizer = chat_tokenizer(preceding_tokens, &[], &["[TOOL_CALLS]", "</s>"]);
     tokenizer.set_template_kwargs(serde_json::Map::from_iter([
         ("bos_token".into(), json!("<s>")),
         ("eos_token".into(), json!("</s>")),
@@ -178,24 +153,7 @@ fn mistral_chat_tokenizer(preceding_tokens: usize) -> ChatTokenizer {
 }
 
 fn llama_chat_tokenizer(preceding_tokens: usize, structural_tokens: &[&str]) -> ChatTokenizer {
-    let mut raw = Tokenizer::new(WordLevel::default());
-    raw.add_tokens(
-        (0..preceding_tokens)
-            .map(|index| AddedToken::from(format!("ordinary_{index}"), false))
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    assert_eq!(
-        raw.add_special_tokens(
-            structural_tokens
-                .iter()
-                .map(|token| AddedToken::from((*token).to_owned(), true).normalized(false))
-                .collect::<Vec<_>>()
-        )
-        .unwrap(),
-        structural_tokens.len()
-    );
-    let mut tokenizer = chat_tokenizer(raw);
+    let mut tokenizer = chat_tokenizer(preceding_tokens, &[], structural_tokens);
     tokenizer.set_template_kwargs(serde_json::Map::from_iter([
         ("bos_token".into(), json!("<|begin_of_text|>")),
         ("eos_token".into(), json!("<|eot_id|>")),
@@ -204,30 +162,19 @@ fn llama_chat_tokenizer(preceding_tokens: usize, structural_tokens: &[&str]) -> 
 }
 
 fn gemma4_chat_tokenizer(preceding_tokens: usize) -> ChatTokenizer {
-    let mut raw = Tokenizer::new(WordLevel::default());
-    raw.add_tokens(
-        (0..preceding_tokens)
-            .map(|index| AddedToken::from(format!("ordinary_{index}"), false))
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    assert_eq!(
-        raw.add_special_tokens(
-            [
-                "<|channel>",
-                "<channel|>",
-                "<|tool_call>",
-                "<tool_call|>",
-                "<|\"|>",
-                "<|tool_response>",
-                "<turn|>",
-            ]
-            .map(|token| AddedToken::from(token, true).normalized(false))
-        )
-        .unwrap(),
-        7
+    let mut tokenizer = chat_tokenizer(
+        preceding_tokens,
+        &[],
+        &[
+            "<|channel>",
+            "<channel|>",
+            "<|tool_call>",
+            "<tool_call|>",
+            "<|\"|>",
+            "<|tool_response>",
+            "<turn|>",
+        ],
     );
-    let mut tokenizer = chat_tokenizer(raw);
     tokenizer.set_template_kwargs(serde_json::Map::from_iter([
         ("bos_token".into(), json!("<bos>")),
         ("eos_token".into(), json!("<eos>")),
@@ -236,34 +183,18 @@ fn gemma4_chat_tokenizer(preceding_tokens: usize) -> ChatTokenizer {
 }
 
 fn gemma4_gguf_chat_tokenizer(preceding_tokens: usize) -> ChatTokenizer {
-    let mut raw = Tokenizer::new(WordLevel::default());
-    raw.add_tokens(
-        (0..preceding_tokens)
-            .map(|index| AddedToken::from(format!("ordinary_{index}"), false))
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    assert_eq!(
-        raw.add_tokens(
-            [
-                "<|channel>",
-                "<channel|>",
-                "<|tool_call>",
-                "<tool_call|>",
-                "<|\"|>",
-                "<|tool_response>",
-            ]
-            .map(|token| AddedToken::from(token, false).normalized(false))
-        )
-        .unwrap(),
-        6
+    let mut tokenizer = chat_tokenizer(
+        preceding_tokens,
+        &[
+            "<|channel>",
+            "<channel|>",
+            "<|tool_call>",
+            "<tool_call|>",
+            "<|\"|>",
+            "<|tool_response>",
+        ],
+        &["<turn|>"],
     );
-    assert_eq!(
-        raw.add_special_tokens([AddedToken::from("<turn|>", true).normalized(false)])
-            .unwrap(),
-        1
-    );
-    let mut tokenizer = chat_tokenizer(raw);
     tokenizer.set_template_kwargs(serde_json::Map::from_iter([
         ("bos_token".into(), json!("<bos>")),
         ("eos_token".into(), json!("<eos>")),
@@ -272,22 +203,11 @@ fn gemma4_gguf_chat_tokenizer(preceding_tokens: usize) -> ChatTokenizer {
 }
 
 fn gemma4_reasoning_tokenizer(preceding_tokens: usize) -> ChatTokenizer {
-    let mut raw = Tokenizer::new(WordLevel::default());
-    raw.add_tokens(
-        (0..preceding_tokens)
-            .map(|index| AddedToken::from(format!("ordinary_{index}"), false))
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    assert_eq!(
-        raw.add_special_tokens(
-            ["<|channel>", "<channel|>", "<|tool_response>", "<turn|>"]
-                .map(|token| AddedToken::from(token, true).normalized(false))
-        )
-        .unwrap(),
-        4
+    let mut tokenizer = chat_tokenizer(
+        preceding_tokens,
+        &[],
+        &["<|channel>", "<channel|>", "<|tool_response>", "<turn|>"],
     );
-    let mut tokenizer = chat_tokenizer(raw);
     tokenizer.set_template_kwargs(serde_json::Map::from_iter([
         ("bos_token".into(), json!("<bos>")),
         ("eos_token".into(), json!("<eos>")),
@@ -296,49 +216,27 @@ fn gemma4_reasoning_tokenizer(preceding_tokens: usize) -> ChatTokenizer {
 }
 
 fn harmony_chat_tokenizer(preceding_tokens: usize) -> ChatTokenizer {
-    let mut raw = Tokenizer::new(WordLevel::default());
-    raw.add_tokens(
-        (0..preceding_tokens)
-            .map(|index| AddedToken::from(format!("ordinary_{index}"), false))
-            .collect::<Vec<_>>(),
+    chat_tokenizer(
+        preceding_tokens,
+        &[],
+        &[
+            "<|start|>",
+            "<|end|>",
+            "<|message|>",
+            "<|channel|>",
+            "<|constrain|>",
+            "<|return|>",
+            "<|call|>",
+        ],
     )
-    .unwrap();
-    assert_eq!(
-        raw.add_special_tokens(
-            [
-                "<|start|>",
-                "<|end|>",
-                "<|message|>",
-                "<|channel|>",
-                "<|constrain|>",
-                "<|return|>",
-                "<|call|>",
-            ]
-            .map(|token| AddedToken::from(token, true).normalized(false))
-        )
-        .unwrap(),
-        7
-    );
-    chat_tokenizer(raw)
 }
 
 fn lfm2_chat_tokenizer(preceding_tokens: usize) -> ChatTokenizer {
-    let mut raw = Tokenizer::new(WordLevel::default());
-    raw.add_tokens(
-        (0..preceding_tokens)
-            .map(|index| AddedToken::from(format!("ordinary_{index}"), false))
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    assert_eq!(
-        raw.add_special_tokens(
-            ["<|tool_call_start|>", "<|tool_call_end|>", "<|im_end|>"]
-                .map(|token| AddedToken::from(token, true).normalized(false))
-        )
-        .unwrap(),
-        3
+    let mut tokenizer = chat_tokenizer(
+        preceding_tokens,
+        &[],
+        &["<|tool_call_start|>", "<|tool_call_end|>", "<|im_end|>"],
     );
-    let mut tokenizer = chat_tokenizer(raw);
     tokenizer.set_template_kwargs(serde_json::Map::from_iter([(
         "bos_token".into(),
         json!("<|startoftext|>"),
@@ -347,29 +245,18 @@ fn lfm2_chat_tokenizer(preceding_tokens: usize) -> ChatTokenizer {
 }
 
 fn deepseek_chat_tokenizer(preceding_tokens: usize) -> ChatTokenizer {
-    let mut raw = Tokenizer::new(WordLevel::default());
-    raw.add_tokens(
-        (0..preceding_tokens)
-            .map(|index| AddedToken::from(format!("ordinary_{index}"), false))
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    assert_eq!(
-        raw.add_special_tokens(
-            [
-                "<｜tool▁calls▁begin｜>",
-                "<｜tool▁calls▁end｜>",
-                "<｜tool▁call▁begin｜>",
-                "<｜tool▁call▁end｜>",
-                "<｜tool▁sep｜>",
-                "<｜end▁of▁sentence｜>",
-            ]
-            .map(|token| AddedToken::from(token, true).normalized(false))
-        )
-        .unwrap(),
-        6
+    let mut tokenizer = chat_tokenizer(
+        preceding_tokens,
+        &[],
+        &[
+            "<｜tool▁calls▁begin｜>",
+            "<｜tool▁calls▁end｜>",
+            "<｜tool▁call▁begin｜>",
+            "<｜tool▁call▁end｜>",
+            "<｜tool▁sep｜>",
+            "<｜end▁of▁sentence｜>",
+        ],
     );
-    let mut tokenizer = chat_tokenizer(raw);
     tokenizer.set_template_kwargs(serde_json::Map::from_iter([(
         "bos_token".into(),
         json!("<｜begin▁of▁sentence｜>"),
@@ -378,48 +265,26 @@ fn deepseek_chat_tokenizer(preceding_tokens: usize) -> ChatTokenizer {
 }
 
 fn inkling_chat_tokenizer(preceding_tokens: usize) -> ChatTokenizer {
-    let mut raw = Tokenizer::new(WordLevel::default());
-    raw.add_tokens(
-        (0..preceding_tokens)
-            .map(|index| AddedToken::from(format!("ordinary_{index}"), false))
-            .collect::<Vec<_>>(),
+    chat_tokenizer(
+        preceding_tokens,
+        &[],
+        &[
+            "<|message_model|>",
+            "<|content_text|>",
+            "<|content_thinking|>",
+            "<|content_invoke_tool_json|>",
+            "<|end_message|>",
+            "<|content_model_end_sampling|>",
+        ],
     )
-    .unwrap();
-    assert_eq!(
-        raw.add_special_tokens(
-            [
-                "<|message_model|>",
-                "<|content_text|>",
-                "<|content_thinking|>",
-                "<|content_invoke_tool_json|>",
-                "<|end_message|>",
-                "<|content_model_end_sampling|>",
-            ]
-            .map(|token| AddedToken::from(token, true).normalized(false))
-        )
-        .unwrap(),
-        6
-    );
-    chat_tokenizer(raw)
 }
 
 fn muse_atem_chat_tokenizer(preceding_tokens: usize) -> ChatTokenizer {
-    let mut raw = Tokenizer::new(WordLevel::default());
-    raw.add_tokens(
-        (0..preceding_tokens)
-            .map(|index| AddedToken::from(format!("ordinary_{index}"), false))
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    assert_eq!(
-        raw.add_special_tokens(
-            ["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"]
-                .map(|token| AddedToken::from(token, true).normalized(false))
-        )
-        .unwrap(),
-        4
+    let mut tokenizer = chat_tokenizer(
+        preceding_tokens,
+        &[],
+        &["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"],
     );
-    let mut tokenizer = chat_tokenizer(raw);
     tokenizer.set_template_kwargs(serde_json::Map::from_iter([(
         "bos_token".into(),
         json!(""),
@@ -450,9 +315,10 @@ fn production_tool(name: &str) -> serde_json::Value {
 
 #[test]
 fn production_kimi_template_renders_parallel_tools_and_selects_native_dialect() {
-    let mut raw = Tokenizer::new(WordLevel::default());
-    raw.add_special_tokens(
-        [
+    let mut tokenizer = chat_tokenizer(
+        0,
+        &[],
+        &[
             "<|tool_calls_section_begin|>",
             "<|tool_calls_section_end|>",
             "<|tool_call_begin|>",
@@ -463,11 +329,8 @@ fn production_kimi_template_renders_parallel_tools_and_selects_native_dialect() 
             "<|im_user|>",
             "<|im_assistant|>",
             "<|im_middle|>",
-        ]
-        .map(|token| AddedToken::from(token, true).normalized(false)),
-    )
-    .unwrap();
-    let mut tokenizer = chat_tokenizer(raw);
+        ],
+    );
     let compiler = Ok(ConstraintCompiler::synthetic_for_tests());
     let prepared = prepare_chat_from_parts(
         &mut tokenizer,
@@ -582,8 +445,7 @@ fn tool_argument_events(events: &[SemanticEvent]) -> Vec<String> {
 
 #[test]
 fn prepares_prompt_and_generation_contribution_separately() {
-    let raw = Tokenizer::new(WordLevel::default());
-    let mut tokenizer = chat_tokenizer(raw);
+    let mut tokenizer = chat_tokenizer(0, &[], &[]);
     let template = ModelChatTemplate::Single(
         concat!(
             "{% for message in messages %}{{ message.role }}={{ message.content }};",
@@ -640,8 +502,7 @@ fn prepares_prompt_and_generation_contribution_separately() {
 
 #[test]
 fn tool_choice_none_does_not_render_tool_definitions() {
-    let raw = Tokenizer::new(WordLevel::default());
-    let mut tokenizer = chat_tokenizer(raw);
+    let mut tokenizer = chat_tokenizer(0, &[], &[]);
     let template = ModelChatTemplate::Single(
         "tools={{ tools|length }}{% for tool in tools %}:{{ tool.function.name }}{% endfor %}"
             .into(),
@@ -673,8 +534,7 @@ fn tool_choice_none_does_not_render_tool_definitions() {
 
 #[test]
 fn preparation_selects_named_tool_template_without_model_type_fallback() {
-    let raw = Tokenizer::new(WordLevel::default());
-    let mut tokenizer = chat_tokenizer(raw);
+    let mut tokenizer = chat_tokenizer(0, &[], &[]);
     let template = ModelChatTemplate::Named(BTreeMap::from([
         ("default".into(), "default".into()),
         (
@@ -3245,8 +3105,7 @@ fn production_gemma4_semantic_events_survive_every_protocol_byte_split() {
 
 #[test]
 fn gemma4_model_type_does_not_grant_unregistered_template_support() {
-    let raw = Tokenizer::new(WordLevel::default());
-    let mut tokenizer = chat_tokenizer(raw);
+    let mut tokenizer = chat_tokenizer(0, &[], &[]);
     let prepared = prepare_chat_from_parts(
         &mut tokenizer,
         ModelChatTemplate::Single("unregistered Gemma 4 template".into()),
@@ -3267,8 +3126,7 @@ fn gemma4_model_type_does_not_grant_unregistered_template_support() {
 
 #[test]
 fn explicit_thinking_requires_a_recognized_semantic_protocol_unless_opted_out() {
-    let raw = Tokenizer::new(WordLevel::default());
-    let mut tokenizer = chat_tokenizer(raw);
+    let mut tokenizer = chat_tokenizer(0, &[], &[]);
     let template = ModelChatTemplate::Single(
         "{% for message in messages %}{{ message.content }}{% endfor %}".into(),
     );
@@ -3347,8 +3205,7 @@ fn controlled_text_requires_raw_thinking_opt_in_even_with_a_recognized_parser() 
 
 #[test]
 fn mistral_architecture_name_does_not_grant_an_unregistered_template_support() {
-    let raw = Tokenizer::new(WordLevel::default());
-    let mut tokenizer = chat_tokenizer(raw);
+    let mut tokenizer = chat_tokenizer(0, &[], &[]);
     let template = ModelChatTemplate::Single("unregistered mistral template".into());
     let prepared = prepare_chat_from_parts(
         &mut tokenizer,
@@ -3753,8 +3610,7 @@ fn tokenizer_analysis_is_model_scoped_while_schemas_compile_per_prepare_chat() {
 
 #[test]
 fn preparation_rejects_missing_structural_token_before_rendering() {
-    let raw = Tokenizer::new(WordLevel::default());
-    let mut tokenizer = chat_tokenizer(raw);
+    let mut tokenizer = chat_tokenizer(0, &[], &[]);
     let compiler = Ok(ConstraintCompiler::synthetic_for_tests());
     let error = prepare_chat_from_parts(
         &mut tokenizer,

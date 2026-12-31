@@ -8,20 +8,19 @@ const QWQ: &str = include_str!("../../../tests/fixtures/chat_templates/qwq-32b-9
 const HISTORY: &str = "{% for message in messages %}{{message.role}}: {% if message.reasoning_content %}<think>{{message.reasoning_content}}</think>{% endif %}{{message.content}}\n{% endfor %}{% if add_generation_prompt %}assistant: {% if enable_thinking is defined and not enable_thinking %}<think></think>{% endif %}{% endif %}";
 
 fn tokenizer(added: Option<bool>) -> ChatTokenizer {
-    let words = WordLevel::builder()
-        .vocab([("[UNK]".into(), 0)].into_iter().collect())
-        .unk_token("[UNK]".into())
-        .build()
-        .unwrap();
-    let mut raw = Tokenizer::new(words);
-    if let Some(special) = added {
-        raw.add_special_tokens([
-            AddedToken::from("<think>", special),
-            AddedToken::from("</think>", special),
-        ])
-        .unwrap();
-    }
-    super::chat_tokenizer(raw)
+    let tokens = added
+        .map(|special| {
+            vec![
+                added_token(1, "<think>", special),
+                added_token(2, "</think>", special),
+            ]
+        })
+        .unwrap_or_default();
+    let config = json!({
+        "model": {"type": "WordLevel", "vocab": {"[UNK]": 0}, "unk_token": "[UNK]"},
+        "added_tokens": tokens
+    });
+    ChatTokenizer::from_bytes(serde_json::to_vec(&config).unwrap()).unwrap()
 }
 
 fn request() -> ChatTemplateRequest {

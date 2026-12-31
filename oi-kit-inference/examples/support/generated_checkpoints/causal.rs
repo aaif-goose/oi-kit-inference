@@ -485,15 +485,17 @@ pub(super) fn write_fixture_tokenizer(directory: &Path, tokens: Vec<String>) -> 
     let vocab = tokens
         .into_iter()
         .enumerate()
-        .map(|(id, text)| (text, id as u32));
-    let tokenizer = tokenizers::models::wordlevel::WordLevel::builder()
-        .vocab(vocab.collect())
-        .unk_token("<unk>".into())
-        .build()
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
-    tokenizers::Tokenizer::new(tokenizer)
-        .save(directory.join("tokenizer.json"), false)
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
+        .map(|(id, text)| (text, serde_json::Value::from(id)))
+        .collect::<serde_json::Map<_, _>>();
+    let tokenizer = serde_json::json!({
+        "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+        "normalizer": null, "pre_tokenizer": null, "post_processor": null, "decoder": null,
+        "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "<unk>"}
+    });
+    fs::write(
+        directory.join("tokenizer.json"),
+        serde_json::to_vec(&tokenizer)?,
+    )?;
     Ok(())
 }
 

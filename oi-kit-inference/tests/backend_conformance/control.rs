@@ -574,7 +574,7 @@ fn controlled_facade_closes_broken_consumers_and_fences_panics_and_transport_fai
 #[cfg(feature = "tensor-capture")]
 #[test]
 fn controlled_choices_use_sparse_tokenizer_ids_instead_of_entry_count() {
-    let mut value: serde_json::Value = serde_json::to_value(unicode_tokenizer(None, 64)).unwrap();
+    let mut value = unicode_tokenizer(None, 64);
     // Leave IDs 2 and 3 unmapped, preserving the high mapped IDs and EOS.
     let vocabulary = value["model"]["vocab"].as_object_mut().unwrap();
     vocabulary.remove("ordinary_1");

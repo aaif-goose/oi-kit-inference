@@ -1,5 +1,4 @@
 use std::io::Write;
-use tokenizers::{models::wordlevel::WordLevel, Tokenizer};
 
 pub fn write_loadable_text_artifact(root: &std::path::Path) {
     let config = r#"{
@@ -41,15 +40,16 @@ pub fn write_loadable_text_artifact(root: &std::path::Path) {
     weights.write_all(&header).unwrap();
     weights.write_all(&vec![0; offset]).unwrap();
 
-    let vocabulary = [("[UNK]".to_owned(), 0), ("hello".to_owned(), 1)]
-        .into_iter()
-        .collect();
-    let tokenizer = WordLevel::builder()
-        .vocab(vocabulary)
-        .unk_token("[UNK]".into())
-        .build()
-        .unwrap();
-    Tokenizer::new(tokenizer)
-        .save(root.join("tokenizer.json"), false)
-        .unwrap();
+    write_word_tokenizer(root, "hello");
+}
+
+pub fn write_word_tokenizer(root: &std::path::Path, word: &str) {
+    let config = serde_json::json!({"model": {
+        "type": "WordLevel", "vocab": {"[UNK]": 0, (word): 1}, "unk_token": "[UNK]"
+    }});
+    std::fs::write(
+        root.join("tokenizer.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
 }
