@@ -32,8 +32,8 @@ input and reports half-open UTF-8 byte ranges. Tokens that share a Unicode
 scalar have overlapping ranges. Normalization, whitespace stripping, offset
 trimming, padding and truncation are unsupported.
 
-The pure-Rust `fancy-regex` engine is available with `--no-default-features`.
-The default `onig` and `esaxx_fast` features apply to the 0.23 dependency.
+The `onig` and `esaxx_fast` features are accepted for compatibility and have
+no effect on Tokenizers 1.x.
 
 ## Chat templates
 
