@@ -224,7 +224,6 @@ The facade and all backends require Rust 1.95.0 or newer.
 - `image`: image and video preprocessing and conversion in an enabled backend.
 - `audio`: audio preprocessing and conversion in an enabled backend.
 - `nccl`: NCCL distributed support; effective only with `mlx` and CUDA.
-- `onig` and `esaxx_fast` are accepted for compatibility and have no effect.
 
 `api::load_tokenizer` returns an immutable `api::TokenizerReader`.
 Use `reader.encode(text, false)?.get_ids()`

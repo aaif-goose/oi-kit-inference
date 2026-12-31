@@ -354,8 +354,6 @@ metal = [
     "oi-kit-inference-backend-mlx?/metal",
 ]
 cuda = ["oi-kit-inference-backend-mlx?/cuda"]
-esaxx_fast = ["oi-kit-inference-text/esaxx_fast"]
-onig = ["oi-kit-inference-text/onig"]
 nccl = ["cuda", "distributed", "oi-kit-inference-backend-mlx?/nccl"]
 image = ["oi-kit-inference-architectures/image", "oi-kit-inference-backend-mlx?/image", "oi-kit-inference-backend-candle?/image", "oi-kit-inference-backend-rocm?/image"]
 audio = ["oi-kit-inference-architectures/audio", "oi-kit-inference-backend-mlx?/audio", "oi-kit-inference-backend-candle?/audio", "oi-kit-inference-backend-rocm?/audio"]

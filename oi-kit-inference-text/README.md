@@ -32,9 +32,6 @@ input and reports half-open UTF-8 byte ranges. Tokens that share a Unicode
 scalar have overlapping ranges. Normalization, whitespace stripping, offset
 trimming, padding and truncation are unsupported.
 
-The `onig` and `esaxx_fast` features are accepted for compatibility and have
-no effect on Tokenizers 1.x.
-
 ## Chat templates
 
 Chat rendering preserves JSON object insertion order. Its `tojson` filter uses
