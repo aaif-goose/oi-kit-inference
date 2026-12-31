@@ -16,13 +16,6 @@ readme = "README.md"
 [package.metadata.docs.rs]
 no-default-features = true
 
-[features]
-default = []
-
-# Preserve existing feature selections. Tokenizers 1.x uses neither option.
-esaxx_fast = []
-onig = []
-
 [lints]
 workspace = true
 

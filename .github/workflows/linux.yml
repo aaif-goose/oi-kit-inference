@@ -50,7 +50,7 @@ jobs:
           cargo check --locked -p safemlx-tests --all-targets --no-default-features --features metal
           cargo check --locked -p oi-kit-inference-text --all-targets --all-features
           cargo check --locked -p oi-kit-inference-backend-mlx --all-targets --no-default-features --features "accelerate,metal,image"
-          cargo check --locked -p oi-kit-inference --all-targets --no-default-features --features "mlx,metal,distributed,image,audio,onig,esaxx_fast"
+          cargo check --locked -p oi-kit-inference --all-targets --no-default-features --features "mlx,metal,distributed,image,audio"
           cargo check --locked -p oi-kit-inference-cli --all-targets
 
   candle-msrv:
