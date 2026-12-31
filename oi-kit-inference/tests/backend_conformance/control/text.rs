@@ -511,7 +511,7 @@ fn text_admission_never_discards_requested_tools_or_explicit_thinking() {
 
 #[test]
 fn text_sampling_and_forcing_exclude_sparse_and_padded_ids() {
-    let mut value: serde_json::Value = serde_json::to_value(unicode_tokenizer(None, 64)).unwrap();
+    let mut value = unicode_tokenizer(None, 64);
     let vocab = value["model"]["vocab"].as_object_mut().unwrap();
     vocab.remove("ordinary_1"); // Hole at ID 2.
     vocab.insert("<|im_end|>".into(), serde_json::json!(65));
@@ -571,16 +571,17 @@ fn text_sampling_and_forcing_exclude_sparse_and_padded_ids() {
 
 #[test]
 fn text_skips_non_eos_special_tokens_and_delivers_protocol_like_text_literally() {
-    let mut value: serde_json::Value = serde_json::to_value(unicode_tokenizer(None, 64)).unwrap();
+    let mut value = unicode_tokenizer(None, 64);
     let vocab = value["model"]["vocab"].as_object_mut().unwrap();
     for (id, token) in [(1, "<think>literal"), (2, "<tool_call>"), (3, "<hidden>")] {
         vocab.remove(&format!("ordinary_{}", id - 1));
         vocab.insert(token.into(), serde_json::json!(id));
     }
-    let mut tokenizer = Tokenizer::from_bytes(serde_json::to_vec(&value).unwrap()).unwrap();
-    tokenizer
-        .add_special_tokens([AddedToken::from("<hidden>", true).normalized(false)])
-        .unwrap();
+    value["added_tokens"]
+        .as_array_mut()
+        .unwrap()
+        .push(tokenizer_fixture::added_token(3, "<hidden>", true));
+    let tokenizer = ChatTokenizer::from_bytes(serde_json::to_vec(&value).unwrap()).unwrap();
     let eos = tokenizer.token_to_id("<|im_end|>").unwrap();
     let mut model = LoadedModel::from_runtime(
         ModelRuntime::install::<MockSession>(
@@ -588,7 +589,7 @@ fn text_skips_non_eos_special_tokens_and_delivers_protocol_like_text_literally()
             fixture_prepared_model(Default::default()),
         )
         .unwrap(),
-        ChatTokenizer::from_bytes(tokenizer.to_string(false).unwrap()).unwrap(),
+        tokenizer,
         LoadedTextModelConfig {
             model_family: ModelKind::Qwen2,
             effective_model_type: "qwen2".into(),

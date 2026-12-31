@@ -239,25 +239,14 @@ fn model() -> (LoadedModel<StatefulBackend, Session>, Rc<State>) {
         .enumerate()
         .map(|(id, word)| (word.to_owned(), id as u32))
         .collect();
-    let mut tokenizer = Tokenizer::new(
-        WordLevel::builder()
-            .vocab(vocabulary)
-            .unk_token("[UNK]".into())
-            .build()
-            .unwrap(),
-    );
-    tokenizer.with_pre_tokenizer(Some(tokenizers::pre_tokenizers::whitespace::Whitespace));
-    tokenizer.with_decoder(Some(tokenizers::decoders::byte_level::ByteLevel::default()));
-    tokenizer
-        .add_special_tokens([AddedToken::from("<|im_end|>", true).normalized(false)])
-        .unwrap();
+    let tokenizer = tokenizer_fixture::chat_words(vocabulary);
     let model = LoadedModel::from_runtime(
         ModelRuntime::install::<Session>(
             StatefulBackend(state.clone()),
             PreparedModel::new((), SessionCapabilities::default()),
         )
         .unwrap(),
-        ChatTokenizer::from_bytes(tokenizer.to_string(false).unwrap()).unwrap(),
+        ChatTokenizer::from_bytes(serde_json::to_vec(&tokenizer).unwrap()).unwrap(),
         LoadedTextModelConfig {
             model_family: ModelKind::Qwen2,
             effective_model_type: "qwen2".into(),

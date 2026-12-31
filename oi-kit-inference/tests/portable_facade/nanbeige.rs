@@ -62,12 +62,10 @@ fn generate(
 ) -> (oi_kit_inference::api::GenerationOutput, Vec<SemanticEvent>) {
     // No initial Metaspace prefix: these are continuation tokens, as emitted by
     // the model, including the checkpoint's non-special atomic XML markers.
-    let mut tokenizer = Tokenizer::from_bytes(TOKENIZER).unwrap();
-    tokenizer.with_pre_tokenizer(Some(tokenizers::pre_tokenizers::metaspace::Metaspace::new(
-        '▁',
-        tokenizers::pre_tokenizers::metaspace::PrependScheme::Never,
-        false,
-    )));
+    let tokenizer = ChatTokenizer::from_bytes(TOKENIZER)
+        .unwrap()
+        .without_input_prefixes()
+        .unwrap();
     let ids = tokenizer.encode(text, false).unwrap().get_ids().to_vec();
     calls.borrow_mut().scripted_tokens = ids.into();
     let mut events = Vec::new();

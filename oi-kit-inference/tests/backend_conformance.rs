@@ -59,10 +59,9 @@ use oi_kit_inference_core::{
 };
 use oi_kit_inference_runtime::speculative::autoregressive::ResidentBatchRoute;
 use oi_kit_inference_text::tokenizer::{ModelChatTemplate, Tokenizer as ChatTokenizer};
-use tokenizers::{
-    decoders::byte_level::ByteLevel, models::wordlevel::WordLevel,
-    pre_tokenizers::whitespace::Whitespace, AddedToken, Tokenizer,
-};
+
+#[path = "support/tokenizer.rs"]
+mod tokenizer_fixture;
 
 const QWEN_TEMPLATE: &str =
     include_str!("fixtures/chat_templates/qwen2.5-7b-instruct-acbd9653.jinja");
@@ -2610,17 +2609,7 @@ fn write_loadable_assistant_artifact(root: &std::path::Path) {
 }
 
 fn replace_with_incompatible_tokenizer(root: &std::path::Path) {
-    let vocabulary = [("[UNK]".to_owned(), 0), ("goodbye".to_owned(), 1)]
-        .into_iter()
-        .collect();
-    let tokenizer = WordLevel::builder()
-        .vocab(vocabulary)
-        .unk_token("[UNK]".into())
-        .build()
-        .unwrap();
-    Tokenizer::new(tokenizer)
-        .save(root.join("tokenizer.json"), false)
-        .unwrap();
+    loadable_text::write_word_tokenizer(root, "goodbye");
 }
 
 fn automatic_planning_client_code<
@@ -3244,22 +3233,9 @@ fn assert_session_observation_conformance() {
 }
 
 fn assert_prepared_generation_and_speculative_conformance() {
-    let vocabulary = std::iter::once(("[UNK]".to_owned(), 0))
-        .chain((0..64).map(|index| (format!("ordinary_{index}"), index + 1)))
-        .collect();
-    let word_level = WordLevel::builder()
-        .vocab(vocabulary)
-        .unk_token("[UNK]".into())
-        .build()
-        .unwrap();
-    let mut tokenizer = Tokenizer::new(word_level);
-    tokenizer.with_pre_tokenizer(Some(Whitespace));
-    tokenizer
-        .add_special_tokens([AddedToken::from("<|im_end|>", true).normalized(false)])
-        .unwrap();
-    tokenizer.with_decoder(Some(ByteLevel::default()));
+    let document = unicode_tokenizer(None, 64);
+    let mut tokenizer = ChatTokenizer::from_bytes(serde_json::to_vec(&document).unwrap()).unwrap();
     let eos_token_id = tokenizer.token_to_id("<|im_end|>").unwrap();
-    let mut tokenizer = ChatTokenizer::from_bytes(tokenizer.to_string(false).unwrap()).unwrap();
     tokenizer.set_template_kwargs(serde_json::Map::from_iter([(
         "bos_token".into(),
         serde_json::json!("<|begin_of_text|>"),
@@ -3567,8 +3543,8 @@ fn unicode_model_with_template(
     )
 }
 
-fn unicode_tokenizer(first: Option<u32>, vocabulary_size: u32) -> Tokenizer {
-    let mut vocabulary: std::collections::HashMap<String, u32> =
+fn unicode_tokenizer(first: Option<u32>, vocabulary_size: u32) -> serde_json::Value {
+    let mut vocabulary: std::collections::BTreeMap<String, u32> =
         std::iter::once(("[UNK]".into(), 0))
             .chain((0..vocabulary_size).map(|i| (format!("ordinary_{i}"), i + 1)))
             .collect();
@@ -3578,18 +3554,7 @@ fn unicode_tokenizer(first: Option<u32>, vocabulary_size: u32) -> Tokenizer {
         vocabulary.insert("©".into(), first + 1);
         vocabulary.insert("<|im_end|>".into(), first + 2);
     }
-    let words = WordLevel::builder()
-        .vocab(vocabulary.into_iter().collect())
-        .unk_token("[UNK]".into())
-        .build()
-        .unwrap();
-    let mut tokenizer = Tokenizer::new(words);
-    tokenizer.with_pre_tokenizer(Some(Whitespace));
-    tokenizer.with_decoder(Some(ByteLevel::default()));
-    tokenizer
-        .add_special_tokens([AddedToken::from("<|im_end|>", true).normalized(false)])
-        .unwrap();
-    tokenizer
+    tokenizer_fixture::chat_words(vocabulary)
 }
 
 fn unicode_model_with_runtime(
@@ -3598,11 +3563,12 @@ fn unicode_model_with_runtime(
     template: &str,
     runtime: ModelRuntime<MockBackend, MockSession>,
 ) -> LoadedModel<MockBackend, MockSession> {
-    let tokenizer = unicode_tokenizer(first, vocabulary_size);
+    let document = unicode_tokenizer(first, vocabulary_size);
+    let tokenizer = ChatTokenizer::from_bytes(serde_json::to_vec(&document).unwrap()).unwrap();
     let eos = tokenizer.token_to_id("<|im_end|>").unwrap();
     LoadedModel::from_runtime(
         runtime,
-        ChatTokenizer::from_bytes(tokenizer.to_string(false).unwrap()).unwrap(),
+        tokenizer,
         LoadedTextModelConfig {
             model_family: ModelKind::Qwen2,
             effective_model_type: "qwen2".into(),

@@ -15,7 +15,7 @@ fn load(
     let assistant = TestDirectory::new();
     write_loadable_text_artifact(target.path());
     write_loadable_assistant_artifact(assistant.path());
-    let tokenizer = unicode_tokenizer(None, 64).to_string(false).unwrap();
+    let tokenizer = serde_json::to_vec(&unicode_tokenizer(None, 64)).unwrap();
     for path in [target.path(), assistant.path()] {
         std::fs::write(path.join("tokenizer.json"), &tokenizer).unwrap();
     }

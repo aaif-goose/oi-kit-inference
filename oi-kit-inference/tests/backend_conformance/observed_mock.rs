@@ -504,21 +504,11 @@ pub(super) fn intervention_plan(factor: f32) -> InterventionPlan {
 fn intervened_facade_keeps_outcomes_cancellation_failure_and_consumer_lifetimes() {
     use oi_kit_inference::api::{ObservedGenerationEvent as Event, TraceLimits};
     use std::ops::ControlFlow;
-    let words = WordLevel::builder()
-        .vocab(
-            std::iter::once(("[UNK]".into(), 0))
-                .chain((1..64).map(|id| (format!("token{id}"), id)))
-                .collect(),
-        )
-        .unk_token("[UNK]".into())
-        .build()
-        .unwrap();
-    let mut tokenizer = Tokenizer::new(words);
-    tokenizer.with_pre_tokenizer(Some(Whitespace));
-    tokenizer.with_decoder(Some(ByteLevel::default()));
-    tokenizer
-        .add_special_tokens([AddedToken::from("<|im_end|>", true).normalized(false)])
-        .unwrap();
+    let vocabulary = std::iter::once(("[UNK]".into(), 0))
+        .chain((1..64).map(|id| (format!("token{id}"), id)))
+        .collect();
+    let document = tokenizer_fixture::chat_words(vocabulary);
+    let tokenizer = ChatTokenizer::from_bytes(serde_json::to_vec(&document).unwrap()).unwrap();
     let eos = tokenizer.token_to_id("<|im_end|>").unwrap();
     let mut model = LoadedModel::from_runtime(
         ModelRuntime::install::<MockSession>(
@@ -526,7 +516,7 @@ fn intervened_facade_keeps_outcomes_cancellation_failure_and_consumer_lifetimes(
             fixture_prepared_model(Default::default()),
         )
         .unwrap(),
-        ChatTokenizer::from_bytes(tokenizer.to_string(false).unwrap()).unwrap(),
+        tokenizer,
         LoadedTextModelConfig {
             model_family: ModelKind::Qwen2,
             effective_model_type: "qwen2".into(),

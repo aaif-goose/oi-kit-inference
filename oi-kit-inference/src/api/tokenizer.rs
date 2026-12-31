@@ -384,23 +384,17 @@ pub(crate) fn load_tokenizer_template_kwargs(
 
 #[cfg(test)]
 mod vocabulary_fingerprint_tests {
-    use tokenizers::models::wordlevel::WordLevel;
-    use tokenizers::AddedToken;
-
     use super::TokenizerReader;
     use oi_kit_inference_text::tokenizer::vocabulary_fingerprint;
 
     fn tokenizer(tokens: &[&str]) -> TokenizerReader {
-        let mut tokenizer = tokenizers::Tokenizer::new(WordLevel::default());
-        tokenizer
-            .add_tokens(
-                tokens
-                    .iter()
-                    .map(|token| AddedToken::from((*token).to_owned(), false))
-                    .collect::<Vec<_>>(),
-            )
-            .unwrap();
-        TokenizerReader::from_bytes(tokenizer.to_string(false).unwrap()).unwrap()
+        let vocab = tokens
+            .iter()
+            .enumerate()
+            .map(|(id, token)| (*token, id))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let config = serde_json::json!({"model": {"type": "WordLevel", "vocab": vocab, "unk_token": "<unk>"}});
+        TokenizerReader::from_bytes(serde_json::to_vec(&config).unwrap()).unwrap()
     }
 
     #[test]

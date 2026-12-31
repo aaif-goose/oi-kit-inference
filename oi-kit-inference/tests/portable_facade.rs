@@ -10,7 +10,11 @@ use oi_kit_inference_core::{
     TextGenerationConfig, TokenFilter, TokenOutput,
 };
 use oi_kit_inference_text::tokenizer::Tokenizer as ChatTokenizer;
-use tokenizers::{models::wordlevel::WordLevel, AddedToken, Tokenizer};
+
+#[path = "support/tokenizer.rs"]
+mod tokenizer_fixture;
+#[path = "support/tool_tokenizer.rs"]
+mod tool_tokenizer;
 
 #[path = "portable_facade/sampling.rs"]
 mod sampling;
@@ -513,24 +517,11 @@ fn qwen_tool_generation_stops_at_eos_or_the_requested_call_limit() {
     use oi_kit_inference_core::{FinishReason, SemanticEvent};
     use serde_json::json;
     use std::num::NonZeroUsize;
-    use tokenizers::{decoders::byte_level::ByteLevel, models::bpe::BPE};
 
-    let vocabulary: tokenizers::models::bpe::Vocab = ByteLevel::alphabet()
-        .into_iter()
-        .enumerate()
-        .map(|(id, character)| (character.to_string(), id as u32))
-        .collect();
-    let mut tokenizer = Tokenizer::new(
-        BPE::builder()
-            .vocab_and_merges(vocabulary, Vec::new())
-            .build()
-            .unwrap(),
-    );
-    tokenizer.with_pre_tokenizer(Some(ByteLevel::new(false, false, false)));
-    tokenizer.with_decoder(Some(ByteLevel::default()));
-    tokenizer
-        .add_special_tokens([AddedToken::from("<|im_end|>", true).normalized(false)])
-        .unwrap();
+    let tokenizer = oi_kit_inference_text::tokenizer::TokenizerReader::from_bytes(
+        tool_tokenizer::byte_bpe(&["<|im_end|>"], true),
+    )
+    .unwrap();
     let eos = tokenizer.token_to_id("<|im_end|>").unwrap();
     let call = |value| {
         format!(
@@ -600,7 +591,7 @@ fn qwen_tool_generation_stops_at_eos_or_the_requested_call_limit() {
                         PreparedModel::new((), SessionCapabilities::default()),
                     )
                     .unwrap(),
-                    ChatTokenizer::from_bytes(tokenizer.to_string(false).unwrap()).unwrap(),
+                    ChatTokenizer::from_tokenizer(tokenizer.clone()),
                     LoadedTextModelConfig {
                         model_family: ModelKind::Qwen2,
                         effective_model_type: "qwen2".into(),
@@ -694,7 +685,7 @@ fn tokenizer_and_text_inspection_are_available_without_mlx() {
     std::fs::create_dir_all(&directory).unwrap();
     std::fs::write(
         directory.join("tokenizer.json"),
-        br#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"<unk>":0,"hello":1},"unk_token":"<unk>"}}"#,
+        br#"{"version": "1.0", "truncation": null, "padding": null, "added_tokens": [], "normalizer": null, "pre_tokenizer": null, "post_processor": null, "decoder": null, "model": {"type": "WordLevel", "vocab": {"<unk>": 0, "hello": 1}, "unk_token": "<unk>"}}"#,
     )
     .unwrap();
     std::fs::write(directory.join("config.json"), r#"{"model_type":"llama","hidden_size":2,"num_hidden_layers":1,"intermediate_size":2,"num_attention_heads":1,"rms_norm_eps":0.00001,"vocab_size":2}"#).unwrap();
@@ -804,32 +795,22 @@ fn sparse_vocabulary_model_with_backend(
         oi_kit_inference_core::generation::CheckpointGenerationConfig,
     >,
 ) -> LoadedModel<MockBackend, MockSession> {
-    let words = WordLevel::builder()
-        .vocab(
-            [
-                ("[UNK]".to_owned(), 0),
-                ("a".into(), 2),
-                ("<|im_end|>".into(), 5),
-            ]
-            .into_iter()
-            .collect(),
-        )
-        .unk_token("[UNK]".into())
-        .build()
-        .unwrap();
-    let mut tokenizer = Tokenizer::new(words);
-    tokenizer.with_decoder(Some(tokenizers::decoders::byte_level::ByteLevel::default()));
-    tokenizer.with_pre_tokenizer(Some(tokenizers::pre_tokenizers::whitespace::Whitespace));
-    tokenizer
-        .add_special_tokens([AddedToken::from("<|im_end|>", true).normalized(false)])
-        .unwrap();
+    let tokenizer = tokenizer_fixture::chat_words(
+        [
+            ("[UNK]".to_owned(), 0),
+            ("a".into(), 2),
+            ("<|im_end|>".into(), 5),
+        ]
+        .into_iter()
+        .collect(),
+    );
     LoadedModel::from_runtime(
         ModelRuntime::install::<MockSession>(
             backend,
             PreparedModel::new((), SessionCapabilities::default()),
         )
         .unwrap(),
-        ChatTokenizer::from_bytes(tokenizer.to_string(false).unwrap()).unwrap(),
+        ChatTokenizer::from_bytes(serde_json::to_vec(&tokenizer).unwrap()).unwrap(),
         LoadedTextModelConfig {
             model_family: ModelKind::Qwen2,
             effective_model_type: "qwen2".into(),
@@ -906,10 +887,7 @@ fn ordinary_and_semantic_generation_exclude_holes_and_padded_logits() {
 
 #[test]
 fn ordinary_generation_fails_if_no_mapped_id_is_executable() {
-    let words = WordLevel::builder()
-        .vocab([("a".to_owned(), 4)].into_iter().collect())
-        .build()
-        .unwrap();
+    let tokenizer = serde_json::json!({"model": {"type": "WordLevel", "vocab": {"a": 4}, "unk_token": "<unk>"}});
     let mut model = LoadedModel::from_runtime(
         ModelRuntime::install::<MockSession>(
             MockBackend {
@@ -919,7 +897,7 @@ fn ordinary_generation_fails_if_no_mapped_id_is_executable() {
             PreparedModel::new((), SessionCapabilities::default()),
         )
         .unwrap(),
-        ChatTokenizer::from_bytes(Tokenizer::new(words).to_string(false).unwrap()).unwrap(),
+        ChatTokenizer::from_bytes(serde_json::to_vec(&tokenizer).unwrap()).unwrap(),
         LoadedTextModelConfig {
             model_family: ModelKind::Qwen2,
             effective_model_type: "qwen2".into(),

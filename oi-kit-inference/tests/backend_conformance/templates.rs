@@ -439,13 +439,12 @@ fn text_inspection_uses_template_overrides_for_both_artifact_formats() {
             let artifact = TestDirectory::new();
             write_loadable_text_artifact(artifact.path());
             let tokenizer_path = artifact.path().join("tokenizer.json");
-            let mut tokenizer = Tokenizer::from_file(&tokenizer_path).unwrap();
-            tokenizer.with_pre_tokenizer(Some(Whitespace));
-            tokenizer.with_decoder(Some(ByteLevel::default()));
-            tokenizer
-                .add_special_tokens([AddedToken::from("<|im_end|>", true).normalized(false)])
-                .unwrap();
-            tokenizer.save(&tokenizer_path, false).unwrap();
+            let vocabulary = [("[UNK]".to_owned(), 0), ("hello".to_owned(), 1)]
+                .into_iter()
+                .collect();
+            let document = serde_json::to_vec(&tokenizer_fixture::chat_words(vocabulary)).unwrap();
+            std::fs::write(&tokenizer_path, &document).unwrap();
+            let tokenizer = ChatTokenizer::from_bytes(document).unwrap();
             std::fs::write(
                 artifact.path().join("generation_config.json"),
                 serde_json::json!({"eos_token_id": tokenizer.token_to_id("<|im_end|>").unwrap()})

@@ -387,7 +387,6 @@ jsonschema = { version = "0.68", default-features = false }
 anyhow = "1"
 
 [dev-dependencies]
-tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
 libm = "0.2"
 same-file = "1"
 oi-kit-inference-runtime = { workspace = true, features = ["refinement-conformance"] }

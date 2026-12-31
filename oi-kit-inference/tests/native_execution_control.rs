@@ -13,10 +13,11 @@ use std::{
     ops::ControlFlow,
     path::{Path, PathBuf},
 };
-use tokenizers::{
-    decoders::byte_level::ByteLevel, models::wordlevel::WordLevel,
-    pre_tokenizers::whitespace::Whitespace, AddedToken, Tokenizer,
-};
+
+#[path = "support/tokenizer.rs"]
+mod tokenizer_fixture;
+#[path = "support/tool_tokenizer.rs"]
+mod tool_tokenizer;
 
 struct Fixture(PathBuf);
 impl Drop for Fixture {
@@ -40,7 +41,7 @@ fn fixture(fragments: bool) -> Fixture {
     write_weights(&fixture.0);
     let mut vocabulary = (0..64)
         .map(|id| (format!("word{id}"), id))
-        .collect::<std::collections::HashMap<_, _>>();
+        .collect::<std::collections::BTreeMap<_, _>>();
     for (id, token) in [
         (0, "[UNK]"),
         (1, if fragments { "Ã" } else { "left" }),
@@ -50,20 +51,12 @@ fn fixture(fragments: bool) -> Fixture {
         vocabulary.remove(&format!("word{id}"));
         vocabulary.insert(token.into(), id);
     }
-    let words = WordLevel::builder()
-        .vocab(vocabulary.into_iter().collect())
-        .unk_token("[UNK]".into())
-        .build()
-        .unwrap();
-    let mut tokenizer = Tokenizer::new(words);
-    tokenizer.with_pre_tokenizer(Some(Whitespace));
-    tokenizer.with_decoder(Some(ByteLevel::default()));
-    tokenizer
-        .add_special_tokens([AddedToken::from("<|im_end|>", true).normalized(false)])
-        .unwrap();
-    tokenizer
-        .save(fixture.0.join("tokenizer.json"), false)
-        .unwrap();
+    let tokenizer = tokenizer_fixture::chat_words(vocabulary);
+    std::fs::write(
+        fixture.0.join("tokenizer.json"),
+        serde_json::to_vec(&tokenizer).unwrap(),
+    )
+    .unwrap();
     std::fs::write(
         fixture.0.join("chat_template.jinja"),
         include_str!("fixtures/chat_templates/qwen2.5-7b-instruct-acbd9653.jinja"),
@@ -1557,27 +1550,10 @@ fn tool_fixture() -> Fixture {
     let root = fixture(false);
     // Byte-level tokens let the constraint engine complete any legal
     // fragment of the tool grammar, including the envelope and JSON keys.
-    let mut alphabet = ByteLevel::alphabet().into_iter().collect::<Vec<_>>();
-    alphabet.sort_unstable();
-    let vocabulary = alphabet
-        .into_iter()
-        .enumerate()
-        .map(|(id, ch)| (ch.to_string(), id as u32))
-        .collect::<tokenizers::models::bpe::Vocab>();
-    let mut tokenizer = Tokenizer::new(
-        tokenizers::models::bpe::BPE::builder()
-            .vocab_and_merges(vocabulary, Vec::new())
-            .build()
-            .unwrap(),
-    );
-    tokenizer.with_pre_tokenizer(Some(ByteLevel::new(false, false, false)));
-    tokenizer.with_decoder(Some(ByteLevel::default()));
-    tokenizer
-        .add_special_tokens([AddedToken::from("<|im_end|>", true).normalized(false)])
-        .unwrap();
-    tokenizer
-        .save(root.0.join("tokenizer.json"), false)
-        .unwrap();
+    let document = tool_tokenizer::byte_bpe(&["<|im_end|>"], true);
+    std::fs::write(root.0.join("tokenizer.json"), &document).unwrap();
+    let tokenizer =
+        oi_kit_inference_text::tokenizer::TokenizerReader::from_bytes(document).unwrap();
     let path = root.0.join("config.json");
     let mut config: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();

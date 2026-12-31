@@ -25,3 +25,10 @@ pub mod api;
 pub mod backends;
 /// Backend-independent chat and committed-generation orchestration.
 pub mod runtime;
+
+#[cfg(test)]
+#[path = "../tests/support/tokenizer.rs"]
+mod tokenizer_fixture;
+#[cfg(test)]
+#[path = "../tests/support/tool_tokenizer.rs"]
+mod tool_tokenizer;

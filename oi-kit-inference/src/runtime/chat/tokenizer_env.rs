@@ -119,17 +119,20 @@ fn vocabulary_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokenizers::{decoders::byte_level::ByteLevel, models::bpe::BPE, AddedToken};
+    use crate::tokenizer_fixture::added_token;
+
+    fn byte_tokenizer(vocab: serde_json::Value, added: Vec<serde_json::Value>) -> ChatTokenizer {
+        let config = serde_json::json!({
+            "model": {"type": "BPE", "vocab": vocab, "merges": []},
+            "decoder": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": true},
+            "added_tokens": added
+        });
+        ChatTokenizer::from_bytes(serde_json::to_vec(&config).unwrap()).unwrap()
+    }
 
     #[test]
     fn sparse_ids_keep_their_positions_and_unmapped_eos_is_rejected() {
-        let model = BPE::builder()
-            .vocab_and_merges([("a".to_owned(), 0), ("b".to_owned(), 5)], Vec::new())
-            .build()
-            .unwrap();
-        let mut raw = tokenizers::Tokenizer::new(model);
-        raw.with_decoder(Some(ByteLevel::default()));
-        let tokenizer = ChatTokenizer::from_bytes(raw.to_string(false).unwrap()).unwrap();
+        let tokenizer = byte_tokenizer(serde_json::json!({"a": 0, "b": 5}), vec![]);
         let environment = from_tokenizer(&tokenizer, &[5]).unwrap();
         assert_eq!(environment.tok_trie().vocab_size(), 6);
         assert_eq!(environment.tok_trie().token(5), b"b");
@@ -142,19 +145,10 @@ mod tests {
 
     #[test]
     fn current_hugging_face_tokenizer_builds_toktrie_without_serialization() {
-        let model = BPE::builder()
-            .vocab_and_merges([("a".to_owned(), 0), ("Ġb".to_owned(), 1)], Vec::new())
-            .build()
-            .unwrap();
-        let mut raw = tokenizers::Tokenizer::new(model);
-        raw.with_decoder(Some(ByteLevel::new(false, false, true)));
-        assert_eq!(
-            raw.add_special_tokens([AddedToken::from("<|end|>", true).normalized(false)])
-                .unwrap(),
-            1
+        let tokenizer = byte_tokenizer(
+            serde_json::json!({"a": 0, "Ġb": 1}),
+            vec![added_token(2, "<|end|>", true)],
         );
-        let tokenizer = ChatTokenizer::from_bytes(raw.to_string(false).unwrap()).unwrap();
-
         let environment = from_tokenizer(&tokenizer, &[2]).unwrap();
 
         assert_eq!(environment.tok_trie().token(0), b"a");

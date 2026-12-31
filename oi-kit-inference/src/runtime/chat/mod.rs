@@ -1262,10 +1262,8 @@ pub(crate) fn prepare_format_profile(_template: &str) -> PreparedFormatProfile {
 
 #[cfg(test)]
 mod tests {
+    use crate::tokenizer_fixture::added_token;
     use oi_kit_inference_text::tokenizer::Tokenizer as ChatTokenizer;
-    use tokenizers::{
-        models::wordlevel::WordLevel, pre_tokenizers::whitespace::Whitespace, AddedToken, Tokenizer,
-    };
 
     use super::{prepare_format_profile, resolve_structural_tokens};
     #[test]
@@ -1300,17 +1298,16 @@ mod tests {
 
     #[test]
     fn structural_resolution_rejects_non_atomic_special_identity() {
-        let mut raw = Tokenizer::new(WordLevel::default());
-        raw.with_pre_tokenizer(Some(Whitespace));
-        raw.add_tokens([
-            AddedToken::from("left", false),
-            AddedToken::from("right", false),
-        ])
-        .unwrap();
-        raw.add_special_tokens([AddedToken::from("left right", true).normalized(false)])
-            .unwrap();
-        raw.set_encode_special_tokens(true);
-        let tokenizer = ChatTokenizer::from_bytes(raw.to_string(false).unwrap()).unwrap();
+        // The two literal tokens match before the normalized special token,
+        // so the phrase has its own ID but encodes as two pieces.
+        let mut phrase = added_token(2, "left right", true);
+        phrase["normalized"] = true.into();
+        let config = serde_json::json!({
+            "model": {"type": "WordLevel", "vocab": {}, "unk_token": "<unk>"},
+            "pre_tokenizer": {"type": "Whitespace"},
+            "added_tokens": [added_token(0, "left", false), added_token(1, "right", false), phrase]
+        });
+        let tokenizer = ChatTokenizer::from_bytes(serde_json::to_vec(&config).unwrap()).unwrap();
 
         let error = resolve_structural_tokens(&tokenizer, &["left right".to_owned()]).unwrap_err();
 
@@ -1320,10 +1317,11 @@ mod tests {
 
     #[test]
     fn structural_resolution_accepts_atomic_non_special_added_tokens() {
-        let mut raw = Tokenizer::new(WordLevel::default());
-        raw.add_tokens([AddedToken::from("<frame>", false).normalized(false)])
-            .unwrap();
-        let tokenizer = ChatTokenizer::from_bytes(raw.to_string(false).unwrap()).unwrap();
+        let config = serde_json::json!({
+            "model": {"type": "WordLevel", "vocab": {}, "unk_token": "<unk>"},
+            "added_tokens": [added_token(0, "<frame>", false)]
+        });
+        let tokenizer = ChatTokenizer::from_bytes(serde_json::to_vec(&config).unwrap()).unwrap();
 
         assert_eq!(
             resolve_structural_tokens(&tokenizer, &["<frame>".to_owned()]).unwrap(),
