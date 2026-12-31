@@ -338,7 +338,7 @@ tensor-capture = [
     "oi-kit-inference-backend-mlx?/tensor-capture",
     "oi-kit-inference-evaluation/tensor-capture",
 ]
-default = ["mlx", "metal", "distributed", "onig", "esaxx_fast"]
+default = ["mlx", "metal", "distributed"]
 
 distributed = ["oi-kit-inference-backend-mlx?/distributed"]
 

@@ -101,6 +101,10 @@
       "tags": ["mistral3-checkpoint", "nemotron-labs-diffusion-checkpoint"]
     },
     {
+      "path": "oi-kit-inference-text/Cargo.toml",
+      "all": true
+    },
+    {
       "path": "oi-kit-inference-text/src/config.rs",
       "all": true
     },
