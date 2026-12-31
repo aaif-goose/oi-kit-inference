@@ -24,9 +24,13 @@ for output. Configure custom tokenizers before exporting their JSON.
 GGUF, SentencePiece and rank-based importers construct canonical
 `tokenizer.json` version 2 configurations in memory for Tokenizers 1.x.
 They verify the loaded IDs and spellings of added tokens against the source
-vocabulary. For applications that need source byte ranges,
-`offsets::OffsetTokenizer` uses the 0.23 engine to compute IDs and offsets
-together from a version 1 tokenizer JSON document.
+vocabulary.
+
+`offsets::OffsetTokenizer` supports byte-preserving byte-level BPE, including
+the LiquidAI d1 tokenizers. It checks the raw token bytes against the complete
+input and reports half-open UTF-8 byte ranges. Tokens that share a Unicode
+scalar have overlapping ranges. Normalization, whitespace stripping, offset
+trimming, padding and truncation are unsupported.
 
 The pure-Rust `fancy-regex` engine is available with `--no-default-features`.
 The default `onig` and `esaxx_fast` features apply to the 0.23 dependency.
