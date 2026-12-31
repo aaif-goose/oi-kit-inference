@@ -240,6 +240,31 @@ impl TokenizerReader {
         matches!(self.tokenizer.get_model(), Model::BPE(bpe) if bpe.is_byte_level())
     }
 
+    /// Added tokens bypass the byte-level alphabet. Keep their exact spelling
+    /// only for pipelines where they cannot absorb adjacent source bytes.
+    pub(crate) fn offset_literals(&self) -> Result<HashMap<u32, String>, String> {
+        if !self.is_byte_level_bpe()
+            || !self.tokenizer.get_normalizers().is_empty()
+            || self.tokenizer.get_piece_normalizer().is_some()
+            || self.tokenizer.get_padding().is_some()
+            || self.tokenizer.get_truncation().is_some()
+        {
+            return Err("source offsets require byte-level BPE without normalization, padding or truncation".into());
+        }
+        self.tokenizer
+            .get_added_vocabulary()
+            .get_added_tokens_decoder()
+            .map(|(id, token)| {
+                if token.lstrip || token.rstrip {
+                    return Err(
+                        "source offsets require added tokens without whitespace stripping".into(),
+                    );
+                }
+                Ok((id, token.content))
+            })
+            .collect()
+    }
+
     /// Interprets vocabulary spellings as bytes for grammar compilation.
     pub fn byte_decoder(&self) -> Result<TokenByteDecoder, TokenizerError> {
         #[derive(Default)]
@@ -274,16 +299,15 @@ impl TokenizerReader {
         if let Some(decoder) = self.tokenizer.get_decoder() {
             visit(decoder, &mut parts);
         }
-        let kind = if parts.byte_fallback {
-            DecoderKind::ByteFallback {
+        if parts.byte_fallback {
+            Ok(TokenByteDecoder(DecoderKind::ByteFallback {
                 space_marker: parts.space_marker.unwrap_or(' '),
-            }
+            }))
         } else if parts.byte_level || self.is_byte_level_bpe() {
-            DecoderKind::ByteLevel(byte_level_alphabet())
+            Ok(TokenByteDecoder::byte_level())
         } else {
-            return Err("cannot determine byte encoding from tokenizer decoder".into());
-        };
-        Ok(TokenByteDecoder(kind))
+            Err("cannot determine byte encoding from tokenizer decoder".into())
+        }
     }
 }
 
@@ -296,6 +320,10 @@ enum DecoderKind {
 }
 
 impl TokenByteDecoder {
+    pub(crate) fn byte_level() -> Self {
+        Self(DecoderKind::ByteLevel(byte_level_alphabet()))
+    }
+
     /// Returns the bytes represented by an ordinary token.
     pub fn token_bytes(&self, token: &str) -> Result<Vec<u8>, String> {
         match &self.0 {

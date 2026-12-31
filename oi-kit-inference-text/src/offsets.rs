@@ -1,67 +1,133 @@
 //! Tokenization for consumers that need exact byte positions in the original input.
 
-use std::collections::BTreeMap;
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
+};
 
-use crate::error::Error;
+use crate::{
+    error::Error,
+    tokenizer::{token_id_vocabulary, Encoding, TokenByteDecoder, TokenizerReader},
+};
 
-/// A tokenizer that produces IDs and source spans in the same pass.
+/// A byte-preserving BPE tokenizer with source alignment.
 ///
-/// The offset-capable engine reads Hugging Face version 1 tokenizer files.
-/// Decoding token spellings cannot recover offsets across normalization.
-pub struct OffsetTokenizer(tokenizers_legacy::Tokenizer);
+/// Ordinary tokens use the byte-level alphabet. Added tokens, including
+/// non-special ones, match literal UTF-8 before byte-level pre-tokenization.
+pub struct OffsetTokenizer {
+    reader: TokenizerReader,
+    decoder: TokenByteDecoder,
+    literals: HashMap<u32, String>,
+}
 
 /// Token IDs paired with half-open byte ranges in the original UTF-8 input.
-pub struct OffsetEncoding(tokenizers_legacy::Encoding);
+pub struct OffsetEncoding {
+    encoding: Encoding,
+    offsets: Vec<(usize, usize)>,
+}
 
 impl OffsetEncoding {
     /// Token IDs in input order.
     pub fn get_ids(&self) -> &[u32] {
-        self.0.get_ids()
+        self.encoding.get_ids()
     }
 
-    /// One source range per token ID.
+    /// One source range per token ID. Tokens sharing a UTF-8 scalar overlap.
     pub fn get_offsets(&self) -> &[(usize, usize)] {
-        self.0.get_offsets()
+        &self.offsets
     }
 }
 
 impl OffsetTokenizer {
-    /// Loads a tokenizer from JSON.
+    /// Loads a byte-level BPE tokenizer without normalization, padding,
+    /// truncation, whitespace stripping or post-processing of source ranges.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
-        Ok(Self(tokenizers_legacy::Tokenizer::from_bytes(bytes)?))
+        // The compiled pipeline retains templates but discards offset trimming.
+        #[derive(serde::Deserialize)]
+        struct Config {
+            post_processor: Option<serde_json::Value>,
+        }
+        let config: Config = serde_json::from_slice(bytes)?;
+        if config.post_processor.is_some_and(|processor| {
+            processor["type"] != "ByteLevel" || processor["trim_offsets"] != false
+        }) {
+            return Err(Error::InvalidTokenizer(
+                "source offsets require an absent or untrimmed ByteLevel post-processor".into(),
+            ));
+        }
+        let reader = TokenizerReader::from_bytes(bytes)?;
+        let literals = reader.offset_literals().map_err(Error::InvalidTokenizer)?;
+        Ok(Self {
+            reader,
+            decoder: TokenByteDecoder::byte_level(),
+            literals,
+        })
     }
 
-    /// Encodes text without inserting special tokens.
+    /// Encodes without inserting special tokens. Fails if the token bytes
+    /// do not reproduce the entire input exactly and in order.
     pub fn encode(&self, text: &str) -> Result<OffsetEncoding, Error> {
-        Ok(OffsetEncoding(self.0.encode(text, false)?))
+        let encoding = self.reader.encode(text, false)?;
+        let mut offsets = Vec::with_capacity(encoding.len());
+        let mut remaining = text.as_bytes();
+        for &id in encoding.get_ids() {
+            let bytes = self.token_bytes(id)?;
+            let start = text.len() - remaining.len();
+            remaining = remaining
+                .strip_prefix(bytes.as_ref())
+                .filter(|_| !bytes.is_empty())
+                .ok_or_else(|| {
+                    Error::InvalidTokenizer(format!(
+                        "token {id} does not match source byte {start}"
+                    ))
+                })?;
+            let end = text.len() - remaining.len();
+            // A BPE boundary can fall inside a scalar. Round only the reported
+            // span outwards, keeping the byte cursor exact for the next token.
+            offsets.push((
+                text.floor_char_boundary(start),
+                text.ceil_char_boundary(end),
+            ));
+        }
+        if !remaining.is_empty() {
+            return Err(Error::InvalidTokenizer(
+                "tokens do not cover the full input".into(),
+            ));
+        }
+        Ok(OffsetEncoding { encoding, offsets })
+    }
+
+    fn token_bytes(&self, id: u32) -> Result<Cow<'_, [u8]>, Error> {
+        if let Some(literal) = self.literals.get(&id) {
+            return Ok(Cow::Borrowed(literal.as_bytes()));
+        }
+        let token = self
+            .reader
+            .id_to_token(id)
+            .ok_or_else(|| Error::InvalidTokenizer(format!("missing spelling for token {id}")))?;
+        self.decoder
+            .token_bytes(&token)
+            .map(Cow::Owned)
+            .map_err(Error::InvalidTokenizer)
     }
 
     /// Decodes IDs, preserving special tokens.
     pub fn decode(&self, ids: &[u32]) -> Result<String, Error> {
-        Ok(self.0.decode(ids, false)?)
+        Ok(self.reader.decode(ids, false)?)
     }
 
     /// Looks up a vocabulary spelling.
     pub fn token_to_id(&self, token: &str) -> Option<u32> {
-        self.0.token_to_id(token)
+        self.reader.token_to_id(token)
     }
 
     /// Spellings of all explicitly registered special tokens.
     pub fn special_tokens(&self) -> impl Iterator<Item = String> {
-        self.0
-            .get_added_tokens_decoder()
-            .into_values()
-            .filter(|token| token.special)
-            .map(|token| token.content)
+        self.reader.special_tokens().into_values()
     }
 
     /// Canonical token IDs and spellings that round-trip in both directions.
     pub fn token_id_vocabulary(&self) -> BTreeMap<u32, String> {
-        self.0
-            .get_vocab(true)
-            .into_iter()
-            .filter(|(token, id)| self.0.id_to_token(*id).as_ref() == Some(token))
-            .map(|(token, id)| (id, token))
-            .collect()
+        token_id_vocabulary(&self.reader)
     }
 }
