@@ -344,6 +344,26 @@ and the first 40 tokens of the chunk-boundary test's passage, without a
 template
 (`760,324,55965,51624,42942,279,14590,30129,1396,11129,1518,41564,13,1216,26824,279,2172,17796,11,49264,279,288,839,321,5947,279,8831,303,264,22962,35935,13,71033,5642,2944,680,506,9117,11,321`).
 
+### Composite release loaded directly
+
+ROCm reports no media preparation and no speculative mechanism, so a default
+load of the composite release itself selects its text model, read in place
+from the original shards, without the vision tower or the MTP head (see
+[optional media components](model-loading.md#optional-media-components)).
+On both prompts above, the release loaded through a direct default load and
+through an execution plan, each with host-layerwise weight residency, produced
+every prefill row, the four cached decode rows and the five greedy IDs bit for
+bit equal to the text view built above (MTP omitted) under the same residency,
+with equal peak reserved device memory. Fully resident loads of the release
+and of the text view both place the same 29.7 GB of parameters on the 32 GB
+card and both run out of device memory at the first prefill, when the BF16
+output head is promoted to F32. The text view is an ordinary text-only
+checkpoint, so this limit is not specific to the composite release; fully
+resident execution of the release is not validated.
+Fully resident 8-layer truncations of the release in BF16 and block-FP8 match
+text-only copies of the same tensors bit for bit, through both load paths. The
+view builder remains the input of the CPU reference.
+
 ## Not validated
 
 - Speculative decoding with a draft (an external draft model, embedded

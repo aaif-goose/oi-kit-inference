@@ -116,10 +116,10 @@ size. Widths from 1,025 through 2,048 require a device reporting 64 lanes.
 SafeTensors E4M3 block-FP8 projections (128 x 128 blocks with floating-point
 inverse scales, the format of the official FP8 releases of the Qwen3.5 and
 Qwen3.8 hybrids) keep the E4M3 bytes and the stored scales on the device.
-The composite releases include a vision tower that ROCm processor selection
-rejects. Use a [text-only view](../doc/rocm-validation.md#block-fp8) and
-disable drafting at load (`DraftingLoadRequest::Disabled`) if the view
-retains the MTP layer.
+The composite releases include a vision tower and an MTP layer. ROCm reports
+no media preparation and no speculative mechanism, so a default load of the
+release selects its text model, reads it in place and omits the head (see
+[optional media components](../doc/model-loading.md#optional-media-components)).
 
 Explicit F32 compute, as requested by Qwen hybrid, preserves unquantized
 F32 activations. Other block-FP8 projections round activations per

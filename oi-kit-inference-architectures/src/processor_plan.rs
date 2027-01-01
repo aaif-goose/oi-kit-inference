@@ -1097,6 +1097,58 @@ impl ArtifactArchitecturePlan {
         )))
     }
 
+    /// The independently usable text model of an admitted artifact whose
+    /// media components are optional, read in place from the same checkpoint.
+    ///
+    /// The view retains the artifact's text tensors and any embedded
+    /// prediction layers, and no media encoder, processor or media tensor.
+    /// `None` for artifacts without such a view, including a view itself and
+    /// plans that already carry a selected extension, draft adapter or media
+    /// companions.
+    pub(crate) fn text_only_projection_ref(
+        &self,
+    ) -> Result<Option<&Self>, std::sync::Arc<oi_kit_inference_core::artifact::ArtifactError>> {
+        self.validation
+            .text_only
+            .get_or_init(|| {
+                self.derive_text_only_projection()
+                    .map_err(std::sync::Arc::new)
+            })
+            .as_ref()
+            .map(Option::as_ref)
+            .map_err(std::sync::Arc::clone)
+    }
+
+    fn derive_text_only_projection(
+        &self,
+    ) -> Result<Option<Self>, oi_kit_inference_core::artifact::ArtifactError> {
+        let ArtifactFamilyPlan::Safetensors(family) = &self.family else {
+            return Ok(None);
+        };
+        if self.prediction_extension.is_some()
+            || self.deepseek_mlx_draft.is_some()
+            || self.draft_adapter.is_some()
+            || !self.media_companions.is_empty()
+        {
+            return Ok(None);
+        }
+        let Some(family) = family.text_only_projection()? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            validation: Default::default(),
+            family: ArtifactFamilyPlan::Safetensors(family),
+            media_projector: None,
+            processor: None,
+            gguf_special_token_ids: self.gguf_special_token_ids,
+            prediction_extension: None,
+            deepseek_gguf_draft: None,
+            deepseek_mlx_draft: None,
+            draft_adapter: None,
+            media_companions: Vec::new(),
+        }))
+    }
+
     /// Typed additive prediction extension retained by a target projection.
     pub const fn prediction_extension(
         &self,

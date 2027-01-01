@@ -1406,6 +1406,16 @@ pub struct SelectedPreparation {
     admission: PreparationAdmission,
     prediction_extension: Option<PredictionExtensionPlan>,
     prediction_realization: Option<SelectedSpeculativeRealization>,
+    omitted_media: Option<OmittedMedia>,
+}
+
+/// The text view selected for an artifact whose media components stay unread.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(crate) struct OmittedMedia {
+    pub(crate) reason: oi_kit_inference_runtime::TextOnlyReason,
+    /// Stored bytes of the artifact's sources the view leaves unread, when
+    /// the catalog records every payload length.
+    pub(crate) source_bytes: Option<u64>,
 }
 
 impl SelectedPreparation {
@@ -1413,8 +1423,9 @@ impl SelectedPreparation {
         mut self,
         architecture: crate::processor_plan::ArtifactArchitecturePlan,
     ) -> Self {
-        // Source preparation needs the complete admitted artifact, including
-        // its predictor. Retain declarations without the cache that owns this selection.
+        // Source preparation derives its target from the selected plan: the
+        // complete admitted artifact with its predictor, or its text view.
+        // Retain declarations without the cache that owns this selection.
         self.retained_architecture = Some(Arc::new(architecture.without_validation()));
         self
     }
@@ -1422,6 +1433,16 @@ impl SelectedPreparation {
         &self,
     ) -> Option<&crate::processor_plan::ArtifactArchitecturePlan> {
         self.retained_architecture.as_deref()
+    }
+
+    pub(crate) fn with_omitted_media(mut self, omitted: OmittedMedia) -> Self {
+        self.omitted_media = Some(omitted);
+        self
+    }
+
+    /// The artifact's media components this selection leaves unread.
+    pub(crate) const fn omitted_media(&self) -> Option<OmittedMedia> {
+        self.omitted_media
     }
 
     pub(crate) fn qwen4_construction(&self) -> Option<&SelectedQwen4Construction> {
@@ -1465,6 +1486,7 @@ impl SelectedPreparation {
             admission,
             prediction_extension: None,
             prediction_realization: None,
+            omitted_media: None,
         }
     }
 
@@ -1512,6 +1534,7 @@ impl SelectedPreparation {
             admission,
             prediction_extension,
             prediction_realization,
+            omitted_media: None,
         }
     }
 

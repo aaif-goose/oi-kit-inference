@@ -555,6 +555,20 @@ pub struct ParsedHybridConfig {
     pub vision: Option<std::sync::Arc<crate::qwen::vision::Declaration>>,
 }
 
+impl ParsedHybridConfig {
+    /// The text decoder of a conditional configuration, without its vision
+    /// encoder and media placeholders. `None` for a text-only configuration.
+    pub(crate) fn text_only(&self) -> Option<Self> {
+        self.vision.as_ref()?;
+        Some(Self {
+            text: self.text.without_media(),
+            image_token_id: None,
+            video_token_id: None,
+            vision: None,
+        })
+    }
+}
+
 /// Parses a shared projector GGUF with Qwen3.5 window-scheduled semantics.
 pub fn vision_config_from_gguf_catalog(
     catalog: &impl crate::qwen::vision::VisionGgufCatalog,

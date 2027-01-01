@@ -125,6 +125,9 @@ pub enum PreparationSelectionError {
     /// The selected composite cannot currently be projected to a text-only constructor.
     #[error("media-disabled loading requires a text-only projection of this composite execution, which is not yet implemented")]
     MediaDisabledForComposite,
+    /// The text view of an artifact with optional media components could not be derived.
+    #[error("text-only projection failed: {0}")]
+    MediaProjection(#[source] std::sync::Arc<oi_kit_inference_core::artifact::ArtifactError>),
     /// Facade-owned GGUF tokenizer identities have not been resolved yet.
     #[error("GGUF {0:?} media token IDs must be resolved before preparation selection")]
     UnresolvedGgufSpecialTokens(GgufSpecialTokenKind),
@@ -622,6 +625,20 @@ fn select_inspected_preparation(
         return Err(PreparationSelectionError::UnresolvedGgufSpecialTokens(kind));
     }
     let policy = validated.preparation_policy();
+    match select_media_view(inspection, &policy, request.media_execution(), mechanisms)? {
+        Some((view, omitted)) => select_admitted_preparation(&view, request, mechanisms, policy)
+            .map(|selected| selected.with_omitted_media(omitted)),
+        None => select_admitted_preparation(inspection, request, mechanisms, policy),
+    }
+}
+
+fn select_admitted_preparation(
+    inspection: &ArtifactInspection<ArtifactArchitecturePlan>,
+    request: &NormalizedLoadRequest,
+    mechanisms: &impl PreparationMechanismProvider,
+    policy: oi_kit_inference_core::PreparationPolicy,
+) -> Result<SelectedPreparation, PreparationSelectionError> {
+    let kind = inspection.architecture_plan().model_kind();
     let mut facts = mechanisms.preparation_capabilities();
     if kind == crate::ModelKind::Lfm3Vl {
         facts = facts.with_session(
@@ -673,18 +690,50 @@ fn select_text_preparation(
         .prediction_target_projection_ref()
         .map_err(|error| PreparationSelectionError::PredictionProjection(error.into()))?;
     let discovered_extension = projection.map(|(_, extension)| extension);
-    let prediction_extension = match request.drafting() {
-        DraftingLoadRequest::ArchitectureDefault => discovered_extension,
-        DraftingLoadRequest::Disabled | DraftingLoadRequest::ExternalTarget => None,
-        DraftingLoadRequest::Embedded { .. } => Some(
-            discovered_extension.ok_or(PreparationSelectionError::MissingPredictionExtension)?,
-        ),
+    let (prediction_extension, prediction_realization) = match request.drafting() {
+        DraftingLoadRequest::ArchitectureDefault => match discovered_extension {
+            Some(extension) => {
+                let contract = embedded_prediction_contract(inspection, extension, request)?;
+                let selection = contract.selection_request(
+                    oi_kit_inference_runtime::SpeculativePlacementRequest::Single,
+                );
+                let speculative = mechanisms.speculative_capabilities();
+                // The default installs an admitted head only where the backend
+                // can run it; the target remains independently usable.
+                if oi_kit_inference_runtime::missing_speculative_mechanisms(
+                    contract.requirements(),
+                    &selection,
+                    &speculative,
+                )
+                .is_empty()
+                {
+                    let selected = oi_kit_inference_runtime::select_speculative_realization(
+                        contract.requirements(),
+                        &selection,
+                        &speculative,
+                    )?;
+                    (Some(extension), Some(selected))
+                } else {
+                    (None, None)
+                }
+            }
+            None => (None, None),
+        },
+        DraftingLoadRequest::Disabled | DraftingLoadRequest::ExternalTarget => (None, None),
+        DraftingLoadRequest::Embedded { .. } => {
+            let extension = discovered_extension
+                .ok_or(PreparationSelectionError::MissingPredictionExtension)?;
+            let contract = embedded_prediction_contract(inspection, extension, request)?;
+            let selected = oi_kit_inference_runtime::select_speculative_realization(
+                contract.requirements(),
+                &contract.selection_request(
+                    oi_kit_inference_runtime::SpeculativePlacementRequest::Single,
+                ),
+                &mechanisms.speculative_capabilities(),
+            )?;
+            (Some(extension), Some(selected))
+        }
     };
-    let prediction_realization = prediction_extension
-        .map(|extension| {
-            select_embedded_prediction_realization(inspection, extension, request, mechanisms)
-        })
-        .transpose()?;
     let projected_inspection = projection.map(|(target, _)| {
         let target = target.clone();
         let target = if prediction_extension.is_some() {
@@ -1061,31 +1110,9 @@ where
             if matches!(media, oi_kit_inference_runtime::MediaLoadRequest::Disabled) {
                 return Err(PreparationSelectionError::MediaDisabledForComposite);
             }
-            let request = oi_kit_inference_runtime::ProcessorSelectionRequest::new(
-                requirements
-                    .modalities()
-                    .iter()
-                    .map(oi_kit_inference_runtime::ModalityProcessorRequirements::modality),
-            )
-            .with_prepared_tensors(true)
-            .with_projected_modalities(
-                requirements
-                    .modalities()
-                    .iter()
-                    .filter(|requirement| requirement.projected_embeddings())
-                    .map(oi_kit_inference_runtime::ModalityProcessorRequirements::modality),
-            )
-            .with_available_raw_media(
-                inspection.architecture_plan().has_processor()
-                    && (policy.topology().is_none_or(ParallelTopology::is_replicated)
-                        // Each rank prepares the same Pixtral grid and token layout.
-                        // Only the owning stages run the vision modules.
-                        || inspection.architecture_plan().nemotron_labs_diffusion()
-                            .is_some_and(|processor| processor.causal)),
-            );
             oi_kit_inference_runtime::select_processor_execution(
                 &requirements,
-                &request,
+                &default_processor_request(inspection.architecture_plan(), policy, &requirements),
                 &mechanisms.processor_capabilities(),
             )
             .map_err(Into::into)
@@ -1093,15 +1120,116 @@ where
         .transpose()
 }
 
-fn select_embedded_prediction_realization<P>(
+/// The processor request of ordinary loading: every declared modality as
+/// prepared tensors, projected embeddings where admitted, and raw media
+/// where the artifact carries a processor.
+fn default_processor_request(
+    plan: &ArtifactArchitecturePlan,
+    policy: &oi_kit_inference_core::PreparationPolicy,
+    requirements: &oi_kit_inference_runtime::ProcessorExecutionRequirements,
+) -> oi_kit_inference_runtime::ProcessorSelectionRequest {
+    oi_kit_inference_runtime::ProcessorSelectionRequest::new(
+        requirements
+            .modalities()
+            .iter()
+            .map(oi_kit_inference_runtime::ModalityProcessorRequirements::modality),
+    )
+    .with_prepared_tensors(true)
+    .with_projected_modalities(
+        requirements
+            .modalities()
+            .iter()
+            .filter(|requirement| requirement.projected_embeddings())
+            .map(oi_kit_inference_runtime::ModalityProcessorRequirements::modality),
+    )
+    .with_available_raw_media(
+        plan.has_processor()
+            && (policy.topology().is_none_or(ParallelTopology::is_replicated)
+                // Each rank prepares the same Pixtral grid and token layout.
+                // Only the owning stages run the vision modules.
+                || plan
+                    .nemotron_labs_diffusion()
+                    .is_some_and(|processor| processor.causal)),
+    )
+}
+
+/// Chooses the text view of an artifact whose media components are optional,
+/// from media intent and backend facts, before admission and execution
+/// selection.
+///
+/// `None` keeps the complete artifact: media was selected, or the artifact
+/// has no text view and ordinary selection reports its own result.
+fn select_media_view(
+    inspection: &ArtifactInspection<ArtifactArchitecturePlan>,
+    policy: &oi_kit_inference_core::PreparationPolicy,
+    media: &oi_kit_inference_runtime::MediaLoadRequest,
+    mechanisms: &impl PreparationMechanismProvider,
+) -> Result<
+    Option<(
+        ArtifactInspection<ArtifactArchitecturePlan>,
+        crate::selected_execution::OmittedMedia,
+    )>,
+    PreparationSelectionError,
+> {
+    let plan = inspection.architecture_plan();
+    let projection = plan.text_only_projection_ref();
+    if matches!(projection, Ok(None)) {
+        return Ok(None);
+    }
+    let Some(requirements) = composite_processor_execution_requirements(plan)
+        .map_err(PreparationSelectionError::ProcessorRequirements)?
+    else {
+        return Ok(None);
+    };
+    let oi_kit_inference_runtime::OptionalMediaSelection::TextOnly(reason) =
+        oi_kit_inference_runtime::select_optional_media(
+            media,
+            &requirements,
+            &default_processor_request(plan, policy, &requirements),
+            &mechanisms.processor_capabilities(),
+        )
+    else {
+        return Ok(None);
+    };
+    let view = projection
+        .map_err(PreparationSelectionError::MediaProjection)?
+        .expect("an absent text view returned above");
+    let omitted = crate::selected_execution::OmittedMedia {
+        reason,
+        source_bytes: unread_source_bytes(inspection, view),
+    };
+    Ok(Some((
+        inspection.clone().map_architecture_plan(|_| view.clone()),
+        omitted,
+    )))
+}
+
+/// Stored bytes of the admitted sources that `view` does not claim.
+fn unread_source_bytes(
+    inspection: &ArtifactInspection<ArtifactArchitecturePlan>,
+    view: &ArtifactArchitecturePlan,
+) -> Option<u64> {
+    let resolution = |plan: &ArtifactArchitecturePlan| {
+        plan.safetensors_architecture()
+            .and_then(|plan| plan.checkpoint_resolution())
+            .map(|resolution| resolution.source_keys().clone())
+    };
+    let complete = resolution(inspection.architecture_plan())?;
+    let claimed = resolution(view)?;
+    inspection
+        .tensors()
+        .descriptors()
+        .filter(|tensor| complete.contains(&tensor.name) && !claimed.contains(&tensor.name))
+        .try_fold(0_u64, |bytes, tensor| {
+            bytes.checked_add(tensor.storage.as_ref()?.length)
+        })
+}
+
+fn embedded_prediction_contract(
     inspection: &ArtifactInspection<ArtifactArchitecturePlan>,
     extension: &PredictionExtensionPlan,
     request: &NormalizedLoadRequest,
-    mechanisms: &P,
-) -> Result<oi_kit_inference_runtime::SelectedSpeculativeRealization, PreparationSelectionError>
-where
-    P: PreparationMechanismProvider,
-{
+) -> Result<crate::prediction_extension::EmbeddedSpeculativeContract, PreparationSelectionError> {
     let identity = |value: String| {
         oi_kit_inference_runtime::SpeculativeIdentity::new(value).map_err(prediction_error)
     };
@@ -1155,7 +1283,7 @@ where
         }
         format => return Err(PreparationSelectionError::MissingArchitecturePlan { format }),
     };
-    let contract = embedded_speculative_contract(
+    embedded_speculative_contract(
         extension,
         EmbeddedSpeculativeContractRequest::new(
             identity(format!("target/{:?}", extension.kind()))?,
@@ -1168,13 +1296,7 @@ where
             maximum_draft_tokens,
         ),
     )
-    .map_err(|error| PreparationSelectionError::Prediction(error.into()))?;
-    oi_kit_inference_runtime::select_speculative_realization(
-        contract.requirements(),
-        &contract.selection_request(oi_kit_inference_runtime::SpeculativePlacementRequest::Single),
-        &mechanisms.speculative_capabilities(),
-    )
-    .map_err(Into::into)
+    .map_err(|error| PreparationSelectionError::Prediction(error.into()))
 }
 
 fn positive_bound(

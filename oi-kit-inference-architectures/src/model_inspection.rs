@@ -530,6 +530,9 @@ fn inspect_projected_model<P: PreparationMechanismProvider>(
 
     match select_cached_preparation(&inspection, request, mechanisms) {
         Ok(mut preparation) => {
+            // `capabilities` were derived from the admitted artifact above, so
+            // the report keeps its modalities when the selection retains a
+            // text view in place of the complete plan.
             if let Some(architecture) = preparation.retained_architecture() {
                 *inspection.architecture_plan_mut() = architecture.clone();
             }
@@ -563,8 +566,12 @@ fn inspect_projected_model<P: PreparationMechanismProvider>(
                         .unwrap_or_else(|| capabilities.input_modalities())
                 },
                 draft_layers.or(capabilities.embedded_draft_layers()),
-                safetensors_processor(&inspection, media),
+                safetensors_processor(&inspection, media)
+                    .filter(|_| preparation.omitted_media().is_none()),
             );
+            if let Some(omitted) = preparation.omitted_media() {
+                record_text_view(&mut report, omitted.reason);
+            }
             report.resources.embedded_draft_capacity = oi_kit_inference_core::Observed::exact(
                 embedded_capacity,
                 "normalized architecture prediction contract",
@@ -850,6 +857,30 @@ fn safetensors_processor(
 ) -> Option<(bool, MediaFeatureAvailability)> {
     (inspection.format() == ArtifactFormat::SafeTensors)
         .then(|| (inspection.architecture_plan().has_processor(), media))
+}
+
+/// The artifact's modalities stay in the report; the session prepares text only.
+fn record_text_view(
+    report: &mut ModelInspectionReport,
+    reason: oi_kit_inference_runtime::TextOnlyReason,
+) {
+    let (readiness, detail) = match reason {
+        oi_kit_inference_runtime::TextOnlyReason::Disabled => (
+            InspectionReadiness::NotApplicable,
+            "media execution is disabled; the session uses the artifact's text model only",
+        ),
+        _ => (
+            InspectionReadiness::Unsupported,
+            "the backend reports no media preparation mechanism; the session uses the artifact's text model only",
+        ),
+    };
+    report.multimodal = readiness;
+    report.issue(
+        InspectionIssueCode::MissingProcessor,
+        InspectionSeverity::Info,
+        detail,
+        None,
+    );
 }
 
 fn record_media(

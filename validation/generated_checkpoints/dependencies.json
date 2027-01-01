@@ -1068,6 +1068,10 @@
       "tags": []
     },
     {
+      "path": "oi-kit-inference/tests/metadata_forecast/optional_media.rs",
+      "tags": []
+    },
+    {
       "prefix": "oi-kit-inference-runtime/src/",
       "all": true
     },
@@ -1475,7 +1479,8 @@
       "prefix": "oi-kit-inference-architectures/src/qwen/vision/",
       "tags": [
         "qwen-vision",
-        "qwen4-exp-checkpoint"
+        "qwen4-exp-checkpoint",
+        "optional-media-text"
       ]
     },
     {
@@ -1844,7 +1849,8 @@
         "inkling2-checkpoint",
         "gemma4-checkpoint",
         "lfm3-vision",
-        "qwen-vision"
+        "qwen-vision",
+        "optional-media-text"
       ]
     },
     {

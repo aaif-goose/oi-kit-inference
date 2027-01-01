@@ -281,6 +281,37 @@ both hard limits, even if all its routes select distinct experts.
 Decode remains one routed bank. Exact routing never substitutes a different
 expert when the requested one is unavailable.
 
+## Optional media components
+
+Composite Qwen3.5 and Qwen3.8 SafeTensors releases (dense and routed, BF16 and
+block-FP8) contain a vision tower beside an independently usable text model.
+Cold selection chooses between them from `MediaLoadRequest` and the backend's
+processor facts before admission and execution selection:
+
+| Media request | Backend reports the default media preparation | Backend lacks it |
+|---|---|---|
+| `ArchitectureDefault` | vision tower and processor | text model |
+| `Disabled` | text model | text model |
+| `Required(..)` | typed error, never the text model | typed error, never the text model |
+
+`Required` media for these releases reports `MediaPreparationRequired`. The
+architecture default falls back to text only when every reason its ordinary
+processor request cannot be realized is a missing backend fact; a request the
+architecture itself cannot satisfy is reported as an error. The text model is
+read in place from the original shards: the selected plan claims no vision
+tensor, so vision tensors are never leased as sources, materialized or counted
+in memory forecasts, also under host-layerwise and disk-streamed residency.
+Embedded MTP layers stay available to the text model.
+
+Inspection reports the artifact's image and video modalities in
+`expected_modalities`. A text-only session reports `multimodal` as
+`NotApplicable` for disabled media or `Unsupported` for missing backend
+mechanisms, together with one informational `MissingProcessor` issue naming
+the reason. Execution plans carry no media request and always use the
+architecture default. Other composite families and GGUF media projectors keep
+their existing media selection. MLX-VLM conversions of these releases select
+the same text model, without a generated acceptance case.
+
 ## Independent media sources
 
 An artifact's admitted tower and processor coverage determines its usable input

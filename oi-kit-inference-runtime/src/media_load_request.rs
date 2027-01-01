@@ -6,9 +6,17 @@ use oi_kit_inference_core::InputModality;
 #[derive(Debug, Clone, Default, Eq, PartialEq)]
 pub enum MediaLoadRequest {
     /// Use the architecture's ordinary input preparation for retained artifacts.
+    ///
+    /// Where an architecture declares its media components optional, a
+    /// backend that reports no mechanism for that preparation receives the
+    /// independently usable text model instead (see
+    /// [`crate::select_optional_media`]).
     #[default]
     ArchitectureDefault,
     /// Prepare text-only execution, without an encoder or media processor.
+    ///
+    /// Architectures without a text-only form of a composite artifact reject
+    /// this request.
     Disabled,
     /// Require the exact input representations supplied here.
     Required(MediaExecutionPolicy),

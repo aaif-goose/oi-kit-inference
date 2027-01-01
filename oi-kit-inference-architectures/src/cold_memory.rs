@@ -395,7 +395,18 @@ impl ColdParameterMemory {
         let sources = if lease_only || bounded {
             MemoryBytes::exact(0)
         } else {
-            observed_bytes(&resources.stored_tensor_bytes)
+            // A selected text view never reads the media sources of its artifact.
+            match (
+                &resources.stored_tensor_bytes,
+                selected
+                    .omitted_media()
+                    .and_then(|omitted| omitted.source_bytes),
+            ) {
+                (Observed::Available { value, .. }, Some(unread)) => {
+                    MemoryBytes::exact(value.saturating_sub(unread))
+                }
+                (stored, _) => observed_bytes(stored),
+            }
         };
         let scratch = match &execution.materialization_workspace {
             Observed::Available { value, .. } if bounded => MemoryBytes::estimated(

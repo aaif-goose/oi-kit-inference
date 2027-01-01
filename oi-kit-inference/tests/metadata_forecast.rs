@@ -139,6 +139,14 @@ fn safetensors_fixture_with_config(
     split: bool,
     config: serde_json::Value,
 ) -> (tempfile::TempDir, ArtifactMetadata) {
+    safetensors_fixture_with_names(split, config, |tensor| tensor.key.clone())
+}
+/// Writes each admitted tensor under the physical name chosen by `physical`.
+fn safetensors_fixture_with_names(
+    split: bool,
+    config: serde_json::Value,
+    physical: impl Fn(&oi_kit_inference_checkpoint::schema::SafetensorsTensorConstraint) -> String,
+) -> (tempfile::TempDir, ArtifactMetadata) {
     let root = tempfile::tempdir().unwrap();
     let resolved = oi_kit_inference_architectures::configuration::MODEL_CONFIGURATIONS
         .resolve_safetensors(&config)
@@ -183,8 +191,9 @@ fn safetensors_fixture_with_config(
                 "F32"
             };
             let size = tensor.shape.iter().product::<usize>() * 4;
-            header.insert(tensor.key.clone(), serde_json::json!({"dtype":dtype, "shape":tensor.shape,"data_offsets":[offset,offset+size]}));
-            weight_map.insert(tensor.key.clone(), member.clone());
+            let name = physical(tensor);
+            header.insert(name.clone(), serde_json::json!({"dtype":dtype, "shape":tensor.shape,"data_offsets":[offset,offset+size]}));
+            weight_map.insert(name, member.clone());
             offset += size;
         }
         let json = serde_json::to_vec(&header).unwrap();
@@ -710,6 +719,9 @@ mod qwen4_residency;
 
 #[path = "metadata_forecast/automatic.rs"]
 mod automatic;
+
+#[path = "metadata_forecast/optional_media.rs"]
+mod optional_media;
 
 /// The cold facts above plus those qwen4exp preparation reads: an F32 state
 /// representation, addressable table rows and every speculative mechanism.

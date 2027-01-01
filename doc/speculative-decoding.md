@@ -110,7 +110,16 @@ Qwen3.5 variants. DeepSeek-V4 SafeTensors checkpoints support both ordinary
 embedded MTP heads and fused DSpark draft blocks, including architecture-owned
 draft-cache transactions in each live lane. A base `deepseek4` GGUF contains target weights only;
 its metadata may describe omitted companion prediction weights but does not
-advertise an embedded-draft capability. The usable proposal depth is capped by
+advertise an embedded-draft capability. A direct load with the default
+`DraftingLoadRequest::ArchitectureDefault` installs an admitted embedded head
+of Qwen3.5/Qwen3-Next, DeepSeek-V3/R1, GLM-4.7-Flash, DeepSeek-V4, Inkling or
+Nemotron-H only when the backend reports every speculative mechanism the head
+requires; otherwise it prepares the target alone, as `Disabled` would. This
+changes only direct default loads on backends that lack such a mechanism, for
+example ROCm, which reports none. Qwen4 never installs its head by default.
+`DraftingLoadRequest::Embedded` never falls back and reports a typed
+speculative error on such a backend. Execution plans select drafting
+explicitly. The usable proposal depth is capped by
 the checkpoint's validated capability. For sequential MTP that capacity is the
 number of prediction layers, except that a one-layer Qwen4 head reuses its layer for up
 to three drafts. For a fused DSpark head it is

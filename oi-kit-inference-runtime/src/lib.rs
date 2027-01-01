@@ -293,10 +293,11 @@ pub use component::{
     ComponentSpec,
 };
 pub use composite::{
-    select_composite_realization, select_processor_execution, CompositeSelectionError,
-    MediaPrimitiveCapabilities, ModalityProcessorRequirements, ProcessorExecutionRequirements,
-    ProcessorPrimitive, ProcessorSelectionError, ProcessorSelectionRequest,
-    SelectedCompositeRealization, SelectedProcessorExecution,
+    select_composite_realization, select_optional_media, select_processor_execution,
+    CompositeSelectionError, MediaPrimitiveCapabilities, ModalityProcessorRequirements,
+    OptionalMediaSelection, ProcessorExecutionRequirements, ProcessorPrimitive,
+    ProcessorSelectionError, ProcessorSelectionRequest, SelectedCompositeRealization,
+    SelectedProcessorExecution, TextOnlyReason,
 };
 pub use decision::{
     FullyForcedTailDecision, PredictionDirective, SequentialDecision, SequentialDecisionBoundary,
@@ -567,7 +568,7 @@ pub use residency::{
 };
 pub use speculative::{RunSpeculativeGeneration, SpeculativeScheduler};
 pub use speculative_selection::{
-    select_and_prepare_speculative_realization,
+    missing_speculative_mechanisms, select_and_prepare_speculative_realization,
     select_and_prepare_speculative_realization_observed, select_speculative_realization,
     ConstructedSpeculativeResources, PreparedSpeculativeRealization, SelectedSpeculativeCompletion,
     SelectedSpeculativePlacement, SelectedSpeculativeRealization, SelectedSpeculativeSampling,
