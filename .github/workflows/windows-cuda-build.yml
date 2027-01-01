@@ -12,7 +12,7 @@ env:
 
 jobs:
   build:
-    name: CUDA 13.2.2 / cuDNN 9 / MSVC
+    name: CUDA 13.4.3 / cuDNN 9 / MSVC
     runs-on: windows-2022
     # A cold, serialized MLX CUDA build can exceed one hour on hosted runners.
     timeout-minutes: 120
@@ -37,18 +37,18 @@ jobs:
           popd
           call "%VSPATH%\VC\Auxiliary\Build\vcvarsall.bat" x64
           >>%GITHUB_ENV% set
-      - name: Install CUDA 13.2 components
+      - name: Install CUDA 13.4 components
         shell: powershell
         run: |
           $ErrorActionPreference = "Stop"
           $packages = @(
-            "cudart_13.2", "nvcc_13.2", "cublas_13.2", "cublas_dev_13.2", "cufft_13.2", "cufft_dev_13.2",
-            "cusolver_13.2", "cusolver_dev_13.2", "cusparse_13.2", "cusparse_dev_13.2", "nvrtc_13.2", "nvrtc_dev_13.2",
-            "crt_13.2", "nvvm_13.2", "nvptxcompiler_13.2", "tileiras_13.2", "nvjitlink_13.2"
+            "cudart_13.4", "nvcc_13.4", "cublas_13.4", "cublas_dev_13.4", "cufft_13.4", "cufft_dev_13.4",
+            "cusolver_13.4", "cusolver_dev_13.4", "cusparse_13.4", "cusparse_dev_13.4", "nvrtc_13.4", "nvrtc_dev_13.4",
+            "crt_13.4", "nvvm_13.4", "nvptxcompiler_13.4", "tileiras_13.4", "nvjitlink_13.4", "ctadvisor_13.4"
           )
           $webClient = New-Object System.Net.WebClient
-          $webClient.DownloadFile("https://developer.download.nvidia.com/compute/cuda/13.2.2/local_installers/cuda_13.2.2_windows.exe", "cuda-installer.exe")
-          if ((Get-FileHash -Algorithm SHA256 "cuda-installer.exe").Hash -ne "e2993402df252e74e7fde5f1d8a5a6a05f2049065f351663ae949a9cdf3ebace") {
+          $webClient.DownloadFile("https://developer.download.nvidia.com/compute/cuda/13.4.3/local_installers/cuda_13.4.3_windows_x86_64.exe", "cuda-installer.exe")
+          if ((Get-FileHash -Algorithm SHA256 "cuda-installer.exe").Hash -ne "35296d52a972c931a70cf8084120e3a0f0479de13f12527fcebfe8fbcaf5399c") {
             throw "Unexpected SHA-256 for cuda-installer.exe"
           }
           $arguments = "-s " + ($packages -join " ")
@@ -56,7 +56,7 @@ jobs:
           if ($process.ExitCode -ne 0) {
             throw "CUDA installer exited with code $($process.ExitCode)"
           }
-          $cudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.2"
+          $cudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4"
           if (-not (Test-Path "$cudaPath\bin\nvcc.exe")) {
             throw "nvcc.exe was not installed at $cudaPath\bin\nvcc.exe"
           }
@@ -86,11 +86,11 @@ jobs:
           cmake --version
           ninja --version
           Get-Command cl
-          if (-not ((nvcc --version) -match 'V13\.2\.86(?:,|$)')) { throw "CUDA 13.2.2 is required" }
+          if (-not ((nvcc --version) -match 'V13\.4\.92(?:,|$)')) { throw "CUDA 13.4.3 is required" }
       - uses: ./.github/actions/build-cache
         id: cache
         with:
-          variant: cuda13.2.2-cudnn9.28.1.4-sm75
+          variant: cuda13.4.3-cudnn9.28.1.4-sm75
       - name: Build the native CUDA library
         run: cargo build --locked -vv -j 1 -p safemlx-sys --no-default-features --features cuda
       - uses: ./.github/actions/save-native-cache
@@ -110,6 +110,6 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: windows-cuda-timings-13.2
+          name: windows-cuda-timings-13.4
           path: target/cargo-timings
           retention-days: 7
