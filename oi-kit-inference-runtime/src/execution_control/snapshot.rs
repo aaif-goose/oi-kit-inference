@@ -185,6 +185,28 @@ pub struct TextBranchRequest<'a> {
     pub continuation_growth_bytes: Option<u64>,
 }
 
+impl<'a> TextBranchRequest<'a> {
+    /// Requests a child with known storage bounds and no intervention override.
+    /// A captured source also requires explicit child capture limits before forking.
+    pub fn new(
+        session_id: &'a str,
+        max_predictions: u64,
+        host_bytes: u64,
+        continuation_growth_bytes: u64,
+    ) -> Self {
+        Self {
+            session_id,
+            max_predictions,
+            host_bytes: Some(host_bytes),
+            continuation_growth_bytes: Some(continuation_growth_bytes),
+            #[cfg(feature = "tensor-capture")]
+            capture_limits: None,
+            #[cfg(feature = "tensor-capture")]
+            intervention: None,
+        }
+    }
+}
+
 /// Independently prepared branch slot. Exchange is serial and moves the previous
 /// installed continuation into this slot; immutable weights stay in one runtime.
 pub struct TextContinuationBranch<

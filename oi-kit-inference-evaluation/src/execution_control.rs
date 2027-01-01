@@ -31,6 +31,23 @@ pub struct ContinuationFixtureLimits {
     pub capture: Option<CaptureLimits>,
 }
 
+impl ContinuationFixtureLimits {
+    fn branch_request<'a>(&self, session_id: &'a str, native_growth: u64) -> TextBranchRequest<'a> {
+        let request = TextBranchRequest::new(
+            session_id,
+            self.max_predictions,
+            self.host_bytes,
+            self.growth_bytes.checked_add(native_growth).unwrap(),
+        );
+        #[cfg(feature = "tensor-capture")]
+        let request = TextBranchRequest {
+            capture_limits: self.capture.clone(),
+            ..request
+        };
+        request
+    }
+}
+
 #[cfg(feature = "tensor-capture")]
 type ContinuationEvidence = Option<CapturedStep>;
 #[cfg(not(feature = "tensor-capture"))]
@@ -156,16 +173,7 @@ pub fn sampling_override_conformance<B, C, P, S>(
         .fork(
             &mut state.boundary(driver).unwrap(),
             &budget,
-            TextBranchRequest {
-                session_id: "conformance-sampling-child",
-                max_predictions: limits.max_predictions,
-                #[cfg(feature = "tensor-capture")]
-                capture_limits: limits.capture.clone(),
-                #[cfg(feature = "tensor-capture")]
-                intervention: None,
-                host_bytes: Some(limits.host_bytes),
-                continuation_growth_bytes: Some(limits.growth_bytes),
-            },
+            limits.branch_request("conformance-sampling-child", 0),
         )
         .unwrap();
     child.exchange(driver, state).unwrap();
@@ -260,16 +268,7 @@ pub fn forced_choice_conformance<B, C, P, S>(
         .fork(
             &mut state.boundary(driver).unwrap(),
             &budget,
-            TextBranchRequest {
-                session_id: "conformance-forced-child",
-                max_predictions: limits.max_predictions,
-                #[cfg(feature = "tensor-capture")]
-                capture_limits: limits.capture.clone(),
-                #[cfg(feature = "tensor-capture")]
-                intervention: None,
-                host_bytes: Some(limits.host_bytes),
-                continuation_growth_bytes: Some(limits.growth_bytes),
-            },
+            limits.branch_request("conformance-forced-child", 0),
         )
         .unwrap();
     child.exchange(driver, state).unwrap();
@@ -384,16 +383,7 @@ pub fn continuation_conformance<B, C, P, S>(
     let native_growth = saved
         .native_continuation_growth(driver.runtime(), limits.max_predictions)
         .unwrap();
-    let child = |session_id| TextBranchRequest {
-        session_id,
-        max_predictions: limits.max_predictions,
-        #[cfg(feature = "tensor-capture")]
-        capture_limits: limits.capture.clone(),
-        #[cfg(feature = "tensor-capture")]
-        intervention: None,
-        host_bytes: Some(limits.host_bytes),
-        continuation_growth_bytes: Some(limits.growth_bytes.checked_add(native_growth).unwrap()),
-    };
+    let child = |session_id| limits.branch_request(session_id, native_growth);
     let mut left = saved
         .fork(
             &mut state.boundary(driver).unwrap(),
