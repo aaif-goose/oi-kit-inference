@@ -14,8 +14,8 @@ jobs:
   build:
     name: CUDA 13.4.3 / cuDNN 9 / MSVC
     runs-on: windows-2022
-    # A cold, serialized MLX CUDA build can exceed one hour on hosted runners.
-    timeout-minutes: 120
+    # Allow for a cold, serialized MLX CUDA build and the downstream MSVC links.
+    timeout-minutes: 210
     env:
       CARGO_BUILD_JOBS: "1"
       CARGO_INCREMENTAL: "0"
