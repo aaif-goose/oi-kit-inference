@@ -13,4 +13,4 @@ for manifest in "$@"; do
     sha256sum --check "$inputs/$manifest"
 done
 sh "$inputs/install-ubuntu-packages.sh" --allow-downgrades "$packages"/*.deb
-/usr/local/cuda-13.2/bin/nvcc --version | grep -F 'V13.2.86'
+/usr/local/cuda-13.4/bin/nvcc --version | grep -F 'V13.4.92'

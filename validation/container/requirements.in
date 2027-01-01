@@ -1,4 +1,5 @@
-# Linux x86-64, CPython 3.12 and CUDA 13.2.2.
+# Linux x86-64, CPython 3.12 and CUDA 13.4.3.
+-c cuda-constraints.txt
 -r ../requirements-common.in
-torch @ https://download-r2.pytorch.org/whl/cu132/torch-2.16.0%2Bcu132-cp312-cp312-manylinux_2_28_x86_64.whl#sha256=1c5c9113f63258c0924db0dddaae8086df8e1bccfbec0bb1b8e67d14641f4872
-torchvision @ https://download-r2.pytorch.org/whl/cu132/torchvision-0.29.2%2Bcu132-py3-none-manylinux_2_28_x86_64.whl#sha256=9fd706c86025799e7dfec503513cd92f10081f3b99f1dd69994e2201406b8211
+torch @ https://download-r2.pytorch.org/whl/cu134/torch-2.16.0%2Bcu134-cp312-cp312-manylinux_2_28_x86_64.whl#sha256=2319092b8bd52381efb86dfdc763f1fb15569044900b4eceaa4ccfb11260a448
+torchvision @ https://download-r2.pytorch.org/whl/cu134/torchvision-0.29.2%2Bcu134-py3-none-manylinux_2_28_x86_64.whl#sha256=dcb34b1e60629f0d99a9f1cbce3abd61c519a52aad0483d6dfc16c0f551cf1e3

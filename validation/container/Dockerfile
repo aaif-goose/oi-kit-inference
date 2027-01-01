@@ -9,9 +9,9 @@ COPY --from=rust-toolchain /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-
 
 ENV DEBIAN_FRONTEND=noninteractive \
     SAFEMLX_CUDA_ARCHITECTURES="80;89;90" \
-    PATH=/usr/local/cuda-13.2/bin:${PATH} \
-    CMAKE_CUDA_COMPILER=/usr/local/cuda-13.2/bin/nvcc \
-    CUDAToolkit_ROOT=/usr/local/cuda-13.2
+    PATH=/usr/local/cuda-13.4/bin:${PATH} \
+    CMAKE_CUDA_COMPILER=/usr/local/cuda-13.4/bin/nvcc \
+    CUDAToolkit_ROOT=/usr/local/cuda-13.4
 
 RUN --mount=type=bind,source=validation/container,target=/inputs \
     sh /inputs/install-ubuntu-packages.sh ca-certificates curl build-essential git libblas-dev liblapack-dev liblapacke-dev ninja-build pkg-config python3-pip \
@@ -78,12 +78,12 @@ RUN --mount=type=bind,from=rust-toolchain,source=/usr/local/cargo/bin,target=/op
     fi
 
 # The Ubuntu 24.04 runtime supplies CPython 3.12. The locked PyTorch wheels
-# supply the CUDA 13.2 math libraries, cuDNN and NVRTC.
+# supply the CUDA 13.4 math libraries, cuDNN and NVRTC.
 FROM docker.io/library/ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
 
 ARG BUILD_DATE=unknown
 ARG VCS_REF=unknown
-ARG IMAGE_VERSION=cuda13.2.2-rust1.101.0-torch2.16.0-v1
+ARG IMAGE_VERSION=cuda13.4.3-rust1.101.0-torch2.16.0-v1
 
 LABEL org.opencontainers.image.title="oi-kit-inference CUDA checkpoint validation" \
       org.opencontainers.image.description="Pinned CUDA environment for oi-kit-inference checkpoint correctness and performance probes" \
@@ -121,7 +121,7 @@ ENV SAFEMLX_CUDA_ARCHITECTURES="80;89;90" \
 
 # MLX's CUDA backend compiles some execution plans with NVRTC on first use.
 # Keep the pinned toolkit headers available to those runtime compilations.
-COPY --from=checkpoint-probe-builder /usr/local/cuda-13.2/targets/x86_64-linux/include /usr/local/cuda/include
+COPY --from=checkpoint-probe-builder /usr/local/cuda-13.4/targets/x86_64-linux/include /usr/local/cuda/include
 COPY --from=checkpoint-probe-builder /usr/local/include /usr/local/include
 COPY --from=checkpoint-probe-builder /usr/local/bin/checkpoint_probe /usr/local/bin/checkpoint_probe
 COPY --from=checkpoint-probe-builder /usr/local/bin/oi-kit-inference-parity /usr/local/bin/oi-kit-inference-parity
@@ -149,7 +149,7 @@ RUN set -eux; \
     rm /tmp/checkpoint-probe.ldd; \
     python -m unittest validation.test_checkpoint_validation -q; \
     python -m unittest discover -s /opt/oi-kit-inference/validation -p 'test_projection_baseline.py' -q; \
-    python -c 'import torch, torchvision, transformers; assert torch.__version__ == "2.16.0+cu132"; assert torchvision.__version__ == "0.29.2+cu132"; assert torch.version.cuda == "13.2"; assert transformers.__version__ == "5.27.1"'
+    python -c 'import torch, torchvision, transformers; assert torch.__version__ == "2.16.0+cu134"; assert torchvision.__version__ == "0.29.2+cu134"; assert torch.version.cuda == "13.4"; assert transformers.__version__ == "5.27.1"'
 
 WORKDIR /workspace
 CMD ["/bin/bash"]

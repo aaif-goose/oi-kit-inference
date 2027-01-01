@@ -97,7 +97,7 @@ their `openblas` subdirectories. Explicit `BLAS_INCLUDE_DIRS`,
 ## Linux CUDA
 
 The `cuda` feature requires an x86-64 NVIDIA GPU with compute capability 7.5 or
-newer, the CUDA 13.2.2 toolkit, and cuDNN 9 development files.
+newer, the CUDA 13.4.3 toolkit, and cuDNN 9 development files.
 Install the toolkit and cuDNN according to NVIDIA's packages for the host, then
 build:
 
@@ -136,7 +136,8 @@ toolkit discovery.
 `MLX_CUDA_JIT_INCLUDE_DIRS` adds include directories ahead of automatic
 discovery (colon-separated on Linux, semicolon-separated on Windows).
 
-NCCL is opt-in because it adds native link requirements. Enable `nccl` and use
+NCCL is opt-in because it adds native link requirements. Linux CI links
+against NCCL 2.32.3 for CUDA 13.4. Enable `nccl` and use
 `NCCL_ROOT_DIR`, `NCCL_INCLUDE_DIR`, or `NCCL_LIB_DIR` when discovery needs
 help:
 
