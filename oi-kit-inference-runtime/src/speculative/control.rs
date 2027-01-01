@@ -52,19 +52,29 @@ pub struct ControlledSpeculativeActivation {
     pub activation: oi_kit_inference_core::speculative::SpeculativeActivationCapture,
 }
 
-impl Default for ControlledSpeculativeOptions {
-    fn default() -> Self {
+impl ControlledSpeculativeOptions {
+    /// Sets trace and snapshot limits without requesting speculative capture.
+    pub fn new(trace_limits: TraceLimits, snapshots: Option<SnapshotLimits>) -> Self {
         Self {
-            trace_limits: TraceLimits {
-                per_record_bytes: 1 << 20,
-                total_bytes: 64 << 20,
-            },
-            snapshots: None,
+            trace_limits,
+            snapshots,
             #[cfg(feature = "tensor-capture")]
             capture: None,
             #[cfg(feature = "tensor-capture")]
             activations: None,
         }
+    }
+}
+
+impl Default for ControlledSpeculativeOptions {
+    fn default() -> Self {
+        Self::new(
+            TraceLimits {
+                per_record_bytes: 1 << 20,
+                total_bytes: 64 << 20,
+            },
+            None,
+        )
     }
 }
 

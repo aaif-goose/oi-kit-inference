@@ -190,20 +190,18 @@ impl<
             .intervention
             .as_ref()
             .map(|plan| plan.schema_version);
+        let request = TextBranchRequest::new(&session_id, max_predictions, host, growth);
+        #[cfg(feature = "tensor-capture")]
+        let request = TextBranchRequest {
+            capture_limits: options.capture_limits,
+            intervention: options.intervention,
+            ..request
+        };
         let (continuation, (pipeline, cursor, mut delivery, lineage)) =
             snapshot.continuation.fork_with(
                 &mut self.state.boundary(&mut self.driver)?,
                 &budget,
-                TextBranchRequest {
-                    session_id: &session_id,
-                    max_predictions,
-                    #[cfg(feature = "tensor-capture")]
-                    capture_limits: options.capture_limits,
-                    #[cfg(feature = "tensor-capture")]
-                    intervention: options.intervention,
-                    host_bytes: Some(host),
-                    continuation_growth_bytes: Some(growth),
-                },
+                request,
                 |runtime, generation| {
                     let sampling_before = B::sampling_control_facts(generation);
                     if let Some(request) = options.sampling {
