@@ -164,6 +164,26 @@ pub enum TextSnapshotError<E: std::error::Error + 'static> {
     Unsupported(&'static str),
 }
 
+impl<E: std::error::Error + 'static> TextSnapshotError<E> {
+    /// Converts the backend error while preserving typed admission and control failures.
+    pub fn map_backend<F: std::error::Error + 'static>(
+        self,
+        map: impl FnOnce(E) -> F,
+    ) -> TextSnapshotError<F> {
+        match self {
+            Self::Host(reason) => TextSnapshotError::Host(reason),
+            Self::Controller(reason) => TextSnapshotError::Controller(reason),
+            Self::Backend(error) => TextSnapshotError::Backend(map(error)),
+            #[cfg(feature = "tensor-capture")]
+            Self::Capture(error) => TextSnapshotError::Capture(error),
+            Self::Control(error) => TextSnapshotError::Control(error),
+            Self::IncompatibleRun => TextSnapshotError::IncompatibleRun,
+            Self::InconsistentState => TextSnapshotError::InconsistentState,
+            Self::Unsupported(reason) => TextSnapshotError::Unsupported(reason),
+        }
+    }
+}
+
 /// Explicit child admission and logical storage bounds. Future model/host growth
 /// must be priced by the owning composition before creating a runnable branch.
 pub struct TextBranchRequest<'a> {

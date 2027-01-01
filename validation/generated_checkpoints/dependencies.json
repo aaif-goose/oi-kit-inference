@@ -573,11 +573,7 @@
       "all": true
     },
     {
-      "path": "oi-kit-inference/src/api/control/branch.rs",
-      "all": true
-    },
-    {
-      "path": "oi-kit-inference/src/api/control/snapshot.rs",
+      "prefix": "oi-kit-inference/src/api/control/",
       "all": true
     },
     {

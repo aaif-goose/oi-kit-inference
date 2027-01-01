@@ -13,7 +13,9 @@ use oi_kit_inference_core::{
     DraftingPlan, GenerationOutput, RealizedDrafting, SemanticEvent, SpeculativeDraft,
     SpeculativeStats,
 };
-use oi_kit_inference_runtime::speculative::prompt_cache::SpeculativePromptCache;
+use oi_kit_inference_runtime::speculative::{
+    prompt_cache::SpeculativePromptCache, ControlledSpeculativeOptions,
+};
 use std::{
     borrow::{Borrow, BorrowMut},
     marker::PhantomData,
@@ -1201,17 +1203,18 @@ where
                 |error| SessionControlError::Generation(PreparedChatError::Backend(error)),
             );
         }
+        let speculative =
+            ControlledSpeculativeOptions::new(options.trace_limits, options.speculative_snapshots);
+        #[cfg(feature = "tensor-capture")]
+        let speculative = ControlledSpeculativeOptions {
+            capture: options.speculative_capture,
+            activations: options.speculative_activations,
+            ..speculative
+        };
         let mut caller_failure = None;
         let result = model.with_controlled_speculative(
             with_source(request, self.reborrow(), limits, started, prefix_cache),
-            oi_kit_inference_runtime::speculative::ControlledSpeculativeOptions {
-                trace_limits: options.trace_limits,
-                #[cfg(feature = "tensor-capture")]
-                capture: options.speculative_capture,
-                #[cfg(feature = "tensor-capture")]
-                activations: options.speculative_activations,
-                snapshots: options.speculative_snapshots,
-            },
+            speculative,
             |session| match drive(&mut GenerationControl::Speculative(session)) {
                 Ok(()) => Ok(()),
                 Err(error) => {

@@ -137,18 +137,7 @@ impl<E: std::error::Error + Send + Sync + 'static>
     for ControlledGenerationError
 {
     fn from(error: oi_kit_inference_runtime::execution_control::TextSnapshotError<E>) -> Self {
-        use oi_kit_inference_runtime::execution_control::TextSnapshotError as S;
-        Self::Snapshot(match error {
-            S::Host(reason) => S::Host(reason),
-            S::Controller(reason) => S::Controller(reason),
-            S::Backend(error) => S::Backend(BackendFailure::from_error(error)),
-            #[cfg(feature = "tensor-capture")]
-            S::Capture(error) => S::Capture(error),
-            S::Control(error) => S::Control(error),
-            S::IncompatibleRun => S::IncompatibleRun,
-            S::InconsistentState => S::InconsistentState,
-            S::Unsupported(reason) => S::Unsupported(reason),
-        })
+        Self::Snapshot(error.map_backend(BackendFailure::from_error))
     }
 }
 
