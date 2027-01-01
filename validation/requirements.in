@@ -1,2 +1,3 @@
+-c cuda-constraints.txt
 -r requirements-common.in
 torch==2.16.0

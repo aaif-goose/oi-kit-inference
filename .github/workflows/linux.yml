@@ -124,9 +124,9 @@ jobs:
     env:
       CARGO_INCREMENTAL: "0"
       SAFEMLX_CUDA_ARCHITECTURES: "80"
-      CUDA_HOME: /usr/local/cuda-13.2
-      CUDAToolkit_ROOT: /usr/local/cuda-13.2
-      CMAKE_CUDA_COMPILER: /usr/local/cuda-13.2/bin/nvcc
+      CUDA_HOME: /usr/local/cuda-13.4
+      CUDAToolkit_ROOT: /usr/local/cuda-13.4
+      CMAKE_CUDA_COMPILER: /usr/local/cuda-13.4/bin/nvcc
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
@@ -136,17 +136,17 @@ jobs:
       - name: Select the installed MSRV
         shell: bash
         run: echo "RUSTUP_TOOLCHAIN=${{ steps.msrv-toolchain.outputs.name }}" >> "$GITHUB_ENV"
-      - name: Install CUDA 13.2.2, cuDNN and NCCL build dependencies
+      - name: Install CUDA 13.4.3, cuDNN and NCCL build dependencies
         run: |
           sudo sh validation/container/install-ubuntu-packages.sh libblas-dev liblapack-dev liblapacke-dev
           sudo sh validation/container/install-nvidia-packages.sh cuda-jammy-amd64.sha256 nccl-jammy-amd64.sha256
           python3 -m pip install --user --require-hashes --only-binary=:all: -r validation/container/cmake.txt
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          echo "/usr/local/cuda-13.2/bin" >> "$GITHUB_PATH"
+          echo "/usr/local/cuda-13.4/bin" >> "$GITHUB_PATH"
       - uses: ./.github/actions/build-cache
         id: cache
         with:
-          variant: cuda13.2.2-cudnn9.28.1.4-nccl2.30.4-sm80
+          variant: cuda13.4.3-cudnn9.28.1.4-nccl2.32.3-sm80
       - name: Build the native CUDA library
         run: cargo build --locked -vv -j 1 -p safemlx-sys --no-default-features --features nccl
       - uses: ./.github/actions/save-native-cache
@@ -195,7 +195,7 @@ jobs:
         run: rustup toolchain install
       - name: Check the GPU host toolkit
         run: |
-          nvcc --version | grep -F 'V13.2.86'
+          nvcc --version | grep -F 'V13.4.92'
           # LiquidCodec uses PyTorch's non-MKL CPU transform on x86-64.
           clang++ --version
       - name: Run CUDA device smoke test
