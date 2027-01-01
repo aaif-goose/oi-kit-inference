@@ -124,8 +124,8 @@ else()
       URL_HASH SHA256=bf3eef8b07394a40f73a510f6ce1d1deb11de253c5cff46a71adc9ab6fee3b00
       EXCLUDE_FROM_ALL)
     FetchContent_Declare(
-      cutlass URL "https://codeload.github.com/NVIDIA/cutlass/tar.gz/da5e086dab31d63815acafdac9a9c5893b1c69e2"
-      URL_HASH SHA256=7f735e3e8cf03ef3d898edf7a7329f92b5cf7bc5bb9049a0299f524d43d37919
+      cutlass URL "https://codeload.github.com/NVIDIA/cutlass/tar.gz/655a0b9c24b365acb530a28cc9e90e7c67f61c7b"
+      URL_HASH SHA256=ec1111d5438d16cace2a5253bcacecd9c52c3857759e52ce6caaad897556fec7
       SOURCE_SUBDIR include EXCLUDE_FROM_ALL)
   endif()
   safemlx_declare_patched(
