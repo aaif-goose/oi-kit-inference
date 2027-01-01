@@ -961,7 +961,9 @@ parallelizes across processes sharing the disk cache.
   variance, `max_sum_exp` the row maximum and the sum of `exp(x - max)`
   (the state of an online softmax), and `softmax`, `log_softmax` and
   `softmax_into` normalize along one axis. A reduction destination must
-  not overlap the input; softmax may write in place.
+  not overlap the input; softmax may write in place. Every instantiation
+  the reductions can launch is listed by `ReduceKernel::catalogue`, part
+  of `kernels::shipped_sources`.
 - **Accumulation.** F16, BF16 and F32 accumulate in `float` and F64 in
   `double`, with one rounding into the output dtype. `MeanSquare`,
   moments and `max_sum_exp` output the accumulator dtype
