@@ -83,7 +83,7 @@ jobs:
 
   cuda-msvc:
     if: inputs.full
-    name: CUDA 13.2.2
+    name: CUDA 13.4.3
     uses: ./.github/workflows/windows-cuda-build.yml
 
   cuda-gpu-runtime:
@@ -99,7 +99,7 @@ jobs:
       - name: Record GPU and toolkit versions
         run: |
           nvidia-smi
-          if (-not ((nvcc --version) -match 'V13\.2\.86(?:,|$)')) { throw "CUDA 13.2.2 is required" }
+          if (-not ((nvcc --version) -match 'V13\.4\.92(?:,|$)')) { throw "CUDA 13.4.3 is required" }
       - name: Test the pure-Rust GGUF backend
         if: inputs.full
         run: cargo test --locked --release -p oi-kit-inference-gguf

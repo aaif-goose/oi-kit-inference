@@ -151,12 +151,12 @@ Native Windows uses the Rust MSVC target. CPU builds require Visual Studio 2022
 Build Tools with Desktop development with C++, Git, CMake 3.25 or newer, and
 Ninja.
 
-CUDA builds additionally require CUDA 13.2.2 and the matching cuDNN 9
+CUDA builds additionally require CUDA 13.4.3 and the matching cuDNN 9
 development archive. From a Visual Studio x64 developer PowerShell, point the
 build at the installations:
 
 ```powershell
-$env:CUDA_PATH = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.2"
+$env:CUDA_PATH = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4"
 $env:CUDAToolkit_ROOT = $env:CUDA_PATH
 $env:CMAKE_CUDA_COMPILER = "$env:CUDA_PATH\bin\nvcc.exe"
 $env:CUDNN_INCLUDE_PATH = "C:\tools\cudnn\include"
