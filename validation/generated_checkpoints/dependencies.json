@@ -1024,6 +1024,18 @@
       "all": true
     },
     {
+      "path": "validation/container/cuda-jammy-amd64.sha256",
+      "all": true
+    },
+    {
+      "path": "validation/container/nccl-jammy-amd64.sha256",
+      "all": true
+    },
+    {
+      "path": "validation/container/install-nvidia-packages.sh",
+      "all": true
+    },
+    {
       "path": "validation/container/install-ubuntu-packages.sh",
       "all": true
     },
