@@ -19,7 +19,7 @@ shieldstral = [
     "gguf==0.19.0",
     "mistral-common[image]==1.13.1",
 ]
-prefill = ["torch==2.14.0", "transformers==5.17.0"]
+prefill = ["torch==2.16.0", "transformers==5.27.1"]
 qwen35-mlx = ["mlx-lm==0.31.3", "mlx==0.32.2", "transformers==5.17.0"]
 diffusion-gemma = [
     "torch==2.14.1",
@@ -37,6 +37,7 @@ inkling = [
 inkling-dspark = [
     "mlx==0.32.4",
     "gguf==0.19.0",
+    "huggingface-hub==2.4.0",
     "mlx-vlm @ https://github.com/Neywa-Labs/mlx-vlm/archive/111ac668078e017c9db1eb3936f4d7a6e0a88f89.zip",
     "torch==2.13.0",
     "torchvision==0.28.0",

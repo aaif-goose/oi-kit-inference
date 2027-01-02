@@ -59,25 +59,23 @@ measurements remain a device-validation gap; no wall-clock latency guarantee is
 inferred from chunk size. Released BF16/quantized numerical tolerances are not
 inferred from this F32 comparison.
 
-
 ## Released measurements
 
-The pinned F32 comparison passes on macOS Metal with PyTorch 2.14.0 and
-Transformers 5.17.0. Maximum absolute errors over all four full-vocabulary
-predictions are `0.00030612946`, `0.00015425682`, `0.00014543533` and
-`0.0001308918` for chunks 1, 2, 4 and 128 respectively.
+The macOS Metal run passes against the CPU F32 reference with Python 3.12.16,
+PyTorch 2.16.0 and Transformers 5.27.1. Maximum absolute errors over all four
+full-vocabulary predictions are `0.0002975464`, `0.00015330315`, `0.00014281273`
+and `0.00010085106` for chunks 1, 2, 4 and 128 respectively.
 
 | Prompt positions | Unchunked additional active peak | 32-token additional active peak | Greedy output parity |
 | --- | ---: | ---: | --- |
-| 128 | 250,078,512 bytes | 76,160,052 bytes | identical four tokens |
-| 1,024 | 399,556,888 bytes | 183,888,136 bytes | identical four tokens |
+| 128 | 214,015,180 bytes | 64,362,860 bytes | identical four tokens |
+| 1,024 | 332,456,216 bytes | 130,970,264 bytes | identical four tokens |
 
 These include four generated tokens, use the existing allocator/retention defaults,
 and exclude already-loaded model parameters by subtracting the pre-run active
 baseline. They are allocator observations for this workload, not process-RSS limits
 or predictions for other devices. The 1,024-token case reduces additional peak
-active memory by approximately 54%. The released test completes in 4.60 seconds.
-
+active memory by approximately 61%. The released test completes in 5.30 seconds.
 
 The prefill matrix preserves GGUF's admitted file encoding and exercises load-time
 affine quantization through SafeTensors. It contains no load-time GGUF
