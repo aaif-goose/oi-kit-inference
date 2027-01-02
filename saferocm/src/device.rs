@@ -145,6 +145,43 @@ pub struct LaunchLimits {
     pub max_shared_memory_per_block: u32,
 }
 
+/// A documented order of F16 and BF16 matrix products that runs on a
+/// matrix instruction of the device (see the crate README, "Matrix
+/// instruction order"). Its bits are fixed per processor: AMD does not
+/// specify the instruction's internal summation in a form a host can
+/// reproduce, so a reference kernel that executes the order step by step
+/// defines them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum MatrixOrder {
+    /// One F32 accumulator per output from `+0`, one
+    /// `v_wmma_f32_16x16x16_{bf16,f16}` step per 16 values of `k` in
+    /// ascending order (trailing all-zero steps leave it unchanged, so
+    /// their number cannot be observed), the activation rows as operand A
+    /// and the weight as operand B.
+    Gfx12Wmma16,
+}
+
+impl MatrixOrder {
+    /// Shared memory per block the matrix instruction kernels use; a
+    /// device with less has no matrix instruction order.
+    pub const SHARED_MEMORY_PER_BLOCK: usize = crate::wmma::SHARED_BYTES;
+
+    /// The order of a processor, from its `gcnArchName` or target name:
+    /// an exact table of the processors whose instruction is known to
+    /// compile and whose results are recorded (the crate README's hash
+    /// table), `None` for every other processor. A processor joins a
+    /// variant only when it reproduces that variant's recorded hashes
+    /// (otherwise it needs a variant of its own) and when the kernels'
+    /// launch shapes have been timed on it.
+    pub fn for_target(target: &str) -> Option<Self> {
+        match target.split(':').next().unwrap_or_default().trim() {
+            "gfx1201" => Some(Self::Gfx12Wmma16),
+            _ => None,
+        }
+    }
+}
+
 /// Free and total device memory as reported by `hipMemGetInfo`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemoryInfo {
@@ -258,6 +295,21 @@ impl Device {
 
     pub fn info(&self) -> &DeviceInfo {
         &self.inner.info
+    }
+
+    /// The matrix instruction order of F16 and BF16 products on this
+    /// device: [`MatrixOrder::for_target`] of its processor when its
+    /// wavefronts have 32 lanes, the width the order's instruction takes,
+    /// and a block has [`MatrixOrder::SHARED_MEMORY_PER_BLOCK`] bytes of
+    /// shared memory; `None` otherwise. A device with an order therefore
+    /// runs every matrix instruction kernel.
+    pub fn matrix_order(&self) -> Option<MatrixOrder> {
+        let info = self.info();
+        MatrixOrder::for_target(&info.gcn_arch_name).filter(|_| {
+            info.warp_size == 32
+                && info.limits.max_shared_memory_per_block as usize
+                    >= MatrixOrder::SHARED_MEMORY_PER_BLOCK
+        })
     }
 
     /// Selects this device for the calling thread.
