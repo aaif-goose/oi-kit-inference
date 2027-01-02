@@ -116,8 +116,8 @@ else()
       cccl URL "https://github.com/NVIDIA/cccl/releases/download/v3.1.3/cccl-v3.1.3.zip"
       URL_HASH SHA256=30f388ef784eb691d7de9d2cf918d53ab33464672500a17945b99d16af136cd6)
     FetchContent_Declare(
-      nvtx3 URL "https://codeload.github.com/NVIDIA/NVTX/tar.gz/6230bdf710bc94f44d433acceba735aaa9090ba5"
-      URL_HASH SHA256=1c515cf0e6c05597b62f3b3a190f7a759446597aa88a27afdc08d1730a905e29
+      nvtx3 URL "https://codeload.github.com/NVIDIA/NVTX/tar.gz/aeda87dd3a913acce29407b6555ddebff98a9e53"
+      URL_HASH SHA256=8d8f997ee44c88aedf0224a66d5a00b7a4dd260a70f82beef771acf7953a58e4
       SOURCE_SUBDIR c EXCLUDE_FROM_ALL)
     FetchContent_Declare(
       cudnn URL "https://codeload.github.com/NVIDIA/cudnn-frontend/tar.gz/be6c079be8aaffa0fc079fcf039887e637c289c7"
