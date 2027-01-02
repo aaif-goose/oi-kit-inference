@@ -97,7 +97,7 @@ their `openblas` subdirectories. Explicit `BLAS_INCLUDE_DIRS`,
 ## Linux CUDA
 
 The `cuda` feature requires an x86-64 NVIDIA GPU with compute capability 7.5 or
-newer, the CUDA 13.4.3 toolkit, and cuDNN 9 development files.
+newer, CMake 3.26 or newer, the CUDA 13.4.3 toolkit, and cuDNN 9 development files.
 Install the toolkit and cuDNN according to NVIDIA's packages for the host, then
 build:
 
@@ -151,8 +151,8 @@ Native Windows uses the Rust MSVC target. CPU builds require Visual Studio 2022
 Build Tools with Desktop development with C++, Git, CMake 3.25 or newer, and
 Ninja.
 
-CUDA builds additionally require CUDA 13.4.3 and the matching cuDNN 9
-development archive. From a Visual Studio x64 developer PowerShell, point the
+CUDA builds require CMake 3.26 or newer, CUDA 13.4.3 and the matching
+cuDNN 9 development archive. From a Visual Studio x64 developer PowerShell, point the
 build at the installations:
 
 ```powershell
