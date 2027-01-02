@@ -120,8 +120,8 @@ else()
       URL_HASH SHA256=8d8f997ee44c88aedf0224a66d5a00b7a4dd260a70f82beef771acf7953a58e4
       SOURCE_SUBDIR c EXCLUDE_FROM_ALL)
     FetchContent_Declare(
-      cudnn URL "https://codeload.github.com/NVIDIA/cudnn-frontend/tar.gz/be6c079be8aaffa0fc079fcf039887e637c289c7"
-      URL_HASH SHA256=bf3eef8b07394a40f73a510f6ce1d1deb11de253c5cff46a71adc9ab6fee3b00
+      cudnn URL "https://codeload.github.com/NVIDIA/cudnn-frontend/tar.gz/9fcfa0e86cff618778fcfb9eb0e96b541dcf2cef"
+      URL_HASH SHA256=ccf5801c2ad54d5c005ebfa196b35d14e1a5604fdde3478dbe6250fb6fa77188
       EXCLUDE_FROM_ALL)
     FetchContent_Declare(
       cutlass URL "https://codeload.github.com/NVIDIA/cutlass/tar.gz/655a0b9c24b365acb530a28cc9e90e7c67f61c7b"
