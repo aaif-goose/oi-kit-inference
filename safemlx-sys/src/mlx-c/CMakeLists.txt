@@ -112,9 +112,15 @@ else()
     endif()
   endif()
   if(MLX_BUILD_CUDA)
+    # MLX uses one installed CCCL include tree for both NVCC and NVRTC.
+    # Stage the four header roots from the source archive without configuring CCCL.
     FetchContent_Declare(
-      cccl URL "https://github.com/NVIDIA/cccl/releases/download/v3.1.3/cccl-v3.1.3.zip"
-      URL_HASH SHA256=30f388ef784eb691d7de9d2cf918d53ab33464672500a17945b99d16af136cd6)
+      cccl URL "https://codeload.github.com/NVIDIA/cccl/tar.gz/51ff67e003ddce4f4e54250fb18b3b4906bfc7ef"
+      URL_HASH SHA256=621b55d188b53a54e86dfdab7a5ebb9b09e74a977f3727d115f62dd47c60d142
+      SOURCE_SUBDIR include
+      PATCH_COMMAND ${CMAKE_COMMAND} -E copy_directory libcudacxx/include include
+            COMMAND ${CMAKE_COMMAND} -E copy_directory cub/cub include/cub
+            COMMAND ${CMAKE_COMMAND} -E copy_directory thrust/thrust include/thrust)
     FetchContent_Declare(
       nvtx3 URL "https://codeload.github.com/NVIDIA/NVTX/tar.gz/aeda87dd3a913acce29407b6555ddebff98a9e53"
       URL_HASH SHA256=8d8f997ee44c88aedf0224a66d5a00b7a4dd260a70f82beef771acf7953a58e4
