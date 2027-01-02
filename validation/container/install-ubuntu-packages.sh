@@ -12,8 +12,12 @@ for suite in "$VERSION_CODENAME" "$VERSION_CODENAME-updates" "$VERSION_CODENAME-
 done
 
 apt_snapshot() {
+    # Only the package indexes are needed; the snapshot service answers bursts
+    # of requests with transient errors, which Error-Mode=any makes fatal.
     apt-get -o Dir::Etc::sourcelist="$sources" -o Dir::Etc::sourceparts=- \
-        -o Dir::State::lists="$snapshot/lists" -o APT::Update::Error-Mode=any "$@"
+        -o Dir::State::lists="$snapshot/lists" -o APT::Update::Error-Mode=any \
+        -o Acquire::Retries=5 -o Acquire::Languages=none \
+        -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false "$@"
 }
 chmod 644 "$sources"
 apt_snapshot update
